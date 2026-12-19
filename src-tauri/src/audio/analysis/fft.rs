@@ -1,0 +1,279 @@
+//! `rustfft 6.4` real-time 2048-pt Hann-windowed spectrum analyzer (64 log bands)
+//! and offline full-track Spectrogram Inspector for lossless authenticity checks.
+
+use std::f32::consts::PI;
+use std::path::Path;
+use std::sync::Arc;
+
+use ringbuf::traits::Consumer;
+use ringbuf::HeapCons;
+use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
+use serde::{Deserialize, Serialize};
+
+use crate::audio::decoder::open_decoder;
+use crate::audio::types::{AudioError, DsdMode, TrackRequest};
+
+/// FFT window size for real-time spectrum analysis.
+pub const FFT_SIZE: usize = 2048;
+/// Number of logarithmically spaced frequency bars emitted to the UI.
+pub const FFT_BANDS: usize = 64;
+
+/// Real-time spectrum analyzer consuming mono `f32` samples from a lock-free ring buffer.
+pub struct RealtimeFftAnalyzer {
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    ring_window: Vec<f32>,
+    write_pos: usize,
+    spectrum: Vec<Complex<f32>>,
+    smoothed: [f32; FFT_BANDS],
+    band_edges: Vec<(usize, usize)>,
+    sample_rate: u32,
+}
+
+impl RealtimeFftAnalyzer {
+    /// Creates a new analyzer tuned for `sample_rate`.
+    pub fn new(sample_rate: u32) -> Self {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let window: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
+            .collect();
+        let band_edges = build_log_band_edges(sample_rate.max(8_000), FFT_SIZE, FFT_BANDS);
+        Self {
+            fft,
+            window,
+            ring_window: vec![0.0f32; FFT_SIZE],
+            write_pos: 0,
+            spectrum: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            smoothed: [0.0f32; FFT_BANDS],
+            band_edges,
+            sample_rate: sample_rate.max(8_000),
+        }
+    }
+
+    /// Recomputes logarithmic frequency bin boundaries when sample rate changes.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8_000);
+        if sr != self.sample_rate {
+            self.sample_rate = sr;
+            self.band_edges = build_log_band_edges(sr, FFT_SIZE, FFT_BANDS);
+        }
+    }
+
+    /// Feeds raw mono `f32` samples directly (also usable by tests).
+    pub fn push_samples(&mut self, samples: &[f32]) {
+        for &s in samples {
+            self.ring_window[self.write_pos] = s;
+            self.write_pos = (self.write_pos + 1) % FFT_SIZE;
+        }
+    }
+
+    /// Drains all available samples from a lock-free `ringbuf` tap and computes 64 `u8` bars.
+    pub fn poll_from_ringbuf(&mut self, cons: &mut HeapCons<f32>, out: &mut [u8; FFT_BANDS]) {
+        let mut tmp = [0.0f32; 512];
+        loop {
+            let n = cons.pop_slice(&mut tmp);
+            if n == 0 {
+                break;
+            }
+            self.push_samples(&tmp[..n]);
+        }
+        self.compute_bands(out);
+    }
+
+    /// Runs the 2048-pt Hann-windowed FFT and fills `out` with dB-scaled magnitudes (`0..=255`).
+    pub fn compute_bands(&mut self, out: &mut [u8; FFT_BANDS]) {
+        // Factor 2 for single-sided spectrum × factor 2 for Hann window coherent gain (0.5).
+        let norm = 4.0 / FFT_SIZE as f32;
+        for (i, slot) in self.spectrum.iter_mut().enumerate() {
+            let idx = (self.write_pos + i) % FFT_SIZE;
+            slot.re = self.ring_window[idx] * self.window[i];
+            slot.im = 0.0;
+        }
+
+        self.fft.process(&mut self.spectrum);
+
+        for (b, &(start, end)) in self.band_edges.iter().enumerate() {
+            let mut max_mag = 0.0f32;
+            for bin in &self.spectrum[start..end] {
+                let mag = bin.norm() * norm;
+                if mag > max_mag {
+                    max_mag = mag;
+                }
+            }
+            let db = 20.0 * max_mag.max(1e-5).log10();
+            // Map -84 dB .. 0 dB -> 0.0 .. 1.0
+            let target = ((db + 84.0) / 84.0).clamp(0.0, 1.0);
+            // Fast attack, smooth exponential decay.
+            let prev = self.smoothed[b];
+            self.smoothed[b] = if target >= prev {
+                prev + (target - prev) * 0.65
+            } else {
+                prev * 0.82 + target * 0.18
+            };
+            out[b] = (self.smoothed[b] * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    /// Returns the dominant frequency bin center in Hz for the most recent `ring_window`.
+    pub fn dominant_frequency_hz(&mut self) -> f32 {
+        for (i, slot) in self.spectrum.iter_mut().enumerate() {
+            let idx = (self.write_pos + i) % FFT_SIZE;
+            slot.re = self.ring_window[idx] * self.window[i];
+            slot.im = 0.0;
+        }
+        self.fft.process(&mut self.spectrum);
+
+        let mut best_bin = 1usize;
+        let mut best_mag = 0.0f32;
+        for (i, c) in self.spectrum.iter().enumerate().take(FFT_SIZE / 2).skip(1) {
+            let mag = c.norm_sqr();
+            if mag > best_mag {
+                best_mag = mag;
+                best_bin = i;
+            }
+        }
+        (best_bin as f32 * self.sample_rate as f32) / FFT_SIZE as f32
+    }
+}
+
+/// Offline full-track spectrogram matrix (column-major: `col * height + row`, row 0 = 0 Hz).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpectrogramData {
+    pub width: usize,
+    pub height: usize,
+    pub sample_rate: u32,
+    pub duration_ms: u64,
+    /// Estimated effective high-frequency cutoff (Hz) to help identify fake/transcoded lossless files.
+    pub cutoff_hz: u32,
+    /// Quantized dB intensities (`0..=255`), length = `width * height`.
+    pub bins: Vec<u8>,
+}
+
+/// Computes an offline spectrogram image for Inspect Spectrogram mode.
+pub fn compute_offline_spectrogram(
+    path: &Path,
+    width_cols: usize,
+    height_bins: usize,
+) -> Result<SpectrogramData, AudioError> {
+    let width = width_cols.clamp(16, 1024);
+    let height = height_bins.clamp(16, 512);
+
+    let req = TrackRequest::from_path(path);
+    let mut decoder = open_decoder(&req, DsdMode::Pcm)?;
+    let fmt = decoder.format().clone();
+    let ch = fmt.channels.max(1) as usize;
+
+    // Decode into mono f32 buffer capped at a safe budget (~2 minutes of 96kHz) for instant UI response.
+    let max_frames = (fmt.sample_rate as usize * 180).min(16_000_000);
+    let mut mono = Vec::<f32>::new();
+    let mut f64_buf = Vec::new();
+    let mut i32_buf = Vec::new();
+
+    while mono.len() < max_frames {
+        let n = decoder.decode_next(&mut f64_buf, &mut i32_buf)?;
+        if n == 0 {
+            break;
+        }
+        let inv_ch = 1.0 / ch as f64;
+        for frame in f64_buf.chunks_exact(ch) {
+            let sum: f64 = frame.iter().copied().sum();
+            mono.push((sum * inv_ch) as f32);
+            if mono.len() >= max_frames {
+                break;
+            }
+        }
+    }
+
+    if mono.is_empty() {
+        return Err(AudioError::Decode("no audio samples to analyze".to_owned()));
+    }
+
+    let duration_ms = fmt
+        .total_frames
+        .map(|f| (f * 1000) / fmt.sample_rate.max(1) as u64)
+        .unwrap_or_else(|| (mono.len() as u64 * 1000) / fmt.sample_rate.max(1) as u64);
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(FFT_SIZE);
+    let window: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
+        .collect();
+    let mut spectrum = vec![Complex::new(0.0, 0.0); FFT_SIZE];
+    let mut bins = vec![0u8; width * height];
+    let mut row_energy = vec![0.0f64; height];
+
+    // Factor 2 for single-sided spectrum × factor 2 for Hann window coherent gain (0.5).
+    let norm = 4.0 / FFT_SIZE as f32;
+    let nyquist_bins = FFT_SIZE / 2;
+    let step = (mono.len() as f64 / width as f64).max(1.0);
+
+    for col in 0..width {
+        let start = ((col as f64 * step) as usize).min(mono.len().saturating_sub(1));
+        for (i, slot) in spectrum.iter_mut().enumerate() {
+            let s = mono.get(start + i).copied().unwrap_or(0.0);
+            slot.re = s * window[i];
+            slot.im = 0.0;
+        }
+        fft.process(&mut spectrum);
+
+        for row in 0..height {
+            let b0 = (row * nyquist_bins) / height;
+            let b1 = (((row + 1) * nyquist_bins) / height).max(b0 + 1).min(nyquist_bins);
+            let mut max_mag = 0.0f32;
+            for c in &spectrum[b0..b1] {
+                let m = c.norm() * norm;
+                if m > max_mag {
+                    max_mag = m;
+                }
+            }
+            let db = 20.0 * max_mag.max(1e-5).log10();
+            let norm_u8 = (((db + 96.0) / 96.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            bins[col * height + row] = norm_u8;
+            row_energy[row] += norm_u8 as f64;
+        }
+    }
+
+    // Estimate effective cutoff as the highest frequency row averaging above ~-80 dBFS.
+    let avg_threshold = 42.0 * width as f64;
+    let highest_row = row_energy
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, e)| **e >= avg_threshold)
+        .map(|(r, _)| r + 1)
+        .unwrap_or(height);
+    let nyquist_hz = fmt.sample_rate / 2;
+    let cutoff_hz = ((highest_row as u64 * nyquist_hz as u64) / height as u64) as u32;
+
+    Ok(SpectrogramData {
+        width,
+        height,
+        sample_rate: fmt.sample_rate,
+        duration_ms,
+        cutoff_hz,
+        bins,
+    })
+}
+
+fn build_log_band_edges(sample_rate: u32, fft_size: usize, bands: usize) -> Vec<(usize, usize)> {
+    let min_hz = 20.0_f64;
+    let max_hz = (sample_rate as f64 * 0.5).max(min_hz * 2.0);
+    let nyquist_bins = fft_size / 2;
+    let bin_hz = sample_rate as f64 / fft_size as f64;
+    let ratio = (max_hz / min_hz).powf(1.0 / bands as f64);
+
+    let mut edges = Vec::with_capacity(bands);
+    for i in 0..bands {
+        let f0 = min_hz * ratio.powi(i as i32);
+        let f1 = min_hz * ratio.powi(i as i32 + 1);
+        let b0 = (f0 / bin_hz).floor().max(1.0) as usize;
+        let b1 = (f1 / bin_hz).ceil().max((b0 + 1) as f64) as usize;
+        let clamped0 = b0.min(nyquist_bins.saturating_sub(1));
+        let clamped1 = b1.min(nyquist_bins).max(clamped0 + 1);
+        edges.push((clamped0, clamped1));
+    }
+    edges
+}

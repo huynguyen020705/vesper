@@ -1,0 +1,111 @@
+@import "tailwindcss";
+
+@theme {
+  --color-obsidian: #0a0b0d;
+  --color-surface: #111317;
+  --color-surface-elevated: #161920;
+  --color-surface-hover: #1a1d24;
+  --color-hairline: #272a30;
+  --color-text-primary: #f3f4f6;
+  --color-text-secondary: #8a8f98;
+  --color-text-muted: #5b6069;
+  --color-accent: #818cf8;
+  --color-bitperfect: #34d399;
+  --color-enhanced: #60a5fa;
+  --color-warn: #fbbf24;
+  --color-danger: #f87171;
+
+  --font-sans: "Inter", "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  * {
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background-color: #0a0b0d;
+    color: #f3f4f6;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+}
+
+.tabular-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle obsidian scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Minimalist cmdk palette styling */
+[cmdk-group-heading] {
+  padding: 6px 10px 4px;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #5b6069;
+}
+
+[cmdk-item] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #d1d5db;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+[cmdk-item][data-selected="true"] {
+  background: rgba(129, 140, 248, 0.14);
+  color: #f3f4f6;
+}
+
+[cmdk-item][data-disabled="true"] {
+  opacity: 0.45;
+  pointer-events: none;
+}

@@ -1,0 +1,307 @@
+import { memo, useCallback, useMemo, useRef } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import {
+  Activity,
+  FolderOpen,
+  Heart,
+  ListPlus,
+  Pause,
+  Play,
+  Plus,
+} from "lucide-react";
+import { toast } from "sonner";
+import { formatDurationMs, formatTrackBadge, isHiRes } from "@/lib/format";
+import type { TrackRecord } from "@/lib/types";
+import { cn } from "@/lib/utils";
+import { useLibraryStore } from "@/stores/useLibraryStore";
+import { usePlayerStore } from "@/stores/usePlayerStore";
+import { useUiStore } from "@/stores/useUiStore";
+import { AlphabetRail, getIndexLetter } from "@/components/library/AlphabetRail";
+import { useScrollRailVisibility } from "@/lib/useScrollRailVisibility";
+import { Badge } from "@/components/ui/badge";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+
+interface TrackListVirtualProps {
+  tracks: TrackRecord[];
+  showAlbumColumn?: boolean;
+  showTrackNumber?: boolean;
+  enableAlphabetRail?: boolean;
+  alphabetKey?: (track: TrackRecord) => string;
+}
+
+const ROW_HEIGHT = 44;
+
+export const TrackListVirtual = memo(function TrackListVirtual({
+  tracks,
+  showAlbumColumn = true,
+  showTrackNumber = true,
+  enableAlphabetRail = false,
+  alphabetKey,
+}: TrackListVirtualProps) {
+  const parentRef = useRef<HTMLDivElement | null>(null);
+  const currentTrackId = usePlayerStore((s) => s.currentTrack?.id ?? null);
+  const playbackState = usePlayerStore((s) => s.state);
+  const playTracks = usePlayerStore((s) => s.playTracks);
+  const playNextInQueue = usePlayerStore((s) => s.playNextInQueue);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
+  const toggleFavorite = useLibraryStore((s) => s.toggleFavorite);
+  const playlists = useLibraryStore((s) => s.playlists);
+  const addTrackToPlaylist = useLibraryStore((s) => s.addTrackToPlaylist);
+  const openSpectrogram = useUiStore((s) => s.openSpectrogram);
+
+  const virtualizer = useVirtualizer({
+    count: tracks.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 14,
+  });
+
+  const { visible: railVisible, triggerScroll, setHovering } =
+    useScrollRailVisibility();
+
+  const { letterMap, availableLetters } = useMemo(() => {
+    const map = new Map<string, number>();
+    const set = new Set<string>();
+    if (!enableAlphabetRail) return { letterMap: map, availableLetters: set };
+    const getKey = alphabetKey ?? ((t: TrackRecord) => t.title);
+    for (let i = 0; i < tracks.length; i++) {
+      const letter = getIndexLetter(getKey(tracks[i]));
+      if (!map.has(letter)) {
+        map.set(letter, i);
+        set.add(letter);
+      }
+    }
+    return { letterMap: map, availableLetters: set };
+  }, [tracks, enableAlphabetRail, alphabetKey]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const activeLetter = useMemo(() => {
+    if (!enableAlphabetRail || virtualItems.length === 0) return null;
+    const getKey = alphabetKey ?? ((t: TrackRecord) => t.title);
+    const firstTrack = tracks[virtualItems[0].index];
+    return firstTrack ? getIndexLetter(getKey(firstTrack)) : null;
+  }, [enableAlphabetRail, virtualItems, tracks, alphabetKey]);
+
+  const handleSelectLetter = useCallback(
+    (letter: string) => {
+      const idx = letterMap.get(letter);
+      if (idx !== undefined) {
+        virtualizer.scrollToIndex(idx, { align: "start" });
+      }
+    },
+    [letterMap, virtualizer],
+  );
+
+  if (tracks.length === 0) {
+    return (
+      <div className="flex h-40 items-center justify-center text-[13px] text-[#5B6069]">
+        No tracks found
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full flex-col">
+      {/* Header */}
+      <div className="grid grid-cols-[44px_minmax(180px,2fr)_minmax(120px,1.2fr)_minmax(120px,1.2fr)_150px_36px_58px] items-center gap-3 border-b border-white/[0.08] px-4 py-2 text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#5B6069] select-none">
+        <span className="text-center">{showTrackNumber ? "#" : ""}</span>
+        <span>Title</span>
+        <span>Artist</span>
+        <span>{showAlbumColumn ? "Album" : ""}</span>
+        <span>Format</span>
+        <span />
+        <span className="text-right">Time</span>
+      </div>
+
+      {/* Virtualized Body + Floating Auto-Hide Alphabet Index Rail */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <div
+          ref={parentRef}
+          onScroll={() => {
+            if (enableAlphabetRail) triggerScroll();
+          }}
+          className="flex-1 overflow-y-auto pb-28"
+        >
+          <div
+            style={{
+              height: `${virtualizer.getTotalSize()}px`,
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {virtualItems.map((vRow) => {
+            const track = tracks[vRow.index];
+            const isActive = currentTrackId === track.id;
+            const isPlaying = isActive && playbackState === "Playing";
+            const hiRes = isHiRes(track.bitDepth, track.sampleRate);
+
+            return (
+              <ContextMenu key={`${track.id}-${vRow.index}`}>
+                <ContextMenuTrigger asChild>
+                  <div
+                    role="row"
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      height: `${vRow.size}px`,
+                      transform: `translateY(${vRow.start}px)`,
+                    }}
+                    onDoubleClick={() => void playTracks(tracks, vRow.index)}
+                    className={cn(
+                      "group grid grid-cols-[44px_minmax(180px,2fr)_minmax(120px,1.2fr)_minmax(120px,1.2fr)_150px_36px_58px] items-center gap-3 border-b border-white/[0.04] px-4 text-[13px] transition-colors cursor-default select-none",
+                      isActive
+                        ? "bg-[#818CF8]/[0.08] text-[#F3F4F6]"
+                        : "text-[#D1D5DB] hover:bg-white/[0.035]",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isActive) {
+                          void togglePlay();
+                        } else {
+                          void playTracks(tracks, vRow.index);
+                        }
+                      }}
+                      className="flex h-7 w-7 items-center justify-center justify-self-center rounded-md text-[#8A8F98] hover:text-[#F3F4F6]"
+                    >
+                      {isPlaying ? (
+                        <Pause
+                          className="h-3.5 w-3.5 text-[#818CF8] fill-current"
+                          strokeWidth={1.5}
+                        />
+                      ) : (
+                        <>
+                          <span className="group-hover:hidden text-[11.5px] tabular-mono">
+                            {showTrackNumber ? (track.trackNumber ?? vRow.index + 1) : ""}
+                          </span>
+                          <Play
+                            className="hidden group-hover:block h-3.5 w-3.5 fill-current"
+                            strokeWidth={1.5}
+                          />
+                        </>
+                      )}
+                    </button>
+
+                    <span
+                      className={cn(
+                        "truncate font-medium",
+                        isActive ? "text-[#C7D2FE]" : "text-[#F3F4F6]",
+                      )}
+                    >
+                      {track.title}
+                    </span>
+
+                    <span className="truncate text-[12.5px] text-[#8A8F98]">
+                      {track.artist}
+                    </span>
+
+                    <span className="truncate text-[12.5px] text-[#8A8F98]">
+                      {showAlbumColumn ? track.album : ""}
+                    </span>
+
+                    <div>
+                      <Badge variant={hiRes ? "hires" : "default"}>
+                        {formatTrackBadge(track.codec, track.bitDepth, track.sampleRate)}
+                      </Badge>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void toggleFavorite(track.id)}
+                      className={cn(
+                        "flex h-7 w-7 items-center justify-center rounded-md transition-opacity",
+                        track.isFavorite
+                          ? "text-[#818CF8] opacity-100"
+                          : "text-[#5B6069] opacity-0 group-hover:opacity-100 hover:text-[#F3F4F6]",
+                      )}
+                      title="Toggle Favorite"
+                    >
+                      <Heart
+                        className={cn("h-3.5 w-3.5", track.isFavorite && "fill-current")}
+                        strokeWidth={1.5}
+                      />
+                    </button>
+
+                    <span className="text-right text-[12px] tabular-mono text-[#8A8F98]">
+                      {formatDurationMs(track.durationMs)}
+                    </span>
+                  </div>
+                </ContextMenuTrigger>
+
+                <ContextMenuContent>
+                  <ContextMenuItem onSelect={() => void playTracks(tracks, vRow.index)}>
+                    <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Play Now</span>
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    onSelect={() => {
+                      void playNextInQueue(track);
+                      toast.success(`Queued next: ${track.title}`);
+                    }}
+                  >
+                    <ListPlus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Play Next</span>
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => void toggleFavorite(track.id)}>
+                    <Heart className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>{track.isFavorite ? "Remove Favorite" : "Add to Favorites"}</span>
+                  </ContextMenuItem>
+                  {playlists.length > 0 && (
+                    <>
+                      <ContextMenuSeparator />
+                      {playlists.slice(0, 5).map((pl) => (
+                        <ContextMenuItem
+                          key={pl.id}
+                          onSelect={() => {
+                            void addTrackToPlaylist(pl.id, track.id);
+                            toast.success(`Added to "${pl.name}"`);
+                          }}
+                        >
+                          <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          <span className="truncate">Add to {pl.name}</span>
+                        </ContextMenuItem>
+                      ))}
+                    </>
+                  )}
+                  <ContextMenuSeparator />
+                  <ContextMenuItem onSelect={() => openSpectrogram(track.id)}>
+                    <Activity className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+                    <span>Inspect Spectrogram</span>
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    onSelect={() => {
+                      void revealItemInDir(track.path);
+                    }}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Reveal in Explorer</span>
+                  </ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
+            );
+          })}
+          </div>
+        </div>
+        {enableAlphabetRail && (
+          <AlphabetRail
+            availableLetters={availableLetters}
+            activeLetter={activeLetter}
+            visible={railVisible}
+            onHoverChange={setHovering}
+            onSelectLetter={handleSelectLetter}
+          />
+        )}
+      </div>
+    </div>
+  );
+});

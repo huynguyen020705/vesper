@@ -1,0 +1,65 @@
+[package]
+name = "vesper"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Vesper — Local Audiophile Music Player"
+
+[lib]
+name = "vesper_lib"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+# Tauri v2 desktop framework (explicitly pinned to 2.x stable)
+tauri = { version = "2.13", features = ["tray-icon", "image-png", "protocol-asset"] }
+tauri-plugin-dialog = "2.9"
+tauri-plugin-window-state = "2.5"
+tauri-plugin-global-shortcut = "2.4"
+tauri-plugin-single-instance = "2.5"
+tauri-plugin-opener = "2.7"
+
+# Audio core (Phase 2)
+symphonia = { version = "0.6", features = ["all", "opt-simd"] }
+symphonia-core = "0.6"
+symphonia-opus = "0.1"
+wasapi = "0.28"
+rubato = "5.1"
+audioadapter-buffers = "5.1"
+ringbuf = "0.6"
+rustfft = "6.4"
+crossbeam-channel = "0.5"
+parking_lot = "0.13"
+windows = { version = "0.62", features = [
+    "Win32_System_Threading",
+    "Win32_Media_Audio",
+    "Win32_Foundation",
+] }
+
+# Library, metadata, filesystem watching & async runtime (Phase 3)
+lofty = "0.26"
+rusqlite = { version = "0.44", features = ["bundled"] }
+notify = "9.0"
+walkdir = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+# Serialization & errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = "warn"
+
+# Keep audio DSP/resampling/decoding at full SIMD speed even during `tauri dev`.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
