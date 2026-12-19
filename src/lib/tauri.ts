@@ -179,6 +179,8 @@ export const api = {
   fetchAndSaveLyrics: (trackId: number, saveLocal = true) =>
     invoke<FetchedLyricsResult>("fetch_and_save_lyrics", { trackId, saveLocal }),
   checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
+  stageCoverPreview: (sourcePath: string) =>
+    invoke<string>("stage_cover_preview", { sourcePath }),
 
   // Analysis
   subscribeFft: (onFrame: (bins: Uint8Array) => void) => {

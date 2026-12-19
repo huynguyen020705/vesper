@@ -215,7 +215,7 @@ impl PartitionedConvolver {
         if !self.enabled || channels != 2 {
             return;
         }
-        for frame in interleaved.chunks_exact_mut(2) {
+        for frame in interleaved.as_chunks_mut::<2>().0 {
             self.in_buf[0][PARTITION_SIZE + self.in_fill] = frame[0];
             self.in_buf[1][PARTITION_SIZE + self.in_fill] = frame[1];
             self.in_fill += 1;

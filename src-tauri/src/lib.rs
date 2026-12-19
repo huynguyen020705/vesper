@@ -64,6 +64,7 @@ pub fn run() {
                 LibraryDb::open(&db_path)
                     .map_err(|e| format!("failed to open library database: {e}"))?,
             );
+            let _ = db.migrate_external_covers_to_cache(&covers_dir);
 
             for folder in &persisted.watched_folders {
                 let _ = db.add_watched_folder(folder);
@@ -212,6 +213,7 @@ pub fn run() {
             commands::library::get_listening_stats,
             commands::library::fetch_and_save_lyrics,
             commands::library::check_for_updates,
+            commands::library::stage_cover_preview,
             // Analysis
             commands::analysis::subscribe_fft,
             commands::analysis::unsubscribe_fft,

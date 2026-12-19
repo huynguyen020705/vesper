@@ -13,7 +13,7 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [What's New](#whats-new-in-v040) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Download](#download--installation) · [What's New](#whats-new-in-v041) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
 
 </div>
 
@@ -27,7 +27,18 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 
 ---
 
-## What's New in v0.4.0
+## What's New in v0.4.1
+
+Hardening, DSP accuracy, security, and CI release:
+
+- **Compact Memory Play (3×–6× less RAM):** Stores a single native compact buffer per track (`i16` for ≤16-bit PCM, `i32` for 24/32-bit PCM & DoP, `u8` for Native DSD) instead of dual `f64 + i32` arrays, converting to `f64` per chunk while preserving bit-exact bypass output.
+- **True Polyphase Minimum-Phase Resampling:** Replaces the `rubato::Fft` + 65-tap post-filter chain with a real causal 256-branch polyphase minimum-phase FIR interpolator derived via real-cepstrum Hilbert reconstruction — genuinely eliminating pre-ringing while keeping throughput far above real-time at 384 kHz.
+- **Hardened WASAPI Output:** Adds integer PCM (`16 / 24 / 32-bit`) shared-mode volume scaling and inspects raw Windows `HRESULT` codes directly for `AUDCLNT_E_DEVICE_INVALIDATED` and `AUDCLNT_E_DEVICE_IN_USE` retries.
+- **Signal Path Transparency & Security:** Clarifies `DAC Hardware Vol` bit-exactness dependence, marks **ASIO Direct (Beta)**, documents uncompressed DSD limits for SACD `.iso` / WavPack DSD, narrows `assetProtocol.scope` to `["$APPCACHE/covers/**"]` with automatic cover caching, updates MSRV to **Rust 1.89+**, and adds **GitHub Actions CI**.
+
+---
+
+## Previous Major Release (v0.4.0 — Vesper Next)
 
 **Vesper Next** brings three major milestones into a unified flagship release:
 
@@ -43,24 +54,24 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 
 ### Audio Engine & Local Format Support
 - **100% Native Rust Decoding** via `symphonia 0.6` and `symphonia-opus`: **FLAC, WAV, ALAC, AIFF, MP3, OGG Vorbis, and Opus**.
-- **WavPack (`.wv`)** support for both PCM (`wavicle 0.2`) and WavPack 5 DSD blocks.
-- **SACD ISO (`.iso`)**: parses `SACDMTOC` directly into playable virtual tracks with stereo and **ITU-R BS.775 5.0/5.1 → 2.0** downmix support.
+- **WavPack (`.wv`)** support for PCM (`wavicle 0.2`) and **uncompressed WavPack 5 DSD (mode 0)** blocks.
+- **SACD ISO (`.iso`)**: parses `SACDMTOC` directly into playable virtual tracks for **uncompressed DSD streams** (DST-compressed frames are not supported) with stereo and **ITU-R BS.775 5.0/5.1 → 2.0** downmix support.
 - **DSD Playback (`.dsf` / `.dff`)**: **ASIO Native DSD64–DSD512**, **DoP v1.1** (`0x05`/`0xFA` markers), and a **3-stage cascaded polyphase / half-band DSD-to-PCM decimator** with selectable low-pass cutoff (`24 / 30 / 50 kHz`), target PCM rate (`88.2 / 176.4 / 352.8 kHz`), and gain compensation (`+0 / +6 dB`).
 - **Gapless Playback & CUE Sheets**: background pre-buffering for seamless transitions (zero-gap in-place decoder swap when formats match) plus automatic `.cue` sheet parsing into virtual tracks.
 
 ### Windows Audio Output & Hardware Engine
 - **WASAPI Exclusive Mode (Event-Driven)** via `wasapi 0.28` with automatic sample-rate and bit-depth matching up to **`705.6 / 768 kHz`**.
-- **ASIO Output Backend** (pure-Rust x64 COM `IASIO` bridge on `windows 0.62`): enumerates installed drivers, launches the native ASIO Control Panel, supports `Int16/24/32/Float32/Float64` PCM up to `768 kHz` and **Native DSD64–DSD512** (`DSDInt8MSB1/LSB1/NER8`).
-- **Hot-Switch & Safe Fallback**: switch seamlessly between `WASAPI Exclusive`, `ASIO`, and `WASAPI Shared`, with automatic fallback to Shared mode when needed and graceful **hot-unplug USB DAC recovery**.
-- **Memory Play (RAM Preloading)**: decodes the active track (and gapless next track) into RAM under a configurable budget (`512 MB / 1 GB / 2 GB`) to eliminate disk I/O jitter; falls back automatically to streaming for oversized files.
+- **ASIO Output Backend (Beta)** (pure-Rust x64 COM `IASIO` bridge on `windows 0.62`): enumerates installed drivers, launches the native ASIO Control Panel, supports `Int16/24/32/Float32/Float64` PCM up to `768 kHz` and **Native DSD64–DSD512** (`DSDInt8MSB1/LSB1/NER8`). *ASIO is currently in Beta — prefer **WASAPI Exclusive** unless verified with your DAC driver.*
+- **Hot-Switch & Safe Fallback**: switch seamlessly between `WASAPI Exclusive`, `ASIO (Beta)`, and `WASAPI Shared`, with automatic fallback to Shared mode when needed and graceful **hot-unplug USB DAC recovery**.
+- **Memory Play (RAM Preloading)**: decodes the active track (and gapless next track) into a single compact RAM buffer (`i16` / `i32` / `u8`) under a configurable budget (`512 MB / 1 GB / 2 GB`) to eliminate disk I/O jitter; falls back automatically to streaming for oversized files.
 - **Exclusive / ASIO Volume Control**:
   - **Fixed 0 dB** (full bit-perfect output for external DAC/amp volume control)
-  - **Hardware Endpoint Volume** (`IAudioEndpointVolume` / UAC2)
+  - **Hardware Endpoint Volume** (`IAudioEndpointVolume` / UAC2 — bit-exactness depends on your DAC's hardware volume circuit)
   - **64-bit Float Dithered Software Volume** (smooth de-zippered attenuation; Signal Path transparently switches from `Bit-Perfect` to `Enhanced (64-bit Volume)` below `0 dB`).
 - **Zero-Allocation Real-Time Thread**: scheduled under Windows MMCSS `"Pro Audio"` with lock-free SPSC ring buffers and zero heap allocation or mutex locks inside audio callbacks.
 
 ### Studio DSP Suite *(Hard Bit-Perfect Bypass)*
-- **Audio Upscaling Engine** powered by synchronous FFT windowed-sinc resampling (`rubato::Fft<f64>`): **Off (Bit-Perfect)**, **Integer Multiple (2× / 4×)**, or **Fixed Target Rate** (clamped automatically to your DAC's supported rates), with selectable **Linear / Minimum Phase** and **Steep / Gentle** roll-off.
+- **Audio Upscaling Engine**: **Linear Phase** uses synchronous FFT windowed-sinc resampling (`rubato::Fft<f64>`), while **Minimum Phase** uses a true causal **256-branch polyphase minimum-phase FIR interpolator** (real-cepstrum Hilbert phase reconstruction, zero pre-ringing). Supports **Off (Bit-Perfect)**, **Integer Multiple (2× / 4×)**, or **Fixed Target Rate** (clamped automatically to your DAC's supported rates), with selectable **Steep (Blackman-Harris)** / **Gentle (Hann)** roll-off.
 - **PCM → DSD Sigma-Delta Modulator**: 5th/7th-order CRFB `f64` modulator outputting `DSD64 / DSD128 / DSD256` (Native DSD on ASIO or DoP v1.1).
 - **Convolution Engine**: uniformly partitioned FFT Overlap-Save (`f64`, `rustfft 6.4`, `hound 3.5`) supporting mono, stereo, and 4-channel true-stereo `.wav` Impulse Responses (REW, Acourate, AutoEQ) with automatic IR resampling.
 - **BS2B Headphone Crossfeed**: pure-Rust `f64` Bauer Stereophonic-to-Binaural filter with `Off`, `Default (700 Hz / 4.5 dB)`, `Chu Moy (700 Hz / 6.0 dB)`, `Jan Meier (650 Hz / 9.5 dB)`, and `Custom` modes.
@@ -138,9 +149,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.0_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.0_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.0_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.1_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.1_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.1_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.
@@ -173,7 +184,7 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ### Prerequisites
 - **Windows 10/11 (x64)**
 - **Node.js 20+** and `npm`
-- **Rust 1.87+** (`rustup`)
+- **Rust 1.89+** (`rustup`)
 - **Microsoft Edge WebView2 Runtime**
 
 ### Commands
@@ -185,7 +196,7 @@ npm install
 # Run in development mode (audio DSP/resampling deps compile at opt-level = 3)
 npm run tauri dev
 
-# Run Rust audio, DSP, format & library test suite (39 tests)
+# Run Rust audio, DSP, format & library test suite (all tests pass on CI too)
 cd src-tauri
 cargo test
 

@@ -70,7 +70,9 @@ pub fn handle_external_paths(app: &AppHandle, raw_paths: &[String]) -> Result<us
         let mut tracks = Vec::<TrackRecord>::with_capacity(files.len());
         let mut temp_id = -1_i64;
         for path in &files {
-            let folder_cover = path.parent().and_then(find_folder_cover);
+            let folder_cover = path
+                .parent()
+                .and_then(|dir| find_folder_cover(dir, &state.covers_dir));
             let nt = inspect_audio_file(path, &state.covers_dir, folder_cover.as_deref());
             // Check if this exact file is already indexed in SQLite to preserve ID/favorites/RG.
             let found = state

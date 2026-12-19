@@ -306,9 +306,13 @@ impl SignalPath {
                 FilterRollOff::Steep => "Steep",
                 FilterRollOff::Gentle => "Gentle",
             };
+            let resampler_label = match config.dsp.filter_phase {
+                FilterPhase::LinearPhase => "Rubato FFT Sinc",
+                FilterPhase::MinimumPhase => "Polyphase Minimum-Phase",
+            };
             nodes.push(SignalNode {
                 stage: "Resampler".to_owned(),
-                label: "Rubato FFT Sinc".to_owned(),
+                label: resampler_label.to_owned(),
                 detail: format!("{mode_str} · {phase_str} · {rolloff_str} · {}", format_khz(target_rate)),
                 status: NodeStatus::Enhanced,
             });
@@ -323,11 +327,14 @@ impl SignalPath {
         if actual_output_mode != OutputMode::WasapiShared {
             match config.volume_mode {
                 VolumeMode::HardwareEndpoint => {
+                    classification_detail = Some("DAC Hardware Vol".to_owned());
                     let db = linear_to_db_str(config.exclusive_volume_linear);
                     nodes.push(SignalNode {
                         stage: "Volume".to_owned(),
                         label: "Hardware Endpoint Volume".to_owned(),
-                        detail: format!("{db} · UAC2 / DAC gain (Bit-Perfect)"),
+                        detail: format!(
+                            "{db} · UAC2 / DAC endpoint volume (bit-exactness depends on DAC volume circuit)"
+                        ),
                         status: NodeStatus::BitPerfect,
                     });
                 }

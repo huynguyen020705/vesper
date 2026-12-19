@@ -17,7 +17,7 @@ use wasapi::{
 };
 use windows::core::w;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED;
+use windows::Win32::Media::Audio::{AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
 };
@@ -403,9 +403,7 @@ pub fn run_wasapi_render_loop(
                 break;
             }
             Err(e) => {
-                let msg = e.to_string().to_ascii_uppercase();
-                let is_in_use = msg.contains("8889000A") || msg.contains("DEVICE_IN_USE");
-                if is_in_use && attempt + 1 < max_attempts {
+                if is_device_in_use_error(&e) && attempt + 1 < max_attempts {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     init_err = Some(e);
                     continue;
@@ -441,7 +439,7 @@ pub fn run_wasapi_render_loop(
 
     let block_align = negotiated.wire.block_align();
     let is_shared = negotiated.actual_mode == OutputMode::WasapiShared;
-    let is_float = negotiated.wire.is_float;
+    let wire_desc = negotiated.wire;
 
     // Single pre-allocated staging buffer — NO allocations allowed below this line!
     let mut staging = vec![0u8; hw_buffer_frames.max(1) * block_align.max(1)];
@@ -454,7 +452,7 @@ pub fn run_wasapi_render_loop(
     }
     if is_shared {
         let vol = f32::from_bits(rt.shared_volume_bits.load(Ordering::Relaxed));
-        apply_shared_volume_in_place(&mut staging[..initial_bytes], is_float, vol);
+        apply_shared_volume_in_place(&mut staging[..initial_bytes], wire_desc, vol);
     }
     let _ = render_client.write_to_device(&staging[..initial_bytes], None);
     let initial_frames = (popped / block_align.max(1)) as u64;
@@ -528,7 +526,7 @@ pub fn run_wasapi_render_loop(
 
         if is_shared {
             let vol = f32::from_bits(rt.shared_volume_bits.load(Ordering::Relaxed));
-            apply_shared_volume_in_place(&mut staging[..bytes_needed], is_float, vol);
+            apply_shared_volume_in_place(&mut staging[..bytes_needed], wire_desc, vol);
         }
 
         if let Err(e) = render_client.write_to_device(&staging[..bytes_needed], None) {
@@ -543,32 +541,107 @@ pub fn run_wasapi_render_loop(
     exit_reason
 }
 
+/// Applies shared-mode software volume scaling in place across float and integer PCM formats.
 #[inline]
-fn apply_shared_volume_in_place(bytes: &mut [u8], is_float: bool, gain: f32) {
+pub fn apply_shared_volume_in_place(
+    bytes: &mut [u8],
+    wire: StreamFormatDescriptor,
+    gain: f32,
+) {
     if (gain - 1.0).abs() < 1e-5 {
         return;
     }
     let g = gain.clamp(0.0, 1.0);
-    if is_float {
-        for chunk in bytes.chunks_exact_mut(4) {
-            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * g;
-            chunk.copy_from_slice(&v.to_le_bytes());
+    if wire.is_float {
+        if wire.bits_per_sample == 32 {
+            for chunk in bytes.as_chunks_mut::<4>().0 {
+                let v = f32::from_le_bytes(*chunk) * g;
+                *chunk = v.to_le_bytes();
+            }
         }
+        return;
+    }
+
+    let g64 = g as f64;
+    match wire.bits_per_sample {
+        16 => {
+            for chunk in bytes.as_chunks_mut::<2>().0 {
+                let s = i16::from_le_bytes(*chunk) as f64;
+                let v = (s * g64).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                *chunk = v.to_le_bytes();
+            }
+        }
+        24 => {
+            for chunk in bytes.as_chunks_mut::<3>().0 {
+                let raw = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
+                let signed = if (raw & 0x0080_0000) != 0 {
+                    (raw | 0xFF00_0000) as i32
+                } else {
+                    raw as i32
+                };
+                let v = (signed as f64 * g64)
+                    .round()
+                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
+                let out = v.to_le_bytes();
+                chunk[0] = out[0];
+                chunk[1] = out[1];
+                chunk[2] = out[2];
+            }
+        }
+        32 => {
+            let mask_24 = wire.valid_bits_per_sample == 24;
+            for chunk in bytes.as_chunks_mut::<4>().0 {
+                let s = i32::from_le_bytes(*chunk) as f64;
+                let mut v = (s * g64).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                if mask_24 {
+                    v &= !0xFF;
+                }
+                *chunk = v.to_le_bytes();
+            }
+        }
+        _ => {}
     }
 }
 
-fn classify_wasapi_error(device_id: &str, err: &wasapi::WasapiError) -> StreamExitReason {
-    let msg = err.to_string();
-    let invalidated_hex = format!("{:08X}", AUDCLNT_E_DEVICE_INVALIDATED.0 as u32);
-    if msg.to_ascii_uppercase().contains(&invalidated_hex)
-        || msg.contains("DEVICE_INVALIDATED")
-        || msg.contains("0x88890004")
-    {
+/// Extracts the raw Windows `HRESULT` directly from a `wasapi::WasapiError`, if present.
+#[inline]
+fn extract_hresult(err: &wasapi::WasapiError) -> Option<i32> {
+    match err {
+        wasapi::WasapiError::Windows(e) | wasapi::WasapiError::RegisterNotifications(e) => {
+            Some(e.code().0)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` when `err` represents `AUDCLNT_E_DEVICE_IN_USE` (`0x8889000A`).
+pub fn is_device_in_use_error(err: &wasapi::WasapiError) -> bool {
+    if let Some(hr) = extract_hresult(err) {
+        return hr == AUDCLNT_E_DEVICE_IN_USE.0;
+    }
+    let msg = err.to_string().to_ascii_uppercase();
+    let in_use_hex = format!("{:08X}", AUDCLNT_E_DEVICE_IN_USE.0 as u32);
+    msg.contains(&in_use_hex) || msg.contains("DEVICE_IN_USE")
+}
+
+/// Classifies a WASAPI error into a recoverable `DeviceLost` or fatal stream error,
+/// checking the direct `HRESULT` before falling back to message matching.
+pub fn classify_wasapi_error(device_id: &str, err: &wasapi::WasapiError) -> StreamExitReason {
+    let is_invalidated = if let Some(hr) = extract_hresult(err) {
+        hr == AUDCLNT_E_DEVICE_INVALIDATED.0
+    } else {
+        let msg = err.to_string().to_ascii_uppercase();
+        let invalidated_hex = format!("{:08X}", AUDCLNT_E_DEVICE_INVALIDATED.0 as u32);
+        msg.contains(&invalidated_hex)
+            || msg.contains("DEVICE_INVALIDATED")
+            || msg.contains("0x88890004")
+    };
+    if is_invalidated {
         StreamExitReason::DeviceLost {
             device_id: device_id.to_owned(),
             reason: "DAC disconnected".to_owned(),
         }
     } else {
-        StreamExitReason::Error(msg)
+        StreamExitReason::Error(err.to_string())
     }
 }

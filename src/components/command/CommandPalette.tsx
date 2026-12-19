@@ -107,13 +107,13 @@ export function CommandPalette() {
               <Command.Item
                 onSelect={() => {
                   void setOutputMode("Asio").then(() =>
-                    toast.success("Vesper · Switched to ASIO Direct"),
+                    toast.success("Vesper · Switched to ASIO Direct (Beta)"),
                   );
                   close();
                 }}
               >
                 <Headphones className="h-4 w-4 text-[#34D399]" strokeWidth={1.5} />
-                <span>Switch to ASIO Direct Output (Native DSD)</span>
+                <span>Switch to ASIO Direct Output (Beta · Native DSD)</span>
               </Command.Item>
 
               {config && (

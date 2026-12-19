@@ -118,7 +118,7 @@ export function AudioOutputDrawer() {
                         void setOutputMode(next).then(() => {
                           const label =
                             next === "Asio"
-                              ? "ASIO Direct"
+                              ? "ASIO Direct (Beta)"
                               : next === "WasapiExclusive"
                                 ? "WASAPI Exclusive"
                                 : "WASAPI Shared";
@@ -134,7 +134,7 @@ export function AudioOutputDrawer() {
                           WASAPI Exclusive (Event-Driven)
                         </SelectItem>
                         <SelectItem value="Asio">
-                          ASIO Direct (Native DSD512 / 768 kHz)
+                          ASIO Direct (Beta · Native DSD512 / 768 kHz)
                         </SelectItem>
                         <SelectItem value="WasapiShared">
                           WASAPI Shared (System Mixer)
@@ -163,8 +163,9 @@ export function AudioOutputDrawer() {
                 {/* Output Device */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
-                      {isAsio ? "ASIO Driver" : "Output Device (DAC / Endpoint)"}
+                    <label className="inline-flex items-center gap-1.5 text-xs font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+                      <span>{isAsio ? "ASIO Driver" : "Output Device (DAC / Endpoint)"}</span>
+                      {isAsio && <Badge variant="default">Beta</Badge>}
                     </label>
                     <div className="flex items-center gap-2">
                       {isAsio && (
@@ -229,6 +230,11 @@ export function AudioOutputDrawer() {
                       ))}
                     </div>
                   )}
+                  {isAsio && (
+                    <p className="text-[11px] text-[#8A8F98]">
+                      ASIO Direct is in Beta — prefer WASAPI Exclusive unless verified with your DAC driver.
+                    </p>
+                  )}
                   {isAsio && asioDevices.length === 0 && (
                     <p className="text-[11px] text-[#FBBF24]">
                       No registered ASIO drivers found under HKLM\SOFTWARE\ASIO. Install your DAC vendor driver to enable Native DSD512.
@@ -280,7 +286,7 @@ export function AudioOutputDrawer() {
                           Fixed 0 dB (Bit-Perfect)
                         </SelectItem>
                         <SelectItem value="HardwareEndpoint">
-                          Device Hardware Volume (Bit-Perfect)
+                          Device Hardware Volume (DAC circuit-dependent)
                         </SelectItem>
                         <SelectItem value="Software64BitDithered">
                           64-bit Float Dithered (Enhanced &lt; 0 dB)
@@ -360,7 +366,7 @@ export function AudioOutputDrawer() {
                       <SelectContent>
                         <SelectItem value="DoP">DoP v1.1 (DSD over PCM)</SelectItem>
                         <SelectItem value="NativeDsd">
-                          Native DSD Direct (ASIO DSD64–512)
+                          Native DSD Direct (ASIO Beta · DSD64–512)
                         </SelectItem>
                         <SelectItem value="Pcm">
                           Multi-Stage FIR DSD-to-PCM

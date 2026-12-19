@@ -24,6 +24,7 @@ export function TagEditorDrawer() {
   const [discNo, setDiscNo] = useState("");
   const [lyrics, setLyrics] = useState("");
   const [newCoverPath, setNewCoverPath] = useState<string | null>(null);
+  const [newCoverPreviewPath, setNewCoverPreviewPath] = useState<string | null>(null);
   const [removeCover, setRemoveCover] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -40,6 +41,7 @@ export function TagEditorDrawer() {
     setDiscNo(track.discNumber ? String(track.discNumber) : "");
     setLyrics("");
     setNewCoverPath(null);
+    setNewCoverPreviewPath(null);
     setRemoveCover(false);
   }, [track]);
 
@@ -53,8 +55,14 @@ export function TagEditorDrawer() {
       multiple: false,
     });
     if (typeof selected === "string") {
-      setNewCoverPath(selected);
-      setRemoveCover(false);
+      try {
+        const staged = await api.stageCoverPreview(selected);
+        setNewCoverPath(selected);
+        setNewCoverPreviewPath(staged);
+        setRemoveCover(false);
+      } catch (e) {
+        toast.error(String(e));
+      }
     }
   };
 
@@ -88,8 +96,8 @@ export function TagEditorDrawer() {
 
   const previewUrl = removeCover
     ? null
-    : newCoverPath
-      ? coverUrl(newCoverPath)
+    : newCoverPreviewPath
+      ? coverUrl(newCoverPreviewPath)
       : coverUrl(track?.coverPath ?? null);
 
   return (

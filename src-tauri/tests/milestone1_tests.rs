@@ -11,15 +11,22 @@ use std::sync::atomic::Ordering;
 
 use vesper_lib::audio::decoder::AudioSourceDecoder;
 use vesper_lib::audio::dsp::{DspLiveHandles, DspPipeline};
-use vesper_lib::audio::memory_play::{try_preload_track, MemoryPreloadResult};
+use vesper_lib::audio::memory_play::{
+    bytes_per_sample, estimate_decoded_bytes, try_preload_track, MemoryPreloadResult,
+};
 use vesper_lib::audio::output::asio_out::{asio_vtable_slot_count, list_asio_drivers};
-use vesper_lib::audio::output::wasapi_out::STANDARD_PROBE_RATES;
+use vesper_lib::audio::output::wasapi_out::{
+    apply_shared_volume_in_place, classify_wasapi_error, is_device_in_use_error,
+    STANDARD_PROBE_RATES,
+};
+use vesper_lib::audio::output::StreamExitReason;
 use vesper_lib::audio::signal_path::{SignalPath, SignalQuality};
 use vesper_lib::audio::types::{
     AudioConfig, AudioError, AudioFormat, CodecKind, OutputMode, StreamFormatDescriptor,
     TrackRequest, VolumeMode,
 };
 use vesper_lib::platform::open_paths::{is_supported_audio_path, partition_external_paths};
+use windows::Win32::Media::Audio::{AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE};
 
 struct SyntheticPcmDecoder {
     fmt: AudioFormat,
@@ -29,17 +36,31 @@ struct SyntheticPcmDecoder {
 
 impl SyntheticPcmDecoder {
     fn new(sample_rate: u32, channels: u16, total_frames: usize) -> Self {
+        Self::with_format(sample_rate, channels, 24, false, total_frames)
+    }
+
+    fn with_format(
+        sample_rate: u32,
+        channels: u16,
+        bit_depth: u16,
+        is_native_dsd: bool,
+        total_frames: usize,
+    ) -> Self {
         Self {
             fmt: AudioFormat {
-                codec: CodecKind::Flac,
+                codec: if is_native_dsd {
+                    CodecKind::Dsf
+                } else {
+                    CodecKind::Flac
+                },
                 sample_rate,
                 channels,
-                bit_depth: 24,
+                bit_depth,
                 total_frames: Some(total_frames as u64),
                 bitrate_kbps: Some(2304),
                 is_dop: false,
-                is_native_dsd: false,
-                dsd_rate: None,
+                is_native_dsd,
+                dsd_rate: is_native_dsd.then_some(2_822_400),
             },
             total_frames,
             cursor: 0,
@@ -50,6 +71,10 @@ impl SyntheticPcmDecoder {
 impl AudioSourceDecoder for SyntheticPcmDecoder {
     fn format(&self) -> &AudioFormat {
         &self.fmt
+    }
+
+    fn is_native_dsd(&self) -> bool {
+        self.fmt.is_native_dsd
     }
 
     fn decode_next(
@@ -64,13 +89,23 @@ impl AudioSourceDecoder for SyntheticPcmDecoder {
         }
         let take = (self.total_frames - self.cursor).min(512);
         let ch = self.fmt.channels as usize;
+        let max_int = (1u64 << (self.fmt.bit_depth.clamp(1, 32) - 1)).saturating_sub(1) as f64;
         for i in 0..take {
-            let t = (self.cursor + i) as f64 / self.fmt.sample_rate as f64;
-            let s = (2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 0.5;
-            let s_i = (s * 8_388_607.0).round() as i32;
-            for _ in 0..ch {
-                out_f64.push(s);
-                out_i32.push(s_i);
+            if self.fmt.is_native_dsd {
+                let b = ((self.cursor + i) & 0xFF) as u8;
+                let f = (b.count_ones() as f64 - 4.0) * 0.25;
+                for _ in 0..ch {
+                    out_f64.push(f);
+                    out_i32.push(b as i32);
+                }
+            } else {
+                let t = (self.cursor + i) as f64 / self.fmt.sample_rate as f64;
+                let s = (2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 0.5;
+                let s_i = (s * max_int).round() as i32;
+                for _ in 0..ch {
+                    out_f64.push(s);
+                    out_i32.push(s_i);
+                }
             }
         }
         self.cursor += take;
@@ -100,11 +135,54 @@ fn wasapi_probe_rates_include_705_6_and_768_khz() {
 
 #[test]
 fn memory_play_preload_seek_and_budget_fallback() {
-    // Small track fits easily in a 1 MiB budget.
+    // 1. 16-bit stereo PCM uses exactly 2 bytes/sample (6x smaller than dual f64+i32).
+    let mut src16 = SyntheticPcmDecoder::with_format(44_100, 2, 16, false, 4_096);
+    let mut ref16_i32 = Vec::new();
+    let mut tmp_f64 = Vec::new();
+    let mut tmp_i32 = Vec::new();
+    while src16.decode_next(&mut tmp_f64, &mut tmp_i32).unwrap() > 0 {
+        ref16_i32.extend_from_slice(&tmp_i32);
+    }
+    src16.seek(0).unwrap();
+    let est16 = estimate_decoded_bytes(src16.format()).unwrap();
+    assert_eq!(bytes_per_sample(src16.format()), 2);
+    assert_eq!(est16, 4_096 * 2 * 2);
+
+    match try_preload_track(&mut src16, 1024 * 1024).expect("preload 16-bit should succeed") {
+        MemoryPreloadResult::Cached {
+            mut decoder,
+            bytes_used,
+        } => {
+            assert_eq!(bytes_used, est16);
+            let mut got_i32 = Vec::new();
+            let mut got_f64 = Vec::new();
+            loop {
+                let n = decoder.decode_next(&mut tmp_f64, &mut tmp_i32).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got_i32.extend_from_slice(&tmp_i32);
+                got_f64.extend_from_slice(&tmp_f64);
+            }
+            assert_eq!(got_i32, ref16_i32, "16-bit memory play must be bit-exact");
+            assert!((got_f64[10] - (ref16_i32[10] as f64 / 32_768.0)).abs() < 1e-12);
+        }
+        MemoryPreloadResult::SkippedOverBudget { .. } => {
+            panic!("16-bit track should fit inside 1 MiB budget");
+        }
+    }
+
+    // 2. 24-bit stereo PCM uses exactly 4 bytes/sample (3x smaller than dual f64+i32).
     let mut small = SyntheticPcmDecoder::new(48_000, 2, 4_096);
+    assert_eq!(bytes_per_sample(small.format()), 4);
+    let est24 = estimate_decoded_bytes(small.format()).unwrap();
+    assert_eq!(est24, 4_096 * 2 * 4);
     match try_preload_track(&mut small, 1024 * 1024).expect("preload should succeed") {
-        MemoryPreloadResult::Cached { mut decoder, bytes_used } => {
-            assert!(bytes_used > 0);
+        MemoryPreloadResult::Cached {
+            mut decoder,
+            bytes_used,
+        } => {
+            assert_eq!(bytes_used, est24);
             let mut f64_buf = Vec::new();
             let mut i32_buf = Vec::new();
             let n1 = decoder.decode_next(&mut f64_buf, &mut i32_buf).unwrap();
@@ -116,6 +194,30 @@ fn memory_play_preload_seek_and_budget_fallback() {
         }
         MemoryPreloadResult::SkippedOverBudget { .. } => {
             panic!("small track should fit inside 1 MiB budget");
+        }
+    }
+
+    // 3. Native DSD uses exactly 1 byte/sample (12x smaller than dual f64+i32).
+    let mut dsd = SyntheticPcmDecoder::with_format(352_800, 2, 8, true, 2_048);
+    assert_eq!(bytes_per_sample(dsd.format()), 1);
+    let est_dsd = estimate_decoded_bytes(dsd.format()).unwrap();
+    assert_eq!(est_dsd, 2_048 * 2);
+    match try_preload_track(&mut dsd, 1024 * 1024).expect("preload DSD should succeed") {
+        MemoryPreloadResult::Cached {
+            mut decoder,
+            bytes_used,
+        } => {
+            assert_eq!(bytes_used, est_dsd);
+            assert!(decoder.is_native_dsd());
+            let mut f64_buf = Vec::new();
+            let mut i32_buf = Vec::new();
+            let n = decoder.decode_next(&mut f64_buf, &mut i32_buf).unwrap();
+            assert_eq!(n, 1024);
+            assert_eq!(i32_buf[0], 0);
+            assert_eq!(i32_buf[2], 1);
+        }
+        MemoryPreloadResult::SkippedOverBudget { .. } => {
+            panic!("DSD track should fit inside 1 MiB budget");
         }
     }
 
@@ -185,7 +287,14 @@ fn volume_64bit_signal_path_transitions_and_ram_cached_node() {
         None,
     );
     assert_eq!(sp_hw.classification, SignalQuality::BitPerfect);
-    assert!(sp_hw.classification_detail.is_none());
+    assert_eq!(
+        sp_hw.classification_detail.as_deref(),
+        Some("DAC Hardware Vol")
+    );
+    assert!(sp_hw
+        .nodes
+        .iter()
+        .any(|n| n.stage == "Volume" && n.detail.contains("DAC volume circuit")));
 
     // 64-bit Float Dithered Software Volume < 0 dB -> Enhanced (64-bit Volume).
     cfg.volume_mode = VolumeMode::Software64BitDithered;
@@ -289,4 +398,86 @@ fn external_open_paths_filters_supported_extensions() {
     let (files, dirs) = partition_external_paths(&["nonexistent_file.flac".to_owned()]);
     assert!(files.is_empty());
     assert!(dirs.is_empty());
+}
+
+#[test]
+fn wasapi_shared_volume_scales_integer_and_float_pcm() {
+    let base_desc = |bits: u16, valid: u16, is_float: bool| StreamFormatDescriptor {
+        sample_rate: 48_000,
+        channels: 2,
+        bits_per_sample: bits,
+        valid_bits_per_sample: valid,
+        is_float,
+        is_dop: false,
+        is_native_dsd: false,
+    };
+
+    // 16-bit signed integer PCM
+    let mut b16 = Vec::new();
+    for s in [20_000_i16, -10_000_i16] {
+        b16.extend_from_slice(&s.to_le_bytes());
+    }
+    apply_shared_volume_in_place(&mut b16, base_desc(16, 16, false), 0.5);
+    assert_eq!(i16::from_le_bytes([b16[0], b16[1]]), 10_000);
+    assert_eq!(i16::from_le_bytes([b16[2], b16[3]]), -5_000);
+
+    // 24-bit packed signed integer PCM
+    let mut b24 = Vec::new();
+    for s in [4_000_000_i32, -2_000_000_i32] {
+        let le = s.to_le_bytes();
+        b24.extend_from_slice(&le[..3]);
+    }
+    apply_shared_volume_in_place(&mut b24, base_desc(24, 24, false), 0.5);
+    let unpack24 = |c: &[u8]| -> i32 {
+        let raw = (c[0] as u32) | ((c[1] as u32) << 8) | ((c[2] as u32) << 16);
+        if (raw & 0x0080_0000) != 0 {
+            (raw | 0xFF00_0000) as i32
+        } else {
+            raw as i32
+        }
+    };
+    assert_eq!(unpack24(&b24[0..3]), 2_000_000);
+    assert_eq!(unpack24(&b24[3..6]), -1_000_000);
+
+    // 24-in-32 signed integer PCM (low byte must remain zeroed)
+    let mut b24in32 = Vec::new();
+    b24in32.extend_from_slice(&(4_000_000_i32 << 8).to_le_bytes());
+    apply_shared_volume_in_place(&mut b24in32, base_desc(32, 24, false), 0.5);
+    let v24in32 = i32::from_le_bytes(b24in32[0..4].try_into().unwrap());
+    assert_eq!(v24in32 & 0xFF, 0);
+    assert_eq!(v24in32 >> 8, 2_000_000);
+
+    // 32-bit signed integer PCM
+    let mut b32 = Vec::new();
+    b32.extend_from_slice(&1_000_000_000_i32.to_le_bytes());
+    apply_shared_volume_in_place(&mut b32, base_desc(32, 32, false), 0.25);
+    assert_eq!(
+        i32::from_le_bytes(b32[0..4].try_into().unwrap()),
+        250_000_000
+    );
+
+    // 32-bit float PCM
+    let mut bf32 = Vec::new();
+    bf32.extend_from_slice(&0.8_f32.to_le_bytes());
+    apply_shared_volume_in_place(&mut bf32, base_desc(32, 32, true), 0.5);
+    assert!((f32::from_le_bytes(bf32[0..4].try_into().unwrap()) - 0.4).abs() < 1e-6);
+}
+
+#[test]
+fn wasapi_error_classification_uses_direct_hresult() {
+    let err_invalidated =
+        wasapi::WasapiError::Windows(windows::core::Error::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED));
+    assert!(matches!(
+        classify_wasapi_error("dac-1", &err_invalidated),
+        StreamExitReason::DeviceLost { .. }
+    ));
+    assert!(!is_device_in_use_error(&err_invalidated));
+
+    let err_in_use =
+        wasapi::WasapiError::Windows(windows::core::Error::from_hresult(AUDCLNT_E_DEVICE_IN_USE));
+    assert!(is_device_in_use_error(&err_in_use));
+    assert!(matches!(
+        classify_wasapi_error("dac-1", &err_in_use),
+        StreamExitReason::Error(_)
+    ));
 }

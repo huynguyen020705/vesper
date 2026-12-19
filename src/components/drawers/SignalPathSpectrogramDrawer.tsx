@@ -76,7 +76,9 @@ export function SignalPathSpectrogramDrawer() {
               {signalPath && (
                 <Badge variant={badgeVariant}>
                   {signalPath.classification === "BitPerfect"
-                    ? "Bit-Perfect"
+                    ? signalPath.classificationDetail
+                      ? `Bit-Perfect (${signalPath.classificationDetail})`
+                      : "Bit-Perfect"
                     : signalPath.classificationDetail
                       ? `${signalPath.classification} (${signalPath.classificationDetail})`
                       : signalPath.classification}
@@ -141,6 +143,12 @@ export function SignalPathSpectrogramDrawer() {
                     Reset Clip
                   </Button>
                 </div>
+
+                {signalPath?.classificationDetail === "DAC Hardware Vol" && (
+                  <div className="mb-2 rounded-xl border border-[#34D399]/20 bg-[#34D399]/[0.06] px-4 py-2 text-[11px] text-[#A7F3D0]">
+                    Hardware Endpoint Volume forwards gain to the DAC/endpoint — bit-exact preservation depends on your DAC&apos;s volume circuit.
+                  </div>
+                )}
 
                 {!signalPath ? (
                   <div className="py-12 text-center text-[13px] text-[#8A8F98]">

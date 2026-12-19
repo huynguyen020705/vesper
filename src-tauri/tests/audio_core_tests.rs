@@ -288,7 +288,9 @@ fn resampler_upsampling_2x_4x_fixed_and_fallback_notice() {
 
     let mut fft = RealtimeFftAnalyzer::new(88_200);
     let tail_mono: Vec<f32> = output
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .skip(written / 2)
         .take(2048)
         .map(|f| f[0] as f32)
@@ -325,6 +327,117 @@ fn resampler_linear_vs_minimum_phase_impulse_response() {
     assert!(
         min_peak < lin_peak,
         "minimum phase peak ({min_peak}) must precede linear phase peak ({lin_peak})"
+    );
+
+    // Real resampler impulse response check (44.1 kHz -> 176.4 kHz):
+    // True polyphase minimum-phase must have virtually zero pre-ringing before peak.
+    let imp_idx = 2048usize;
+    let total_in = 4096usize;
+    let mut impulse = vec![0.0f64; total_in];
+    impulse[imp_idx] = 1.0;
+
+    let mut min_rs = VesperResampler::new(
+        44_100,
+        176_400,
+        1,
+        FilterPhase::MinimumPhase,
+        FilterRollOff::Steep,
+    )
+    .unwrap();
+    let mut min_out = Vec::new();
+    min_rs.process_interleaved(&impulse, &mut min_out).unwrap();
+    min_rs.flush(&mut min_out).unwrap();
+
+    let (min_out_peak_idx, _) = min_out
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+        .unwrap();
+    let total_energy_min: f64 = min_out.iter().map(|s| s * s).sum();
+
+    // Linear-phase reference for contrast.
+    let mut lin_rs = VesperResampler::new(
+        44_100,
+        176_400,
+        1,
+        FilterPhase::LinearPhase,
+        FilterRollOff::Steep,
+    )
+    .unwrap();
+    let mut lin_out = Vec::new();
+    lin_rs.process_interleaved(&impulse, &mut lin_out).unwrap();
+    lin_rs.flush(&mut lin_out).unwrap();
+
+    let (lin_out_peak_idx, _) = lin_out
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+        .unwrap();
+
+    // True polyphase minimum-phase must exhibit zero oscillatory pre-ringing before peak:
+    // every pre-peak sample stays non-negative (strictly causal rise) and energy before the
+    // causal main lobe (`peak - 12` output samples at 4x) is virtually zero (< 0.1%).
+    let min_pre_slice = &min_out[..min_out_peak_idx];
+    let min_pre_neg = min_pre_slice.iter().copied().fold(0.0_f64, f64::min);
+    let min_far_pre_energy: f64 = min_out[..min_out_peak_idx.saturating_sub(12)]
+        .iter()
+        .map(|s| s * s)
+        .sum();
+    let min_far_pre_ratio = min_far_pre_energy / total_energy_min.max(1e-18);
+
+    // Linear-phase reference exhibits substantial negative pre-ringing before its peak.
+    let lin_pre_slice = &lin_out[..lin_out_peak_idx];
+    let lin_pre_neg = lin_pre_slice.iter().copied().fold(0.0_f64, f64::min);
+
+    assert!(
+        min_pre_neg > -1e-3,
+        "true polyphase minimum-phase must have zero negative pre-ringing before peak, got min={min_pre_neg:.5}"
+    );
+    assert!(
+        min_far_pre_ratio < 0.001,
+        "true polyphase minimum-phase energy before causal main lobe must be < 0.1%, got {:.4}%",
+        min_far_pre_ratio * 100.0
+    );
+    assert!(
+        lin_pre_neg < -0.1,
+        "linear-phase reference should exhibit negative pre-ringing sidelobes, got min={lin_pre_neg:.5}"
+    );
+    assert!(
+        min_out_peak_idx < lin_out_peak_idx,
+        "minimum-phase peak latency ({min_out_peak_idx}) must precede linear-phase ({lin_out_peak_idx})"
+    );
+
+    // Verify MinimumPhase sine-wave accuracy at 44.1 -> 384 kHz (non-integer cross-family ratio).
+    let mut sine_rs = VesperResampler::new(
+        44_100,
+        384_000,
+        2,
+        FilterPhase::MinimumPhase,
+        FilterRollOff::Steep,
+    )
+    .unwrap();
+    let mut sine_in = Vec::with_capacity(4096 * 2);
+    for i in 0..4096 {
+        let s = (2.0 * PI * 1000.0 * i as f64 / 44_100.0).sin() * 0.7;
+        sine_in.push(s);
+        sine_in.push(s);
+    }
+    let mut sine_out = Vec::new();
+    let written = sine_rs.process_interleaved(&sine_in, &mut sine_out).unwrap();
+    let mut fft = RealtimeFftAnalyzer::new(384_000);
+    let tail_mono: Vec<f32> = sine_out
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .skip(written / 2)
+        .take(4096)
+        .map(|f| f[0] as f32)
+        .collect();
+    fft.push_samples(&tail_mono);
+    let peak_hz = fft.dominant_frequency_hz();
+    assert!(
+        (peak_hz - 1000.0).abs() < 120.0,
+        "minimum-phase 44.1->384 kHz dominant frequency should stay near 1000 Hz, got {peak_hz}"
     );
 }
 

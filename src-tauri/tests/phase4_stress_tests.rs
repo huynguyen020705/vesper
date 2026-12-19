@@ -24,6 +24,12 @@ static STRESS_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Exclusive WASAPI tests cannot share the same physical DAC concurrently.
 static HARDWARE_LOCK: Mutex<()> = Mutex::new(());
 
+fn has_audio_render_device() -> bool {
+    vesper_lib::audio::output::wasapi_out::list_output_devices()
+        .map(|d| !d.is_empty())
+        .unwrap_or(false)
+}
+
 fn temp_flac(name: &str) -> PathBuf {
     let id = STRESS_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join("vesper_phase4_tests");
@@ -116,6 +122,10 @@ fn write_stereo_flac_16(path: &Path, sample_rate: u32, seconds: usize) {
 
 #[test]
 fn hot_switch_exclusive_shared_upsampling_and_seek_no_crash() {
+    if !has_audio_render_device() {
+        eprintln!("Skipping hardware test: no WASAPI render endpoint detected (headless CI)");
+        return;
+    }
     let _hw = HARDWARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let flac = temp_flac("hot_switch_44k1.flac");
     write_stereo_flac_16(&flac, 44_100, 3);
@@ -306,6 +316,10 @@ fn memory_stability_1000_dsp_ringbuf_fft_cycles() {
 
 #[test]
 fn position_ms_consistent_under_upsampling_and_seek() {
+    if !has_audio_render_device() {
+        eprintln!("Skipping hardware test: no WASAPI render endpoint detected (headless CI)");
+        return;
+    }
     let _hw = HARDWARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let flac = temp_flac("pos_upsample.flac");
     write_stereo_flac_16(&flac, 44_100, 3);
@@ -347,6 +361,10 @@ fn position_ms_consistent_under_upsampling_and_seek() {
 
 #[test]
 fn mid_track_switch_after_seek_resets_position_to_zero() {
+    if !has_audio_render_device() {
+        eprintln!("Skipping hardware test: no WASAPI render endpoint detected (headless CI)");
+        return;
+    }
     let _hw = HARDWARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let track_a = temp_flac("switch_reset_a.flac");
     let track_b = temp_flac("switch_reset_b.flac");
@@ -445,8 +463,39 @@ fn resampler_fft_384khz_throughput_far_exceeds_realtime() {
     );
     assert!(written > 600_000);
     assert!(
-        elapsed.as_secs_f64() < 1.0,
-        "384 kHz upsampling must easily beat 1x realtime; took {:.3}s",
+        elapsed.as_secs_f64() < 0.1,
+        "Linear-phase 384 kHz upsampling must exceed 20x realtime (<100ms); took {:.3}s",
         elapsed.as_secs_f64()
+    );
+
+    // Benchmark true polyphase Minimum-Phase 44.1 kHz -> 384 kHz (2s stereo).
+    let mut min_resampler = VesperResampler::new(
+        44_100,
+        384_000,
+        2,
+        FilterPhase::MinimumPhase,
+        FilterRollOff::Steep,
+    )
+    .unwrap();
+    let mut min_out = Vec::new();
+    let min_start = Instant::now();
+    let min_written = min_resampler
+        .process_interleaved(&input, &mut min_out)
+        .unwrap();
+    let min_elapsed = min_start.elapsed();
+    let min_rt = 2.0 / min_elapsed.as_secs_f64().max(1e-6);
+
+    println!(
+        "Polyphase Min-Phase 44.1kHz->384kHz (2s stereo): produced {} frames in {:.1} ms ({:.1}x realtime)",
+        min_written,
+        min_elapsed.as_secs_f64() * 1000.0,
+        min_rt
+    );
+    assert!(min_written > 600_000);
+    assert!(
+        min_rt > 20.0,
+        "Minimum-phase 384 kHz upsampling must exceed 20x realtime; got {:.1}x ({:.1} ms)",
+        min_rt,
+        min_elapsed.as_secs_f64() * 1000.0
     );
 }

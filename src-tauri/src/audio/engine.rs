@@ -666,10 +666,10 @@ fn run_decoder_orchestrator(
                         // Different sample rate / bit depth: drain current WASAPI buffer cleanly,
                         // close stream, and re-open at the new native rate without glitching.
                         telemetry.rt.drain_before_exit.store(true, Ordering::Release);
-                        if let Some(mut old) = session.take() {
-                            if let Some(j) = old.render_join.take() {
-                                let _ = j.join();
-                            }
+                        if let Some(mut old) = session.take()
+                            && let Some(j) = old.render_join.take()
+                        {
+                            let _ = j.join();
                         }
                         telemetry.rt.drain_before_exit.store(false, Ordering::Release);
                         telemetry.position_offset_ms.store(0, Ordering::Release);
@@ -688,10 +688,10 @@ fn run_decoder_orchestrator(
                 } else {
                     // No next track: drain hardware buffer and stop cleanly.
                     telemetry.rt.drain_before_exit.store(true, Ordering::Release);
-                    if let Some(mut old) = session.take() {
-                        if let Some(j) = old.render_join.take() {
-                            let _ = j.join();
-                        }
+                    if let Some(mut old) = session.take()
+                        && let Some(j) = old.render_join.take()
+                    {
+                        let _ = j.join();
                     }
                     telemetry.rt.drain_before_exit.store(false, Ordering::Release);
                     set_state(&telemetry, &event_tx, PlaybackState::Stopped);

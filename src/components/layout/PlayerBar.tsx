@@ -333,7 +333,7 @@ export function PlayerBar() {
               {volumeLocked
                 ? "Fixed 0 dB Bit-Perfect output — control volume on your DAC/amp"
                 : isExclusive && config?.volume_mode === "HardwareEndpoint"
-                  ? `Hardware Endpoint Volume (Bit-Perfect): ${Math.round(volume * 100)}%`
+                  ? `DAC Hardware Volume (bit-exactness depends on DAC circuit): ${Math.round(volume * 100)}%`
                   : isExclusive && config?.volume_mode === "Software64BitDithered"
                     ? `64-bit Float Dithered Volume (Enhanced): ${Math.round(volume * 100)}%`
                     : `Shared volume: ${Math.round(volume * 100)}%`}

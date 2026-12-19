@@ -2,6 +2,7 @@
 //! (`v0/v1 → v2 → v3`) and automatic pre-migration backups.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -209,6 +210,41 @@ impl LibraryDb {
             }
         }
         Ok(removed)
+    }
+
+    /// Migrates any existing `cover_path` entries pointing outside `covers_dir` into the
+    /// restricted `$APPCACHE/covers` cache so `assetProtocol.scope` stays least-privilege.
+    pub fn migrate_external_covers_to_cache(
+        &self,
+        covers_dir: &Path,
+    ) -> Result<usize, LibraryError> {
+        let _ = fs::create_dir_all(covers_dir);
+        let cache_prefix = covers_dir.to_string_lossy().to_ascii_lowercase();
+        let distinct_covers: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT cover_path FROM tracks WHERE cover_path IS NOT NULL AND cover_path != ''",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let mut migrated = 0usize;
+        let conn = self.conn.lock();
+        for old_path in distinct_covers {
+            if old_path.to_ascii_lowercase().starts_with(&cache_prefix) {
+                continue;
+            }
+            if let Some(cached) =
+                crate::library::scanner::cache_cover_file(Path::new(&old_path), covers_dir)
+            {
+                migrated += conn.execute(
+                    "UPDATE tracks SET cover_path = ?1 WHERE cover_path = ?2",
+                    params![cached, old_path],
+                )?;
+            }
+        }
+        Ok(migrated)
     }
 
     pub fn get_track_by_id(&self, id: i64) -> Result<Option<TrackRecord>, LibraryError> {

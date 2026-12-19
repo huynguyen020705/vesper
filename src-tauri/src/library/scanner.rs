@@ -78,7 +78,9 @@ pub fn scan_folders(
         let Ok(sheet) = parse_cue_file(cue_path) else {
             continue;
         };
-        let folder_cover = cue_path.parent().and_then(find_folder_cover);
+        let folder_cover = cue_path
+            .parent()
+            .and_then(|dir| find_folder_cover(dir, covers_dir));
 
         for ct in sheet.tracks {
             if !ct.audio_file.exists() {
@@ -127,7 +129,9 @@ pub fn scan_folders(
         let Ok(iso_tracks) = parse_sacd_iso_tracks(iso_path) else {
             continue;
         };
-        let folder_cover = iso_path.parent().and_then(find_folder_cover);
+        let folder_cover = iso_path
+            .parent()
+            .and_then(|dir| find_folder_cover(dir, covers_dir));
         let modified_secs = fs::metadata(iso_path)
             .and_then(|m| m.modified())
             .ok()
@@ -182,7 +186,9 @@ pub fn scan_folders(
         if cue_referenced.contains(path) {
             continue;
         }
-        let folder_cover = path.parent().and_then(find_folder_cover);
+        let folder_cover = path
+            .parent()
+            .and_then(|dir| find_folder_cover(dir, covers_dir));
         let track = inspect_audio_file(path, covers_dir, folder_cover.as_deref());
         batch.push(track);
 
@@ -263,19 +269,19 @@ pub(crate) fn inspect_audio_file(
     };
 
     // Fast path for DSD files using our native parser.
-    if ext == "DSF" || ext == "DFF" {
-        if let Ok(dec) = open_decoder(&TrackRequest::from_path(path), DsdMode::DoP) {
-            let fmt = dec.format();
-            track.codec = fmt.codec.badge_label().to_owned();
-            track.sample_rate = fmt.dsd_rate.unwrap_or(fmt.sample_rate);
-            track.bit_depth = 1;
-            track.channels = fmt.channels;
-            track.bitrate_kbps = fmt.bitrate_kbps;
-            if let Some(frames) = fmt.total_frames
-                && fmt.sample_rate > 0
-            {
-                track.duration_ms = (frames * 1000) / fmt.sample_rate as u64;
-            }
+    if (ext == "DSF" || ext == "DFF")
+        && let Ok(dec) = open_decoder(&TrackRequest::from_path(path), DsdMode::DoP)
+    {
+        let fmt = dec.format();
+        track.codec = fmt.codec.badge_label().to_owned();
+        track.sample_rate = fmt.dsd_rate.unwrap_or(fmt.sample_rate);
+        track.bit_depth = 1;
+        track.channels = fmt.channels;
+        track.bitrate_kbps = fmt.bitrate_kbps;
+        if let Some(frames) = fmt.total_frames
+            && fmt.sample_rate > 0
+        {
+            track.duration_ms = (frames * 1000) / fmt.sample_rate as u64;
         }
     }
 
@@ -483,7 +489,26 @@ fn cache_cover_art(bytes: &[u8], covers_dir: &Path) -> Option<String> {
     Some(out_path.to_string_lossy().into_owned())
 }
 
-pub(crate) fn find_folder_cover(dir: &Path) -> Option<String> {
+/// Reads an external cover image file (up to 15 MB), validates its image signature,
+/// caches it inside `covers_dir` (content-hashed), and returns the cached path.
+pub(crate) fn cache_cover_file(src_path: &Path, covers_dir: &Path) -> Option<String> {
+    const MAX_COVER_BYTES: u64 = 15 * 1024 * 1024;
+    let meta = fs::metadata(src_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COVER_BYTES {
+        return None;
+    }
+    let bytes = fs::read(src_path).ok()?;
+    let is_image = bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+    if !is_image {
+        return None;
+    }
+    let _ = fs::create_dir_all(covers_dir);
+    cache_cover_art(&bytes, covers_dir)
+}
+
+pub(crate) fn find_folder_cover(dir: &Path, covers_dir: &Path) -> Option<String> {
     const NAMES: &[&str] = &[
         "cover.jpg",
         "cover.png",
@@ -497,7 +522,7 @@ pub(crate) fn find_folder_cover(dir: &Path) -> Option<String> {
     for name in NAMES {
         let candidate = dir.join(name);
         if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
+            return cache_cover_file(&candidate, covers_dir);
         }
     }
     None

@@ -443,3 +443,12 @@ pub fn fetch_and_save_lyrics(
 pub fn check_for_updates() -> Result<crate::library::UpdateCheckResult, String> {
     crate::platform::updater::check_github_update().map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub fn stage_cover_preview(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<String, String> {
+    crate::library::scanner::cache_cover_file(Path::new(&source_path), &state.covers_dir)
+        .ok_or_else(|| "Selected file is not a supported cover image (PNG, JPEG, or WebP)".to_owned())
+}

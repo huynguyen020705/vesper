@@ -83,7 +83,7 @@ impl Bs2bCrossfeed {
         if !self.enabled || channels != 2 {
             return;
         }
-        for frame in interleaved.chunks_exact_mut(2) {
+        for frame in interleaved.as_chunks_mut::<2>().0 {
             let l_in = frame[0];
             let r_in = frame[1];
 
