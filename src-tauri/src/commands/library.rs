@@ -225,3 +225,221 @@ pub fn get_lyrics(state: State<'_, AppState>, track_id: i64) -> Result<LyricsPay
         .ok_or_else(|| "track not found".to_owned())?;
     Ok(load_lyrics_for_track(Path::new(&track.path)))
 }
+
+#[tauri::command]
+pub fn start_loudness_scan(app: AppHandle, state: State<'_, AppState>, force: bool) {
+    let db = Arc::clone(&state.db);
+    let is_analyzing = Arc::clone(&state.is_analyzing);
+    let cancel_analysis = Arc::clone(&state.cancel_analysis);
+    let app_emit = app.clone();
+    crate::library::analysis_worker::spawn_analysis_worker(
+        db,
+        is_analyzing,
+        cancel_analysis,
+        force,
+        move |prog| {
+            let _ = app_emit.emit("library://analysis-progress", &prog);
+            if !prog.running {
+                let _ = app_emit.emit("library://updated", 0usize);
+            }
+        },
+    );
+}
+
+#[tauri::command]
+pub fn cancel_loudness_scan(state: State<'_, AppState>) {
+    state
+        .cancel_analysis
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[tauri::command]
+pub fn analyze_single_track(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track_id: i64,
+) -> Result<TrackRecord, String> {
+    let track = state
+        .db
+        .get_track_by_id(track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "track not found".to_owned())?;
+    let req = crate::state::track_to_request(&track);
+    let res = crate::library::analysis_worker::analyze_track_loudness_and_dr(&req)
+        .map_err(|e| e.to_string())?;
+    state
+        .db
+        .update_track_analysis(
+            track_id,
+            res.replay_gain_track_db,
+            res.true_peak_dbtp,
+            res.dr_score,
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = state
+        .db
+        .update_album_analysis(&track.album, &track.album_artist);
+    let updated = state
+        .db
+        .get_track_by_id(track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "track not found".to_owned())?;
+    let _ = app.emit("library://updated", 0usize);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn edit_track_tags(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track_id: i64,
+    payload: crate::library::TagEditPayload,
+) -> Result<TrackRecord, String> {
+    let track = state
+        .db
+        .get_track_by_id(track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "track not found".to_owned())?;
+    let cover_change = crate::library::tag_editor::write_track_tags(
+        &track,
+        &payload,
+        &state.covers_dir,
+    )
+    .map_err(|e| e.to_string())?;
+    let canonical =
+        crate::library::scanner::canonical_album_key(&payload.album_artist, &payload.album);
+    state
+        .db
+        .update_track_metadata(track_id, &payload, cover_change, &canonical)
+        .map_err(|e| e.to_string())?;
+    let updated = state
+        .db
+        .get_track_by_id(track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "track not found".to_owned())?;
+    let _ = app.emit("library://updated", 0usize);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn get_album_editions(
+    state: State<'_, AppState>,
+    canonical_key: String,
+) -> Result<Vec<AlbumSummary>, String> {
+    state
+        .db
+        .get_album_editions(&canonical_key)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn query_focus_tracks(
+    state: State<'_, AppState>,
+    filter: crate::library::FocusFilter,
+) -> Result<Vec<TrackRecord>, String> {
+    state
+        .db
+        .query_tracks_focus(&filter)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_smart_playlists(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::library::SmartPlaylist>, String> {
+    state.db.get_smart_playlists().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_smart_playlist(
+    state: State<'_, AppState>,
+    name: String,
+    filter: crate::library::FocusFilter,
+) -> Result<crate::library::SmartPlaylist, String> {
+    state
+        .db
+        .create_smart_playlist(&name, &filter)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_smart_playlist(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    state
+        .db
+        .delete_smart_playlist(id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_smart_playlist_tracks(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<Vec<TrackRecord>, String> {
+    state
+        .db
+        .get_smart_playlist_tracks(id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_m3u8_playlist(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<crate::library::M3uImportResult, String> {
+    crate::library::m3u::import_m3u8(Path::new(&path), &state.db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn export_m3u8_playlist(
+    state: State<'_, AppState>,
+    playlist_id: i64,
+    path: String,
+) -> Result<(), String> {
+    let tracks = state
+        .db
+        .get_playlist_tracks(playlist_id)
+        .map_err(|e| e.to_string())?;
+    crate::library::m3u::export_m3u8(Path::new(&path), &tracks).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_play_history(
+    state: State<'_, AppState>,
+    limit: u32,
+) -> Result<Vec<crate::library::PlayHistoryEntry>, String> {
+    state.db.get_play_history(limit).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_listening_stats(
+    state: State<'_, AppState>,
+) -> Result<crate::library::ListeningStats, String> {
+    state.db.get_listening_stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn fetch_and_save_lyrics(
+    state: State<'_, AppState>,
+    track_id: i64,
+    save_local: bool,
+) -> Result<crate::library::FetchedLyricsResult, String> {
+    let track = state
+        .db
+        .get_track_by_id(track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "track not found".to_owned())?;
+    crate::library::lyrics_fetcher::fetch_and_save_lrc(
+        Path::new(&track.path),
+        &track.title,
+        &track.artist,
+        &track.album,
+        track.duration_ms / 1000,
+        save_local,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn check_for_updates() -> Result<crate::library::UpdateCheckResult, String> {
+    crate::platform::updater::check_github_update().map_err(|e| e.to_string())
+}

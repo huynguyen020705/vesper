@@ -1,0 +1,256 @@
+import { useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { Drawer } from "vaul";
+import { Disc3, ImagePlus, Save, Trash2, X } from "lucide-react";
+import { toast } from "sonner";
+import { api, coverUrl } from "@/lib/tauri";
+import { useLibraryStore } from "@/stores/useLibraryStore";
+import { useUiStore } from "@/stores/useUiStore";
+import { Button } from "@/components/ui/button";
+
+export function TagEditorDrawer() {
+  const track = useUiStore((s) => s.tagEditorTrack);
+  const openTagEditor = useUiStore((s) => s.openTagEditor);
+  const refreshAll = useLibraryStore((s) => s.refreshAll);
+
+  const [title, setTitle] = useState("");
+  const [artist, setArtist] = useState("");
+  const [albumArtist, setAlbumArtist] = useState("");
+  const [album, setAlbum] = useState("");
+  const [composer, setComposer] = useState("");
+  const [year, setYear] = useState("");
+  const [genre, setGenre] = useState("");
+  const [trackNo, setTrackNo] = useState("");
+  const [discNo, setDiscNo] = useState("");
+  const [lyrics, setLyrics] = useState("");
+  const [newCoverPath, setNewCoverPath] = useState<string | null>(null);
+  const [removeCover, setRemoveCover] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!track) return;
+    setTitle(track.title);
+    setArtist(track.artist);
+    setAlbumArtist(track.albumArtist);
+    setAlbum(track.album);
+    setComposer(track.composer ?? "");
+    setYear(track.year ? String(track.year) : "");
+    setGenre(track.genre ?? "");
+    setTrackNo(track.trackNumber ? String(track.trackNumber) : "");
+    setDiscNo(track.discNumber ? String(track.discNumber) : "");
+    setLyrics("");
+    setNewCoverPath(null);
+    setRemoveCover(false);
+  }, [track]);
+
+  const isVirtual =
+    Boolean(track?.cueStartFrame !== null && track?.cueStartFrame !== undefined) ||
+    Boolean(track?.isoTrackIndex !== null && track?.isoTrackIndex !== undefined);
+
+  const handlePickCover = async () => {
+    const selected = await open({
+      filters: [{ name: "Cover Image", extensions: ["jpg", "jpeg", "png", "webp"] }],
+      multiple: false,
+    });
+    if (typeof selected === "string") {
+      setNewCoverPath(selected);
+      setRemoveCover(false);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!track || isVirtual) return;
+    setSaving(true);
+    try {
+      await api.editTrackTags(track.id, {
+        title: title.trim() || track.title,
+        artist: artist.trim() || track.artist,
+        albumArtist: albumArtist.trim() || track.albumArtist,
+        album: album.trim() || track.album,
+        composer: composer.trim() || null,
+        year: year.trim() ? Number(year) : null,
+        genre: genre.trim() || null,
+        trackNumber: trackNo.trim() ? Number(trackNo) : null,
+        discNumber: discNo.trim() ? Number(discNo) : null,
+        embeddedLyrics: lyrics.trim() ? lyrics : null,
+        coverImagePath: newCoverPath,
+        removeCover,
+      });
+      await refreshAll();
+      toast.success("Tags saved to file & library");
+      openTagEditor(null);
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const previewUrl = removeCover
+    ? null
+    : newCoverPath
+      ? coverUrl(newCoverPath)
+      : coverUrl(track?.coverPath ?? null);
+
+  return (
+    <Drawer.Root
+      open={track !== null}
+      onOpenChange={(next) => {
+        if (!next) openTagEditor(null);
+      }}
+    >
+      <Drawer.Portal>
+        <Drawer.Overlay className="fixed inset-0 z-[55] bg-black/60 backdrop-blur-[2px]" />
+        <Drawer.Content className="fixed inset-x-0 bottom-0 z-[60] mx-auto max-w-[760px] rounded-t-2xl border border-b-0 border-white/[0.1] bg-[#111317] text-[#F3F4F6] shadow-2xl outline-none">
+          <div className="mx-auto mt-3 h-1 w-10 rounded-full bg-white/[0.18]" />
+
+          <div className="flex items-center justify-between px-6 pt-4 pb-3">
+            <div>
+              <Drawer.Title className="text-[15px] font-semibold">
+                Tag & Cover Art Editor
+              </Drawer.Title>
+              <p className="truncate text-[11px] text-[#5B6069] max-w-[600px]">
+                {track?.path}
+              </p>
+            </div>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => openTagEditor(null)}
+            >
+              <X className="h-4 w-4" strokeWidth={1.5} />
+            </Button>
+          </div>
+
+          <div className="max-h-[68vh] overflow-y-auto px-6 pb-7 space-y-4">
+            {isVirtual && (
+              <div className="rounded-xl border border-[#FBBF24]/30 bg-[#FBBF24]/10 px-4 py-2.5 text-xs text-[#FBBF24]">
+                Virtual tracks from `.cue` sheets or SACD `.iso` images are read-only.
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-5">
+              {/* Cover Art Preview */}
+              <div className="flex flex-col items-center gap-2 shrink-0">
+                <div className="h-28 w-28 overflow-hidden rounded-xl border border-white/[0.1] bg-[#0A0B0D]">
+                  {previewUrl ? (
+                    <img
+                      src={previewUrl}
+                      alt=""
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-[#3A3E47]">
+                      <Disc3 className="h-9 w-9" strokeWidth={1.25} />
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={isVirtual}
+                    onClick={() => void handlePickCover()}
+                  >
+                    <ImagePlus className="h-3 w-3" strokeWidth={1.5} />
+                    <span>Art</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={isVirtual}
+                    onClick={() => {
+                      setNewCoverPath(null);
+                      setRemoveCover(true);
+                    }}
+                    title="Remove Cover Art"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-[#F87171]" strokeWidth={1.5} />
+                  </Button>
+                </div>
+              </div>
+
+              {/* Metadata Fields */}
+              <div className="grid flex-1 grid-cols-1 sm:grid-cols-2 gap-3">
+                <Field label="Title" value={title} onChange={setTitle} disabled={isVirtual} />
+                <Field label="Artist" value={artist} onChange={setArtist} disabled={isVirtual} />
+                <Field label="Album" value={album} onChange={setAlbum} disabled={isVirtual} />
+                <Field
+                  label="Album Artist"
+                  value={albumArtist}
+                  onChange={setAlbumArtist}
+                  disabled={isVirtual}
+                />
+                <Field
+                  label="Composer"
+                  value={composer}
+                  onChange={setComposer}
+                  disabled={isVirtual}
+                />
+                <Field label="Genre" value={genre} onChange={setGenre} disabled={isVirtual} />
+                <div className="grid grid-cols-3 gap-2 sm:col-span-2">
+                  <Field label="Year" value={year} onChange={setYear} disabled={isVirtual} />
+                  <Field label="Track #" value={trackNo} onChange={setTrackNo} disabled={isVirtual} />
+                  <Field label="Disc #" value={discNo} onChange={setDiscNo} disabled={isVirtual} />
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-[#8A8F98]">
+                Embedded Lyrics (leave blank to keep existing)
+              </label>
+              <textarea
+                value={lyrics}
+                onChange={(e) => setLyrics(e.target.value)}
+                disabled={isVirtual}
+                rows={4}
+                placeholder="Paste plain or synced LRC lyrics to embed directly inside the audio file..."
+                className="w-full rounded-lg border border-white/[0.08] bg-[#0A0B0D] px-3 py-2 text-xs text-[#F3F4F6] placeholder:text-[#5B6069] focus:border-[#818CF8] focus:outline-none disabled:opacity-50"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <Button variant="ghost" size="sm" onClick={() => openTagEditor(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant="default"
+                size="sm"
+                disabled={isVirtual || saving}
+                onClick={() => void handleSave()}
+              >
+                <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>{saving ? "Saving..." : "Save Tags"}</span>
+              </Button>
+            </div>
+          </div>
+        </Drawer.Content>
+      </Drawer.Portal>
+    </Drawer.Root>
+  );
+}
+
+function Field({
+  label,
+  value,
+  onChange,
+  disabled,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  disabled: boolean;
+}) {
+  return (
+    <div className="space-y-1">
+      <label className="text-[11px] text-[#8A8F98]">{label}</label>
+      <input
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={disabled}
+        className="h-8 w-full rounded-lg border border-white/[0.08] bg-[#0A0B0D] px-2.5 text-xs text-[#F3F4F6] focus:border-[#818CF8] focus:outline-none disabled:opacity-50"
+      />
+    </div>
+  );
+}

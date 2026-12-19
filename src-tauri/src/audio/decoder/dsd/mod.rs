@@ -1,11 +1,14 @@
-//! Native pure-Rust DSD (`.dsf` / `.dff`) parser with DoP v1.1 and FIR DSD-to-PCM support.
+//! Native pure-Rust DSD (`.dsf` / `.dff`) parser with DoP v1.1, Native DSD,
+//! and 3-stage polyphase/half-band FIR DSD-to-PCM decimation.
 
-use std::f64::consts::PI;
+pub mod decimator;
+
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
+use crate::audio::decoder::dsd::decimator::MultiStageDsdDecimator;
 use crate::audio::decoder::AudioSourceDecoder;
-use crate::audio::types::{AudioError, AudioFormat, CodecKind, DsdMode, TrackRequest};
+use crate::audio::types::{AudioError, AudioFormat, CodecKind, DsdMode, DsdPcmConfig, TrackRequest};
 
 /// Container format for DSD files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,14 +36,10 @@ pub struct DsdDecoder {
     dop_phase: bool,
     /// Raw block scratch buffer read from disk.
     raw_buf: Vec<u8>,
-    /// Per-channel FIR bit history (`+1.0` / `-1.0`) for DSD-to-PCM decimation.
-    fir_history: Vec<Vec<f64>>,
-    /// 64-tap Blackman-Harris windowed-sinc low-pass coefficients.
-    fir_coeffs: Vec<f64>,
+    /// Multi-stage polyphase / half-band DSD-to-PCM decimator.
+    decimator: MultiStageDsdDecimator,
 }
 
-const PCM_DECIMATION: usize = 32;
-const FIR_TAPS: usize = 64;
 const DOP_FRAMES_PER_CHUNK: usize = 512;
 const PCM_FRAMES_PER_CHUNK: usize = 256;
 
@@ -55,8 +54,17 @@ struct DsdHeader {
 }
 
 impl DsdDecoder {
-    /// Opens a `.dsf` or `.dff` file in either DoP v1.1 or FIR DSD-to-PCM mode.
+    /// Opens a `.dsf` or `.dff` file using default [`DsdPcmConfig`].
     pub fn open(req: &TrackRequest, mode: DsdMode) -> Result<Self, AudioError> {
+        Self::open_with_config(req, mode, DsdPcmConfig::default())
+    }
+
+    /// Opens a `.dsf` or `.dff` file in DoP v1.1, Native DSD, or Multi-Stage DSD-to-PCM mode.
+    pub fn open_with_config(
+        req: &TrackRequest,
+        mode: DsdMode,
+        dsd_pcm: DsdPcmConfig,
+    ) -> Result<Self, AudioError> {
         let mut file = File::open(&req.path)?;
         let mut magic = [0u8; 4];
         file.read_exact(&mut magic)?;
@@ -85,18 +93,30 @@ impl DsdDecoder {
             return Err(AudioError::Dsd("invalid channel count or DSD rate".to_owned()));
         }
 
-        let (out_rate, bit_depth, is_dop, total_frames) = match mode {
+        let decimator = MultiStageDsdDecimator::new(dsd_rate, channels as usize, dsd_pcm);
+        let bppf = decimator.bytes_per_pcm_frame().max(1) as u64;
+
+        let (out_rate, bit_depth, is_dop, is_native_dsd, total_frames) = match mode {
             DsdMode::DoP => (
                 dsd_rate / 16,
                 24,
                 true,
+                false,
                 Some(sample_count_per_ch / 16),
             ),
+            DsdMode::NativeDsd => (
+                dsd_rate / 8,
+                8,
+                false,
+                true,
+                Some(sample_count_per_ch / 8),
+            ),
             DsdMode::Pcm => (
-                dsd_rate / (PCM_DECIMATION as u32),
+                decimator.output_sample_rate(),
                 24,
                 false,
-                Some(sample_count_per_ch / (PCM_DECIMATION as u64)),
+                false,
+                Some((sample_count_per_ch / 8) / bppf),
             ),
         };
 
@@ -108,11 +128,9 @@ impl DsdDecoder {
             total_frames,
             bitrate_kbps: Some((dsd_rate * channels as u32) / 1000),
             is_dop,
+            is_native_dsd,
             dsd_rate: Some(dsd_rate),
         };
-
-        let fir_coeffs = build_blackman_harris_fir(FIR_TAPS, 0.015);
-        let fir_history = vec![vec![0.0f64; FIR_TAPS]; channels as usize];
 
         Ok(Self {
             file,
@@ -127,8 +145,7 @@ impl DsdDecoder {
             pos_byte_per_ch: 0,
             dop_phase: false,
             raw_buf: Vec::new(),
-            fir_history,
-            fir_coeffs,
+            decimator,
         })
     }
 
@@ -208,6 +225,33 @@ impl DsdDecoder {
         }
     }
 
+    fn decode_native_dsd(
+        &mut self,
+        out_f64: &mut Vec<f64>,
+        out_i32: &mut Vec<i32>,
+    ) -> Result<usize, AudioError> {
+        let ch = self.channels as usize;
+        let bytes_needed = 1024;
+        let mut planar = vec![Vec::with_capacity(bytes_needed); ch];
+        let frames = self.read_msb_bytes_per_channel(bytes_needed, &mut planar)?;
+        if frames == 0 {
+            return Ok(0);
+        }
+
+        out_i32.reserve(frames * ch);
+        out_f64.reserve(frames * ch);
+
+        for f in 0..frames {
+            for plane in planar.iter().take(ch) {
+                let b = plane[f];
+                out_i32.push(b as i32);
+                let ones = b.count_ones() as f64;
+                out_f64.push((ones - 4.0) * 0.25);
+            }
+        }
+        Ok(frames)
+    }
+
     fn decode_dop(
         &mut self,
         out_f64: &mut Vec<f64>,
@@ -233,14 +277,12 @@ impl DsdDecoder {
                 let hi = plane[f * 2] as u32;
                 let lo = plane[f * 2 + 1] as u32;
                 let word24 = (marker << 16) | (hi << 8) | lo;
-                // Sign-extend 24-bit unsigned pattern into signed 24-bit i32 range.
                 let signed = if (word24 & 0x0080_0000) != 0 {
                     (word24 | 0xFF00_0000) as i32
                 } else {
                     word24 as i32
                 };
                 out_i32.push(signed);
-                // Mild approximation for FFT tap only (never modifies DoP wire output!).
                 out_f64.push((signed as f64) / 8_388_608.0);
             }
         }
@@ -254,7 +296,7 @@ impl DsdDecoder {
         out_i32: &mut Vec<i32>,
     ) -> Result<usize, AudioError> {
         let ch = self.channels as usize;
-        let bytes_per_frame = PCM_DECIMATION / 8; // 4 bytes = 32 DSD bits per PCM frame
+        let bytes_per_frame = self.decimator.bytes_per_pcm_frame().max(1);
         let bytes_needed = PCM_FRAMES_PER_CHUNK * bytes_per_frame;
         let mut planar = vec![Vec::with_capacity(bytes_needed); ch];
         let got_bytes = self.read_msb_bytes_per_channel(bytes_needed, &mut planar)?;
@@ -267,28 +309,14 @@ impl DsdDecoder {
         out_i32.reserve(frames * ch);
 
         for f in 0..frames {
+            let start = f * bytes_per_frame;
+            let end = start + bytes_per_frame;
             for (c, plane) in planar.iter().enumerate().take(ch) {
-                let hist = &mut self.fir_history[c];
-                // Shift 32 new 1-bit PDM samples into FIR delay line.
-                hist.copy_within(PCM_DECIMATION..FIR_TAPS, 0);
-                let mut write_idx = FIR_TAPS - PCM_DECIMATION;
-                for byte_off in 0..bytes_per_frame {
-                    let b = plane[f * bytes_per_frame + byte_off];
-                    for bit in (0..8).rev() {
-                        let sample = if ((b >> bit) & 1) != 0 { 1.0 } else { -1.0 };
-                        hist[write_idx] = sample;
-                        write_idx += 1;
-                    }
-                }
-
-                // Apply 64-tap Blackman-Harris low-pass FIR filter.
-                let mut acc = 0.0f64;
-                for (x, h) in hist.iter().zip(self.fir_coeffs.iter()) {
-                    acc += x * h;
-                }
-                let clamped = acc.clamp(-1.0, 1.0);
+                let clamped = self.decimator.process_frame_channel(c, &plane[start..end]);
                 out_f64.push(clamped);
-                let s24 = (clamped * 8_388_607.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+                let s24 = (clamped * 8_388_607.0)
+                    .round()
+                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
                 out_i32.push(s24);
             }
         }
@@ -316,6 +344,7 @@ impl AudioSourceDecoder for DsdDecoder {
         out_i32.clear();
         match self.mode {
             DsdMode::DoP => self.decode_dop(out_f64, out_i32),
+            DsdMode::NativeDsd => self.decode_native_dsd(out_f64, out_i32),
             DsdMode::Pcm => self.decode_pcm(out_f64, out_i32),
         }
     }
@@ -323,20 +352,23 @@ impl AudioSourceDecoder for DsdDecoder {
     fn seek(&mut self, frame: u64) -> Result<u64, AudioError> {
         let bytes_per_frame = match self.mode {
             DsdMode::DoP => 2u64,
-            DsdMode::Pcm => (PCM_DECIMATION / 8) as u64,
+            DsdMode::NativeDsd => 1u64,
+            DsdMode::Pcm => self.decimator.bytes_per_pcm_frame().max(1) as u64,
         };
         let max_bytes = self.sample_count_per_ch / 8;
         let target_bytes = (frame * bytes_per_frame).min(max_bytes);
         self.pos_byte_per_ch = target_bytes;
         self.dop_phase = !frame.is_multiple_of(2);
-        for hist in &mut self.fir_history {
-            hist.fill(0.0);
-        }
+        self.decimator.reset();
         Ok(target_bytes / bytes_per_frame)
     }
 
     fn is_dop(&self) -> bool {
         self.mode == DsdMode::DoP
+    }
+
+    fn is_native_dsd(&self) -> bool {
+        self.mode == DsdMode::NativeDsd
     }
 }
 
@@ -352,7 +384,6 @@ fn parse_dsf(file: &mut File) -> Result<DsdHeader, AudioError> {
         return Err(AudioError::Dsd("invalid DSF chunk size".to_owned()));
     }
 
-    // `fmt ` chunk (52 bytes)
     let mut fmt_hdr = [0u8; 12];
     file.read_exact(&mut fmt_hdr)?;
     if &fmt_hdr[0..4] != b"fmt " {
@@ -372,7 +403,6 @@ fn parse_dsf(file: &mut File) -> Result<DsdHeader, AudioError> {
         return Err(AudioError::Dsd("DSF block size cannot be zero".to_owned()));
     }
 
-    // `data` chunk
     let mut data_hdr = [0u8; 12];
     file.read_exact(&mut data_hdr)?;
     if &data_hdr[0..4] != b"data" {
@@ -468,35 +498,4 @@ fn parse_dff(file: &mut File) -> Result<DsdHeader, AudioError> {
         sample_count_per_ch,
         codec: CodecKind::Dff,
     })
-}
-
-/// Generates a normalized Blackman-Harris windowed-sinc low-pass FIR kernel.
-fn build_blackman_harris_fir(taps: usize, norm_cutoff: f64) -> Vec<f64> {
-    let mut coeffs = Vec::with_capacity(taps);
-    let mid = (taps - 1) as f64 / 2.0;
-    let mut sum = 0.0f64;
-
-    for i in 0..taps {
-        let x = i as f64 - mid;
-        let sinc = if x.abs() < 1e-12 {
-            2.0 * norm_cutoff
-        } else {
-            (2.0 * PI * norm_cutoff * x).sin() / (PI * x)
-        };
-        let r = i as f64 / (taps - 1) as f64;
-        let window = 0.35875
-            - 0.48829 * (2.0 * PI * r).cos()
-            + 0.14128 * (4.0 * PI * r).cos()
-            - 0.01168 * (6.0 * PI * r).cos();
-        let val = sinc * window;
-        sum += val;
-        coeffs.push(val);
-    }
-
-    if sum.abs() > 1e-12 {
-        for c in &mut coeffs {
-            *c /= sum;
-        }
-    }
-    coeffs
 }

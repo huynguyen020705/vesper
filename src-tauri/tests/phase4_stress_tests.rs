@@ -165,7 +165,10 @@ fn hot_switch_exclusive_shared_upsampling_and_seek_no_crash() {
     engine.resume();
     thread::sleep(Duration::from_millis(30));
     engine.stop();
-    thread::sleep(Duration::from_millis(30));
+    let stop_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while engine.state() != PlaybackState::Stopped && std::time::Instant::now() < stop_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
     assert_eq!(engine.state(), PlaybackState::Stopped);
 
     drop(engine);
@@ -225,6 +228,7 @@ fn memory_stability_1000_dsp_ringbuf_fft_cycles() {
         total_frames: None,
         bitrate_kbps: None,
         is_dop: false,
+        is_native_dsd: false,
         dsd_rate: None,
     };
     let wire = StreamFormatDescriptor {
@@ -234,6 +238,7 @@ fn memory_stability_1000_dsp_ringbuf_fft_cycles() {
         valid_bits_per_sample: 24,
         is_float: false,
         is_dop: false,
+        is_native_dsd: false,
     };
     let mut cfg = AudioConfig::default();
     cfg.dsp.upsampling = UpsamplingMode::Integer2x;
@@ -338,6 +343,73 @@ fn position_ms_consistent_under_upsampling_and_seek() {
     engine.stop();
     drop(engine);
     let _ = fs::remove_file(flac);
+}
+
+#[test]
+fn mid_track_switch_after_seek_resets_position_to_zero() {
+    let _hw = HARDWARE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let track_a = temp_flac("switch_reset_a.flac");
+    let track_b = temp_flac("switch_reset_b.flac");
+    write_stereo_flac_16(&track_a, 44_100, 3);
+    write_stereo_flac_16(&track_b, 48_000, 3);
+
+    let cfg = AudioConfig {
+        output_mode: OutputMode::WasapiShared,
+        ..AudioConfig::default()
+    };
+    let engine = AudioEngine::new(cfg);
+    let rx = engine.subscribe_events();
+
+    engine.play_track(TrackRequest::from_path(&track_a)).unwrap();
+    let mut playing = false;
+    for _ in 0..80 {
+        if let Ok(evt) = rx.recv_timeout(Duration::from_millis(50))
+            && matches!(evt, AudioEngineEvent::StateChanged { state: PlaybackState::Playing })
+        {
+            playing = true;
+            break;
+        }
+    }
+    assert!(playing, "engine should enter Playing state for track A");
+
+    engine.seek(1500);
+    thread::sleep(Duration::from_millis(200));
+    let pos_a = engine.position_ms();
+    assert!(
+        pos_a >= 1400,
+        "expected track A position >= 1400ms after seek, got {pos_a}ms"
+    );
+
+    // Switch mid-song to track B; position must reset synchronously to 0 and stay near 0.
+    engine.play_track(TrackRequest::from_path(&track_b)).unwrap();
+    let immediate_pos = engine.position_ms();
+    assert_eq!(
+        immediate_pos, 0,
+        "position_ms must reset synchronously to 0 when play_track is called, got {immediate_pos}ms"
+    );
+
+    let mut started_b = false;
+    for _ in 0..80 {
+        if let Ok(evt) = rx.recv_timeout(Duration::from_millis(50))
+            && matches!(evt, AudioEngineEvent::TrackStarted { ref path, .. } if path == &track_b)
+        {
+            started_b = true;
+            break;
+        }
+    }
+    assert!(started_b, "track B should start");
+
+    thread::sleep(Duration::from_millis(200));
+    let pos_b = engine.position_ms();
+    assert!(
+        pos_b < 750,
+        "track B position_ms must not inherit track A's seek offset, got {pos_b}ms"
+    );
+
+    engine.stop();
+    drop(engine);
+    let _ = fs::remove_file(track_a);
+    let _ = fs::remove_file(track_b);
 }
 
 #[test]

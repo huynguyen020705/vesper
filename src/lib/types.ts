@@ -1,10 +1,44 @@
 export type PlaybackState = "Stopped" | "Playing" | "Paused";
-export type OutputMode = "WasapiExclusive" | "WasapiShared";
+export type OutputMode = "WasapiExclusive" | "Asio" | "WasapiShared";
+export type AudioDeviceBackend = "Wasapi" | "Asio";
+export type VolumeMode =
+  | "FixedFullScale"
+  | "HardwareEndpoint"
+  | "Software64BitDithered";
 export type FilterPhase = "LinearPhase" | "MinimumPhase";
 export type FilterRollOff = "Steep" | "Gentle";
 export type DitherMode = "Off" | "Tpdf";
 export type ReplayGainMode = "Off" | "Track" | "Album";
-export type DsdMode = "DoP" | "Pcm";
+export type DsdMode = "DoP" | "NativeDsd" | "Pcm";
+export type PcmToDsdRate = "Off" | "Dsd64" | "Dsd128" | "Dsd256";
+export type PcmToDsdOrder = "Order5" | "Order7";
+export type CrossfeedPreset = "Off" | "Default" | "ChuMoy" | "JanMeier" | "Custom";
+
+export interface DsdPcmConfig {
+  target_rate_hz: number;
+  lowpass_hz: number;
+  gain_db: number;
+}
+
+export interface PcmToDsdConfig {
+  rate: PcmToDsdRate;
+  order: PcmToDsdOrder;
+}
+
+export interface ConvolutionConfig {
+  enabled: boolean;
+  ir_path: string | null;
+  gain_db: number;
+  ir_channels: number;
+  ir_sample_rate: number;
+  ir_frames: number;
+}
+
+export interface CrossfeedConfig {
+  preset: CrossfeedPreset;
+  fcut_hz: number;
+  feed_db: number;
+}
 export type RepeatMode = "off" | "all" | "one";
 export type SignalQuality = "BitPerfect" | "Enhanced" | "Shared";
 export type NodeStatus = "bitperfect" | "enhanced" | "shared" | "bypassed";
@@ -30,6 +64,16 @@ export interface EqConfig {
   bands: EqBand[];
 }
 
+export interface MemoryPlayConfig {
+  enabled: boolean;
+  max_budget_mb: number;
+}
+
+export interface ClipTelemetry {
+  clipCount: number;
+  peakDbfs: number;
+}
+
 export interface DspConfig {
   hard_bypass: boolean;
   upsampling: UpsamplingMode;
@@ -37,15 +81,24 @@ export interface DspConfig {
   filter_roll_off: FilterRollOff;
   dither: DitherMode;
   replay_gain: ReplayGainMode;
+  headroom_db: number;
+  dsd_pcm: DsdPcmConfig;
+  pcm_to_dsd: PcmToDsdConfig;
+  convolution: ConvolutionConfig;
+  crossfeed: CrossfeedConfig;
   eq: EqConfig;
 }
 
 export interface AudioConfig {
   device_id: string | null;
+  asio_device_id: string | null;
   output_mode: OutputMode;
   buffer_ms: number;
   dsd_mode: DsdMode;
+  volume_mode: VolumeMode;
+  exclusive_volume_linear: number;
   shared_volume_linear: number;
+  memory_play: MemoryPlayConfig;
   dsp: DspConfig;
 }
 
@@ -57,6 +110,9 @@ export interface AudioDeviceInfo {
   supportedExclusiveRates: number[];
   mixRate: number;
   mixChannels: number;
+  backend: AudioDeviceBackend;
+  supportsNativeDsd: boolean;
+  supportsHardwareVolume: boolean;
 }
 
 export interface SignalNode {
@@ -68,6 +124,8 @@ export interface SignalNode {
 
 export interface SignalPath {
   classification: SignalQuality;
+  classificationDetail?: string | null;
+  ramCached?: boolean;
   outputMode: OutputMode;
   deviceName: string;
   nodes: SignalNode[];
@@ -97,6 +155,19 @@ export interface TrackRecord {
   replayGainTrackDb: number | null;
   replayGainAlbumDb: number | null;
   replayGainPeak: number | null;
+  composer?: string | null;
+  truePeakDbtp?: number | null;
+  drScore?: number | null;
+  albumDrScore?: number | null;
+  canonicalAlbumKey?: string | null;
+  editionLabel?: string | null;
+  playCount?: number;
+  lastPlayedAt?: number | null;
+  bookletPath?: string | null;
+  isoArea?: string | null;
+  isoTrackIndex?: number | null;
+  isoStartLsn?: number | null;
+  isoEndLsn?: number | null;
 }
 
 export interface AlbumSummary {
@@ -109,6 +180,11 @@ export interface AlbumSummary {
   maxSampleRate: number;
   maxBitDepth: number;
   primaryCodec: string;
+  canonicalAlbumKey?: string | null;
+  editionLabel?: string | null;
+  albumDrScore?: number | null;
+  bookletPath?: string | null;
+  editionCount?: number;
 }
 
 export interface ArtistSummary {
@@ -173,13 +249,106 @@ export interface SpectrogramData {
   bins: number[];
 }
 
+export interface SmartPlaylist {
+  id: number;
+  name: string;
+  rulesJson: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FocusFilter {
+  codecs: string[];
+  minBitDepth?: number | null;
+  maxBitDepth?: number | null;
+  minSampleRate?: number | null;
+  maxSampleRate?: number | null;
+  minDr?: number | null;
+  maxDr?: number | null;
+  minYear?: number | null;
+  maxYear?: number | null;
+  genres: string[];
+  onlyFavorites: boolean;
+  onlyHires: boolean;
+  onlyDsd: boolean;
+  minPlayCount?: number | null;
+}
+
+export interface PlayHistoryEntry {
+  id: number;
+  trackId: number;
+  title: string;
+  artist: string;
+  album: string;
+  codec: string;
+  playedAt: number;
+  durationPlayedMs: number;
+}
+
+export interface CodecListeningStat {
+  codec: string;
+  plays: number;
+  totalMs: number;
+}
+
+export interface ListeningStats {
+  totalPlays: number;
+  totalDurationMs: number;
+  topArtists: [string, number][];
+  topAlbums: [string, string, number][];
+  byCodec: CodecListeningStat[];
+}
+
+export interface TagEditPayload {
+  title: string;
+  artist: string;
+  albumArtist: string;
+  album: string;
+  composer?: string | null;
+  year?: number | null;
+  genre?: string | null;
+  trackNumber?: number | null;
+  discNumber?: number | null;
+  embeddedLyrics?: string | null;
+  coverImagePath?: string | null;
+  removeCover: boolean;
+}
+
+export interface M3uImportResult {
+  playlist: PlaylistSummary;
+  matched: number;
+  missing: number;
+}
+
+export interface FetchedLyricsResult {
+  synced: boolean;
+  lrcContent: string;
+  savedPath: string | null;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  notes: string;
+}
+
+export interface AnalysisProgress {
+  analyzed: number;
+  total: number;
+  currentTitle: string;
+  running: boolean;
+}
+
 export type NavView =
   | "albums"
   | "artists"
   | "folders"
   | "playlists"
   | "favorites"
-  | "tracks";
+  | "tracks"
+  | "history";
 
 export type DrawerKind = "output" | "signal" | "eq" | "lyrics-queue" | null;
 export type LyricsQueueTab = "lyrics" | "queue";

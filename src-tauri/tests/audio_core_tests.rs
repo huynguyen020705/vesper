@@ -449,10 +449,10 @@ fn dsf_dop_v11_markers_and_pcm_decimation() {
         assert_eq!(marker, expected, "frame {frame_idx} DoP marker mismatch");
     }
 
-    // DSD-to-PCM mode: verify 88.2 kHz output and finite normalized samples.
+    // DSD-to-PCM mode: verify default 176.4 kHz multi-stage output and finite normalized samples.
     let mut pcm_dec = open_decoder(&TrackRequest::from_path(&dsf_path), DsdMode::Pcm).unwrap();
     assert!(!pcm_dec.is_dop());
-    assert_eq!(pcm_dec.format().sample_rate, 88_200);
+    assert_eq!(pcm_dec.format().sample_rate, 176_400);
     let n_pcm = pcm_dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap();
     assert!(n_pcm > 0);
     assert!(f64_buf.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
@@ -470,6 +470,7 @@ fn signal_path_classification_bitperfect_enhanced_shared() {
         total_frames: Some(96_000 * 180),
         bitrate_kbps: Some(3120),
         is_dop: false,
+        is_native_dsd: false,
         dsd_rate: None,
     };
     let wire24_96 = StreamFormatDescriptor {
@@ -479,6 +480,7 @@ fn signal_path_classification_bitperfect_enhanced_shared() {
         valid_bits_per_sample: 24,
         is_float: false,
         is_dop: false,
+        is_native_dsd: false,
     };
     let cfg = AudioConfig::default();
 
@@ -552,6 +554,7 @@ fn ringbuf_gapless_and_sample_rate_switch_pipeline() {
         valid_bits_per_sample: 16,
         is_float: false,
         is_dop: false,
+        is_native_dsd: false,
     };
     let mut dsp1 = DspPipeline::new(
         dec1.format(),
@@ -582,6 +585,7 @@ fn ringbuf_gapless_and_sample_rate_switch_pipeline() {
         valid_bits_per_sample: 24,
         is_float: false,
         is_dop: false,
+        is_native_dsd: false,
     };
     let mut dsp2 = DspPipeline::new(
         dec2.format(),

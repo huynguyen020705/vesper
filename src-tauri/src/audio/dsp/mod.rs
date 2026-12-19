@@ -1,20 +1,51 @@
-//! Complete DSP pipeline combining ReplayGain, 10-band EQ, Rubato resampling,
-//! TPDF dithering, and hard Bit-Perfect integer packing.
+//! Complete DSP pipeline combining Headroom (ISP guard), ReplayGain, 10-band EQ,
+//! Rubato FFT resampling, de-zippered 64-bit float volume, TPDF dithering,
+//! real-time peak/clip detection, and hard Bit-Perfect integer/DSD packing.
 
 pub mod bypass;
+pub mod convolution;
+pub mod crossfeed;
 pub mod dither;
+pub mod dsd_modulator;
 pub mod eq;
 pub mod replaygain;
 pub mod resampler;
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::audio::dsp::convolution::PartitionedConvolver;
+use crate::audio::dsp::crossfeed::Bs2bCrossfeed;
 use crate::audio::dsp::dither::TpdfDither;
+use crate::audio::dsp::dsd_modulator::SigmaDeltaModulator;
 use crate::audio::dsp::eq::ParametricEq;
 use crate::audio::dsp::replaygain::compute_replaygain_linear;
 use crate::audio::dsp::resampler::VesperResampler;
 use crate::audio::types::{
     AudioConfig, AudioError, AudioFormat, OutputMode, SampleFormat, StreamFormatDescriptor,
-    TrackRequest,
+    TrackRequest, VolumeMode,
 };
+
+/// Shared lock-free meter & live volume handles wired into [`DspPipeline`].
+#[derive(Clone)]
+pub struct DspLiveHandles {
+    /// Target linear gain (`f32::to_bits()`) for 64-bit dithered software volume.
+    pub exclusive_volume_bits: Arc<AtomicU32>,
+    /// Cumulative clipped-sample count (`|sample| >= 1.0`) after DSP/volume.
+    pub clip_count: Arc<AtomicU64>,
+    /// Peak hold magnitude in dBFS (`f32::to_bits()`, initialized to `-120.0`).
+    pub peak_dbfs_bits: Arc<AtomicU32>,
+}
+
+impl Default for DspLiveHandles {
+    fn default() -> Self {
+        Self {
+            exclusive_volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            clip_count: Arc::new(AtomicU64::new(0)),
+            peak_dbfs_bits: Arc::new(AtomicU32::new((-120.0_f32).to_bits())),
+        }
+    }
+}
 
 /// Orchestrates audio processing between decoder output and wire-format bytes.
 pub struct DspPipeline {
@@ -23,16 +54,26 @@ pub struct DspPipeline {
     wire_format: StreamFormatDescriptor,
     sample_format: SampleFormat,
     channels: usize,
+    headroom_linear: f64,
     replay_gain_linear: f64,
+    sw_volume_enabled: bool,
+    sw_volume_current: f64,
+    sw_volume_coeff: f64,
+    live: DspLiveHandles,
     eq: ParametricEq,
+    convolver: Option<PartitionedConvolver>,
+    crossfeed: Bs2bCrossfeed,
     resampler: Option<VesperResampler>,
+    dsd_modulator: Option<SigmaDeltaModulator>,
+    dsd_scratch_bytes: Vec<u8>,
+    dsd_scratch_dop: Vec<i32>,
     dither: TpdfDither,
     dsp_scratch: Vec<f64>,
     resampled_scratch: Vec<f64>,
 }
 
 impl DspPipeline {
-    /// Constructs a new DSP pipeline for the given source, config, and negotiated wire format.
+    /// Constructs a DSP pipeline with default standalone telemetry handles.
     pub fn new(
         source: &AudioFormat,
         req: &TrackRequest,
@@ -41,24 +82,90 @@ impl DspPipeline {
         wire_format: StreamFormatDescriptor,
         actual_output_mode: OutputMode,
     ) -> Result<Self, AudioError> {
+        let live = DspLiveHandles::default();
+        live.exclusive_volume_bits.store(
+            config.exclusive_volume_linear.clamp(0.0, 1.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        Self::with_live_handles(
+            source,
+            req,
+            config,
+            target_rate,
+            wire_format,
+            actual_output_mode,
+            live,
+        )
+    }
+
+    /// Constructs a DSP pipeline wired to shared engine telemetry and live volume atomics.
+    pub fn with_live_handles(
+        source: &AudioFormat,
+        req: &TrackRequest,
+        config: &AudioConfig,
+        target_rate: u32,
+        wire_format: StreamFormatDescriptor,
+        actual_output_mode: OutputMode,
+        live: DspLiveHandles,
+    ) -> Result<Self, AudioError> {
+        let is_dsd_stream = source.is_dop || source.is_native_dsd;
         let bypass_active = bypass::should_bypass_dsp(
             config,
             actual_output_mode,
             source.sample_rate,
             target_rate,
-            source.is_dop,
+            is_dsd_stream,
         );
 
-        let channels = source.channels as usize;
+        let channels = source.channels.max(1) as usize;
+        let headroom_db = config.dsp.headroom_db.clamp(-6.0, 0.0);
+        let headroom_linear = if bypass_active || headroom_db.abs() < 1e-6 {
+            1.0
+        } else {
+            10.0_f64.powf(headroom_db / 20.0)
+        };
+
         let replay_gain_linear = if bypass_active {
             1.0
         } else {
             compute_replaygain_linear(config.dsp.replay_gain, req)
         };
 
+        let sw_volume_enabled = !bypass_active
+            && !is_dsd_stream
+            && actual_output_mode != OutputMode::WasapiShared
+            && config.volume_mode == VolumeMode::Software64BitDithered;
+
+        let initial_vol = f32::from_bits(live.exclusive_volume_bits.load(Ordering::Relaxed))
+            .clamp(0.0, 1.0) as f64;
+        // One-pole ~8 ms smoothing time constant at output sample rate to prevent zipper noise.
+        let out_rate = wire_format.sample_rate.max(1) as f64;
+        let sw_volume_coeff = 1.0 - (-1.0 / (out_rate * 0.008)).exp();
+
         let eq = ParametricEq::new(&config.dsp.eq, source.sample_rate, channels);
 
-        let resampler = if !bypass_active && target_rate != source.sample_rate {
+        let convolver = if !bypass_active && channels == 2 {
+            PartitionedConvolver::from_config(&config.dsp.convolution, source.sample_rate)?
+        } else {
+            None
+        };
+
+        let crossfeed = if bypass_active {
+            Bs2bCrossfeed::new(source.sample_rate, Default::default())
+        } else {
+            Bs2bCrossfeed::new(source.sample_rate, config.dsp.crossfeed)
+        };
+
+        let dsd_modulator = if !bypass_active
+            && (wire_format.is_native_dsd || wire_format.is_dop)
+            && !is_dsd_stream
+        {
+            SigmaDeltaModulator::new(source.sample_rate, channels, config.dsp.pcm_to_dsd)
+        } else {
+            None
+        };
+
+        let resampler = if !bypass_active && dsd_modulator.is_none() && target_rate != source.sample_rate {
             Some(VesperResampler::new(
                 source.sample_rate,
                 target_rate,
@@ -76,9 +183,19 @@ impl DspPipeline {
             wire_format,
             sample_format: wire_format.to_sample_format(),
             channels,
+            headroom_linear,
             replay_gain_linear,
+            sw_volume_enabled,
+            sw_volume_current: if sw_volume_enabled { initial_vol } else { 1.0 },
+            sw_volume_coeff,
+            live,
             eq,
+            convolver,
+            crossfeed,
             resampler,
+            dsd_modulator,
+            dsd_scratch_bytes: Vec::new(),
+            dsd_scratch_dop: Vec::new(),
             dither: TpdfDither::new(config.dsp.dither),
             dsp_scratch: Vec::new(),
             resampled_scratch: Vec::new(),
@@ -98,8 +215,15 @@ impl DspPipeline {
     /// Resets stateful DSP processors (e.g., after seeking).
     pub fn reset(&mut self) {
         self.eq.reset();
+        if let Some(c) = &mut self.convolver {
+            c.reset();
+        }
+        self.crossfeed.reset();
         if let Some(r) = &mut self.resampler {
             r.reset();
+        }
+        if let Some(m) = &mut self.dsd_modulator {
+            m.reset();
         }
     }
 
@@ -126,30 +250,55 @@ impl DspPipeline {
             return Ok(frames);
         }
 
-        // Full double-precision DSP path: ReplayGain -> 10-band EQ -> Rubato Sinc -> TPDF Dither.
+        // Full double-precision DSP path: Headroom -> ReplayGain -> 10-band EQ -> Rubato FFT -> 64-bit Volume -> Clip Meter -> TPDF Dither.
         self.dsp_scratch.clear();
         self.dsp_scratch.extend_from_slice(pcm_f64);
 
-        if (self.replay_gain_linear - 1.0).abs() > 1e-9 {
-            let g = self.replay_gain_linear;
+        let pre_gain = self.headroom_linear * self.replay_gain_linear;
+        if (pre_gain - 1.0).abs() > 1e-9 {
             for s in &mut self.dsp_scratch {
-                *s *= g;
+                *s *= pre_gain;
             }
         }
 
         self.eq.process_in_place(&mut self.dsp_scratch);
 
-        let frames = if let Some(resampler) = &mut self.resampler {
+        if let Some(conv) = &mut self.convolver {
+            conv.process_in_place(&mut self.dsp_scratch, self.channels);
+        }
+
+        self.crossfeed.process_in_place(&mut self.dsp_scratch, self.channels);
+
+        let frames = if let Some(mut modulator) = self.dsd_modulator.take() {
+            let mut scratch = std::mem::take(&mut self.dsp_scratch);
+            self.apply_post_gain_and_meter(&mut scratch);
+            tap_mono_f32(&scratch, self.channels, out_fft_mono);
+            let out_frames = if self.wire_format.is_native_dsd {
+                modulator.process_to_dsd_bytes(&scratch, &mut self.dsd_scratch_bytes);
+                out_wire_bytes.extend_from_slice(&self.dsd_scratch_bytes);
+                self.dsd_scratch_bytes.len() / self.channels.max(1)
+            } else {
+                modulator.process_to_dop_i32(&scratch, &mut self.dsd_scratch_dop);
+                pack_bit_exact(&self.dsd_scratch_dop, 24, self.sample_format, out_wire_bytes);
+                self.dsd_scratch_dop.len() / self.channels.max(1)
+            };
+            self.dsp_scratch = scratch;
+            self.dsd_modulator = Some(modulator);
+            out_frames
+        } else if let Some(resampler) = &mut self.resampler {
             self.resampled_scratch.clear();
-            let written = resampler.process_interleaved(&self.dsp_scratch, &mut self.resampled_scratch)?;
-            let resampled = std::mem::take(&mut self.resampled_scratch);
+            let written =
+                resampler.process_interleaved(&self.dsp_scratch, &mut self.resampled_scratch)?;
+            let mut resampled = std::mem::take(&mut self.resampled_scratch);
+            self.apply_post_gain_and_meter(&mut resampled);
             self.pack_dithered(&resampled, out_wire_bytes);
             tap_mono_f32(&resampled, self.channels, out_fft_mono);
             self.resampled_scratch = resampled;
             written
         } else {
             let written = self.dsp_scratch.len() / self.channels.max(1);
-            let scratch = std::mem::take(&mut self.dsp_scratch);
+            let mut scratch = std::mem::take(&mut self.dsp_scratch);
+            self.apply_post_gain_and_meter(&mut scratch);
             self.pack_dithered(&scratch, out_wire_bytes);
             tap_mono_f32(&scratch, self.channels, out_fft_mono);
             self.dsp_scratch = scratch;
@@ -174,7 +323,8 @@ impl DspPipeline {
             self.resampled_scratch.clear();
             let written = resampler.flush(&mut self.resampled_scratch)?;
             if written > 0 {
-                let resampled = std::mem::take(&mut self.resampled_scratch);
+                let mut resampled = std::mem::take(&mut self.resampled_scratch);
+                self.apply_post_gain_and_meter(&mut resampled);
                 self.pack_dithered(&resampled, out_wire_bytes);
                 tap_mono_f32(&resampled, self.channels, out_fft_mono);
                 self.resampled_scratch = resampled;
@@ -184,10 +334,72 @@ impl DspPipeline {
         Ok(0)
     }
 
+    /// Applies de-zippered 64-bit float software volume and updates lock-free peak/clip meters.
+    fn apply_post_gain_and_meter(&mut self, samples: &mut [f64]) {
+        let ch = self.channels.max(1);
+        if self.sw_volume_enabled {
+            let target = f32::from_bits(self.live.exclusive_volume_bits.load(Ordering::Relaxed))
+                .clamp(0.0, 1.0) as f64;
+            let coeff = self.sw_volume_coeff;
+            let mut cur = self.sw_volume_current;
+            for frame in samples.chunks_exact_mut(ch) {
+                cur += (target - cur) * coeff;
+                if (target - cur).abs() < 1e-7 {
+                    cur = target;
+                }
+                for s in frame {
+                    *s *= cur;
+                }
+            }
+            self.sw_volume_current = cur;
+        }
+
+        // Peak hold & clip detection (|sample| > 1.0 indicates inter-sample or DSP clipping).
+        let mut max_abs = 0.0_f64;
+        let mut clips = 0_u64;
+        for &s in samples.iter() {
+            let a = s.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+            if a > 1.0 {
+                clips += 1;
+            }
+        }
+        if clips > 0 {
+            self.live.clip_count.fetch_add(clips, Ordering::Relaxed);
+        }
+        let chunk_dbfs = if max_abs > 1e-12 {
+            (20.0 * max_abs.log10()) as f32
+        } else {
+            -120.0_f32
+        };
+        let mut prev_bits = self.live.peak_dbfs_bits.load(Ordering::Relaxed);
+        loop {
+            let prev = f32::from_bits(prev_bits);
+            if chunk_dbfs <= prev {
+                break;
+            }
+            match self.live.peak_dbfs_bits.compare_exchange_weak(
+                prev_bits,
+                chunk_dbfs.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev_bits = actual,
+            }
+        }
+    }
+
     fn pack_dithered(&mut self, samples: &[f64], out: &mut Vec<u8>) {
         let bps = self.sample_format.bytes_per_sample();
         out.reserve(samples.len() * bps);
         match self.sample_format {
+            SampleFormat::DsdRawU8 => {
+                // DSD raw bytes should always travel through `bypass_active`; safeguard silence if hit.
+                out.resize(out.len() + samples.len(), 0x69);
+            }
             SampleFormat::I16 => {
                 for &s in samples {
                     let v = self.dither.quantize_i16(s);
@@ -223,7 +435,7 @@ impl DspPipeline {
     }
 }
 
-/// Packs exact integer source samples into wire bytes with zero modification (Bit-Perfect).
+/// Packs exact integer source samples (or raw Native DSD bytes) with zero modification (Bit-Perfect).
 fn pack_bit_exact(
     samples: &[i32],
     source_bits: u16,
@@ -234,6 +446,11 @@ fn pack_bit_exact(
     out.reserve(samples.len() * bps);
 
     match wire_fmt {
+        SampleFormat::DsdRawU8 => {
+            for &s in samples {
+                out.push(s as u8);
+            }
+        }
         SampleFormat::I16 => {
             for &s in samples {
                 let v = if source_bits < 16 {

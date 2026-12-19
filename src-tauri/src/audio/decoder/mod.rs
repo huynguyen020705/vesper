@@ -2,11 +2,13 @@
 
 pub mod cue;
 pub mod dsd;
+pub mod sacd;
 pub mod symphonia_dec;
+pub mod wavpack_dec;
 
-use crate::audio::types::{AudioError, AudioFormat, DsdMode, TrackRequest};
+use crate::audio::types::{AudioError, AudioFormat, DsdMode, DsdPcmConfig, TrackRequest};
 
-/// Common interface implemented by Symphonia and native DSD decoders.
+/// Common interface implemented by Symphonia, native DSD, WavPack, and SACD ISO decoders.
 pub trait AudioSourceDecoder: Send {
     /// Returns the source format descriptor (for DoP, `sample_rate` is the carrier PCM rate).
     fn format(&self) -> &AudioFormat;
@@ -15,7 +17,7 @@ pub trait AudioSourceDecoder: Send {
     ///
     /// - `out_f64`: normalized `[-1.0, 1.0]` samples for DSP & FFT tap.
     /// - `out_i32`: bit-exact signed integer samples scaled to `format().bit_depth`
-    ///   (or 24-bit DoP frames when `is_dop() == true`).
+    ///   (or 24-bit DoP / 8-bit Native DSD frames when applicable).
     ///
     /// Returns the number of decoded **frames** (`0` indicates EOF).
     fn decode_next(
@@ -32,12 +34,26 @@ pub trait AudioSourceDecoder: Send {
     fn is_dop(&self) -> bool {
         false
     }
+
+    /// True if this decoder emits raw packed 1-bit DSD bytes (8 bits/sample) in `out_i32`.
+    fn is_native_dsd(&self) -> bool {
+        false
+    }
 }
 
-/// Opens the appropriate decoder for a [`TrackRequest`].
+/// Opens the appropriate decoder for a [`TrackRequest`] using default [`DsdPcmConfig`].
 pub fn open_decoder(
     req: &TrackRequest,
     dsd_mode: DsdMode,
+) -> Result<Box<dyn AudioSourceDecoder>, AudioError> {
+    open_decoder_with_config(req, dsd_mode, DsdPcmConfig::default())
+}
+
+/// Opens the appropriate decoder for a [`TrackRequest`] with explicit multi-stage DSD settings.
+pub fn open_decoder_with_config(
+    req: &TrackRequest,
+    dsd_mode: DsdMode,
+    dsd_pcm: DsdPcmConfig,
 ) -> Result<Box<dyn AudioSourceDecoder>, AudioError> {
     let ext = req
         .path
@@ -48,7 +64,15 @@ pub fn open_decoder(
 
     match ext.as_str() {
         "dsf" | "dff" => {
-            let dec = dsd::DsdDecoder::open(req, dsd_mode)?;
+            let dec = dsd::DsdDecoder::open_with_config(req, dsd_mode, dsd_pcm)?;
+            Ok(Box::new(dec))
+        }
+        "wv" => {
+            let dec = wavpack_dec::WavPackDecoder::open_with_config(req, dsd_mode, dsd_pcm)?;
+            Ok(Box::new(dec))
+        }
+        "iso" => {
+            let dec = sacd::SacdIsoDecoder::open_with_config(req, dsd_mode, dsd_pcm)?;
             Ok(Box::new(dec))
         }
         _ => {

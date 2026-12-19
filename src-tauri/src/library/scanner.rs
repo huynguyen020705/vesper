@@ -13,13 +13,14 @@ use walkdir::WalkDir;
 
 use crate::audio::decoder::cue::parse_cue_file;
 use crate::audio::decoder::open_decoder;
+use crate::audio::decoder::sacd::parse_sacd_iso_tracks;
 use crate::audio::types::{DsdMode, TrackRequest};
 use crate::library::db::{LibraryDb, NewTrack};
 use crate::library::{LibraryError, ScanProgress};
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "flac", "wav", "wave", "alac", "m4a", "aif", "aiff", "mp3", "ogg", "oga", "opus", "dsf",
-    "dff", "aac",
+    "dff", "wv", "aac",
 ];
 
 /// Scans all given folders, parses tags, caches embedded cover art, expands `.cue` sheets,
@@ -33,6 +34,7 @@ pub fn scan_folders(
     let _ = fs::create_dir_all(covers_dir);
 
     let mut cue_files = Vec::<PathBuf>::new();
+    let mut iso_files = Vec::<PathBuf>::new();
     let mut audio_files = Vec::<PathBuf>::new();
 
     for folder in folders {
@@ -51,6 +53,8 @@ pub fn scan_folders(
             let ext_low = ext.to_ascii_lowercase();
             if ext_low == "cue" {
                 cue_files.push(path.to_path_buf());
+            } else if ext_low == "iso" {
+                iso_files.push(path.to_path_buf());
             } else if AUDIO_EXTENSIONS.contains(&ext_low.as_str()) {
                 audio_files.push(path.to_path_buf());
             }
@@ -59,7 +63,7 @@ pub fn scan_folders(
 
     let mut batch = Vec::<NewTrack>::new();
     let mut cue_referenced = HashSet::<PathBuf>::new();
-    let total = cue_files.len() + audio_files.len();
+    let total = cue_files.len() + iso_files.len() + audio_files.len();
     let mut scanned = 0usize;
 
     // 1. Expand `.cue` sheets into virtual tracks first.
@@ -112,6 +116,60 @@ pub fn scan_folders(
         }
     }
 
+    // 1b. Expand SACD `.iso` disc images into virtual tracks (skip non-SACD ISOs silently).
+    for iso_path in &iso_files {
+        scanned += 1;
+        on_progress(ScanProgress {
+            scanned,
+            total,
+            current_file: iso_path.to_string_lossy().into_owned(),
+        });
+        let Ok(iso_tracks) = parse_sacd_iso_tracks(iso_path) else {
+            continue;
+        };
+        let folder_cover = iso_path.parent().and_then(find_folder_cover);
+        let modified_secs = fs::metadata(iso_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        for st in iso_tracks {
+            batch.push(NewTrack {
+                path: iso_path.to_string_lossy().into_owned(),
+                cue_start_frame: None,
+                cue_end_frame: None,
+                iso_area: Some(st.area),
+                iso_track_index: Some(st.track_index),
+                iso_start_lsn: Some(st.start_lsn),
+                iso_end_lsn: Some(st.end_lsn),
+                title: st.title,
+                artist: st.artist,
+                album_artist: st.album_artist.clone(),
+                album: st.album.clone(),
+                composer: None,
+                track_number: Some(st.track_index),
+                disc_number: None,
+                year: st.year,
+                genre: None,
+                codec: "SACD".to_owned(),
+                sample_rate: st.dsd_rate,
+                bit_depth: 1,
+                channels: st.channels,
+                bitrate_kbps: Some((st.dsd_rate * st.channels as u32) / 1000),
+                duration_ms: st.duration_ms,
+                cover_path: folder_cover.clone(),
+                replay_gain_track_db: None,
+                replay_gain_album_db: None,
+                replay_gain_peak: None,
+                canonical_album_key: Some(canonical_album_key(&st.album_artist, &st.album)),
+                edition_label: Some(compute_edition_label("SACD", 1, st.dsd_rate, &st.album)),
+                booklet_path: iso_path.parent().and_then(find_album_booklet),
+                modified_secs,
+            });
+        }
+    }
+
     // 2. Index standalone audio files not already expanded by a `.cue` sheet.
     for path in &audio_files {
         scanned += 1;
@@ -142,7 +200,7 @@ pub fn scan_folders(
     Ok(db.track_count()? as usize)
 }
 
-fn inspect_audio_file(
+pub(crate) fn inspect_audio_file(
     path: &Path,
     covers_dir: &Path,
     folder_cover: Option<&str>,
@@ -175,10 +233,15 @@ fn inspect_audio_file(
         path: path.to_string_lossy().into_owned(),
         cue_start_frame: None,
         cue_end_frame: None,
+        iso_area: None,
+        iso_track_index: None,
+        iso_start_lsn: None,
+        iso_end_lsn: None,
         title: fallback_title,
         artist: "Unknown Artist".to_owned(),
         album_artist: "Unknown Artist".to_owned(),
         album: fallback_album,
+        composer: None,
         track_number: None,
         disc_number: None,
         year: None,
@@ -193,6 +256,9 @@ fn inspect_audio_file(
         replay_gain_track_db: None,
         replay_gain_album_db: None,
         replay_gain_peak: None,
+        canonical_album_key: None,
+        edition_label: None,
+        booklet_path: path.parent().and_then(find_album_booklet),
         modified_secs,
     };
 
@@ -256,6 +322,12 @@ fn inspect_audio_file(
                     track.album = s.to_owned();
                 }
             }
+            if let Some(comp) = tag.get_string(ItemKey::Composer) {
+                let s = comp.trim();
+                if !s.is_empty() {
+                    track.composer = Some(s.to_owned());
+                }
+            }
             track.track_number = tag.track();
             track.disc_number = tag.disk();
             track.year = tag.date().map(|d| d.year as u32);
@@ -285,7 +357,109 @@ fn inspect_audio_file(
         }
     }
 
+    track.canonical_album_key = Some(canonical_album_key(&track.album_artist, &track.album));
+    track.edition_label = Some(compute_edition_label(
+        &track.codec,
+        track.bit_depth,
+        track.sample_rate,
+        &track.album,
+    ));
     track
+}
+
+/// Computes a normalized canonical grouping key `(album_artist, stripped_album)` for
+/// Multi-Version Album Grouping without modifying source tags.
+pub fn canonical_album_key(album_artist: &str, album: &str) -> String {
+    let norm_artist = album_artist.trim().to_ascii_lowercase();
+    let stripped = strip_edition_suffixes(album);
+    let norm_album = stripped
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{norm_artist}::{norm_album}")
+}
+
+fn strip_edition_suffixes(album: &str) -> String {
+    let mut s = album.trim().to_owned();
+    const TOKENS: &[&str] = &[
+        "remaster", "remastered", "deluxe", "expanded", "anniversary", "edition", "special",
+        "dsd64", "dsd128", "dsd256", "sacd", "mqa", "24/96", "24/192", "24/88", "24/176",
+        "24-96", "24-192", "16/44", "hi-res", "hires", "flac", "vinyl", "mfsl", "shm-cd",
+        "cd", "limited", "bonus",
+    ];
+    loop {
+        let trimmed = s.trim_end();
+        let Some((open, close)) = trimmed
+            .ends_with(')')
+            .then_some(('(', ')'))
+            .or_else(|| trimmed.ends_with(']').then_some(('[', ']')))
+        else {
+            break;
+        };
+        let Some(pos) = trimmed.rfind(open) else {
+            break;
+        };
+        let inner = &trimmed[pos + 1..trimmed.len() - close.len_utf8()].to_ascii_lowercase();
+        let looks_like_edition = TOKENS.iter().any(|tok| inner.contains(tok))
+            || (inner.len() == 4 && inner.chars().all(|c| c.is_ascii_digit()));
+        if looks_like_edition && pos > 0 {
+            s = trimmed[..pos].trim_end().to_owned();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Builds a concise edition badge label (e.g. `FLAC 24/96`, `DSD64`, `SACD ISO`).
+pub fn compute_edition_label(codec: &str, bit_depth: u16, sample_rate: u32, album: &str) -> String {
+    let up = codec.to_ascii_uppercase();
+    let format_tag = if up == "SACD" {
+        "SACD ISO".to_owned()
+    } else if up == "DSF" || up == "DFF" || bit_depth == 1 {
+        format!("DSD{}", sample_rate / 44_100)
+    } else {
+        let khz = if sample_rate.is_multiple_of(1000) {
+            format!("{}", sample_rate / 1000)
+        } else {
+            format!("{:.1}", sample_rate as f64 / 1000.0)
+        };
+        format!("{up} {bit_depth}/{khz}")
+    };
+    let lower = album.to_ascii_lowercase();
+    if lower.contains("remaster") {
+        format!("{format_tag} · Remaster")
+    } else if lower.contains("deluxe") {
+        format!("{format_tag} · Deluxe")
+    } else {
+        format_tag
+    }
+}
+
+/// Locates a PDF digital booklet inside an album folder (or `Booklet/` / `Scans/` subfolders).
+pub(crate) fn find_album_booklet(dir: &Path) -> Option<String> {
+    let dirs_to_check = [dir.to_path_buf(), dir.join("Booklet"), dir.join("Scans")];
+    for d in dirs_to_check {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        let mut pdfs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            })
+            .collect();
+        pdfs.sort();
+        if let Some(first) = pdfs.first() {
+            return Some(first.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn cache_cover_art(bytes: &[u8], covers_dir: &Path) -> Option<String> {
@@ -309,7 +483,7 @@ fn cache_cover_art(bytes: &[u8], covers_dir: &Path) -> Option<String> {
     Some(out_path.to_string_lossy().into_owned())
 }
 
-fn find_folder_cover(dir: &Path) -> Option<String> {
+pub(crate) fn find_folder_cover(dir: &Path) -> Option<String> {
     const NAMES: &[&str] = &[
         "cover.jpg",
         "cover.png",

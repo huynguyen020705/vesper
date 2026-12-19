@@ -1,5 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  Clock,
   Disc3,
   FolderOpen,
   FolderPlus,
@@ -28,6 +29,7 @@ const NAV_ITEMS: { id: NavView; label: string; icon: typeof Disc3 }[] = [
   { id: "playlists", label: "Playlists", icon: ListMusic },
   { id: "favorites", label: "Favorites", icon: Heart },
   { id: "tracks", label: "All Tracks", icon: Music2 },
+  { id: "history", label: "History & Stats", icon: Clock },
 ];
 
 export function Sidebar() {
@@ -41,6 +43,7 @@ export function Sidebar() {
   const rescan = useLibraryStore((s) => s.rescan);
   const scanning = useLibraryStore((s) => s.scanning);
   const scanProgress = useLibraryStore((s) => s.scanProgress);
+  const analysisProgress = useLibraryStore((s) => s.analysisProgress);
   const trackCount = useLibraryStore((s) => s.tracks.length);
 
   const handleAddFolder = async () => {
@@ -185,6 +188,11 @@ export function Sidebar() {
         {scanning && scanProgress && (
           <div className="text-[10px] tabular-mono text-[#818CF8] truncate">
             Indexing {scanProgress.scanned}/{scanProgress.total}...
+          </div>
+        )}
+        {analysisProgress?.running && (
+          <div className="text-[10px] tabular-mono text-[#34D399] truncate">
+            DR/R128 {analysisProgress.analyzed}/{analysisProgress.total}...
           </div>
         )}
         <Button

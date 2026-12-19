@@ -63,6 +63,8 @@ pub fn play_queue(
         .map_err(|e| e.to_string())?;
     state.engine.resume();
     state.sync_gapless_preload();
+    state.smtc.set_track(&active);
+    let _ = app.emit("player://progress", 0_u64);
     let _ = app.emit("player://track-changed", &active);
     let _ = app.emit("player://queue-changed", idx);
     Ok(())
@@ -107,6 +109,9 @@ pub fn toggle_play(state: State<'_, AppState>) {
 #[tauri::command]
 pub fn seek_track(state: State<'_, AppState>, position_ms: u64) {
     state.engine.seek(position_ms);
+    if let Some(track) = state.queue.lock().current() {
+        state.smtc.set_timeline(position_ms, track.duration_ms);
+    }
 }
 
 #[tauri::command]
@@ -126,6 +131,8 @@ pub fn next_track(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
             .map_err(|e| e.to_string())?;
         state.engine.resume();
         state.sync_gapless_preload();
+        state.smtc.set_track(&track);
+        let _ = app.emit("player://progress", 0_u64);
         let _ = app.emit("player://track-changed", &track);
     }
     Ok(())
@@ -135,6 +142,7 @@ pub fn next_track(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
 pub fn prev_track(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if state.engine.position_ms() > 3000 {
         state.engine.seek(0);
+        let _ = app.emit("player://progress", 0_u64);
         return Ok(());
     }
     let prev = {
@@ -152,6 +160,8 @@ pub fn prev_track(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
             .map_err(|e| e.to_string())?;
         state.engine.resume();
         state.sync_gapless_preload();
+        state.smtc.set_track(&track);
+        let _ = app.emit("player://progress", 0_u64);
         let _ = app.emit("player://track-changed", &track);
     }
     Ok(())

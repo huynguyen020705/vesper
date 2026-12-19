@@ -3,16 +3,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::audio::types::{
-    AudioConfig, AudioFormat, DitherMode, FilterPhase, FilterRollOff, OutputMode, ReplayGainMode,
-    StreamFormatDescriptor, UpsamplingMode,
+    AudioConfig, AudioFormat, CrossfeedPreset, DitherMode, FilterPhase, FilterRollOff, OutputMode,
+    PcmToDsdRate, ReplayGainMode, StreamFormatDescriptor, UpsamplingMode, VolumeMode,
 };
 
 /// Overall audio integrity classification shown in the Player Bar & Inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignalQuality {
-    /// Unaltered source samples delivered directly to hardware via WASAPI Exclusive.
+    /// Unaltered source samples delivered directly to hardware via WASAPI Exclusive or ASIO.
     BitPerfect,
-    /// Deliberate audiophile processing (upsampling, EQ, ReplayGain, DSD-to-PCM, or dither).
+    /// Deliberate audiophile processing (upsampling, EQ, Headroom, ReplayGain, 64-bit Volume, or DSD-to-PCM).
     Enhanced,
     /// Routed through the Windows shared-mode audio mixer.
     Shared,
@@ -43,13 +43,19 @@ pub struct SignalNode {
 #[serde(rename_all = "camelCase")]
 pub struct SignalPath {
     pub classification: SignalQuality,
+    /// Optional clarifying badge detail (e.g., `"64-bit Volume"` when attenuating < 0 dB).
+    #[serde(default)]
+    pub classification_detail: Option<String>,
+    /// True when the active track is preloaded in RAM (Memory Play).
+    #[serde(default)]
+    pub ram_cached: bool,
     pub output_mode: OutputMode,
     pub device_name: String,
     pub nodes: Vec<SignalNode>,
 }
 
 impl SignalPath {
-    /// Builds an accurate signal path description from actual negotiated parameters.
+    /// Builds a signal path description without RAM cache metadata (back-compatible helper).
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         source: &AudioFormat,
@@ -60,7 +66,31 @@ impl SignalPath {
         actual_output_mode: OutputMode,
         bit_perfect_bypass: bool,
     ) -> Self {
-        let mut nodes = Vec::with_capacity(8);
+        Self::build_with_memory(
+            source,
+            config,
+            target_rate,
+            wire,
+            device_name,
+            actual_output_mode,
+            bit_perfect_bypass,
+            None,
+        )
+    }
+
+    /// Builds an accurate signal path description including Memory Play status and Volume Mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_memory(
+        source: &AudioFormat,
+        config: &AudioConfig,
+        target_rate: u32,
+        wire: StreamFormatDescriptor,
+        device_name: &str,
+        actual_output_mode: OutputMode,
+        bit_perfect_bypass: bool,
+        ram_cached_bytes: Option<usize>,
+    ) -> Self {
+        let mut nodes = Vec::with_capacity(11);
 
         // 1. Source
         let src_detail = if let Some(dsd_rate) = source.dsd_rate {
@@ -102,8 +132,28 @@ impl SignalPath {
             },
         });
 
+        // 1b. Optional Memory Play node
+        let ram_cached = ram_cached_bytes.is_some();
+        if let Some(bytes) = ram_cached_bytes {
+            nodes.push(SignalNode {
+                stage: "Memory".to_owned(),
+                label: "RAM Cached".to_owned(),
+                detail: format!("{:.1} MB preloaded · zero disk I/O jitter", bytes as f64 / (1024.0 * 1024.0)),
+                status: NodeStatus::BitPerfect,
+            });
+        }
+
         // 2. Decoder
-        let (dec_label, dec_detail, dec_status) = if source.is_dop {
+        let (dec_label, dec_detail, dec_status) = if source.is_native_dsd {
+            (
+                "Native DSD Reader".to_owned(),
+                format!(
+                    "DSD{} raw 1-bit stream (no DoP framing)",
+                    source.dsd_rate.unwrap_or(0) / 44_100
+                ),
+                NodeStatus::BitPerfect,
+            )
+        } else if source.is_dop {
             (
                 "DoP v1.1 Packer".to_owned(),
                 format!("0x05/0xFA markers · 24-bit / {}", format_khz(source.sample_rate)),
@@ -111,8 +161,13 @@ impl SignalPath {
             )
         } else if source.dsd_rate.is_some() {
             (
-                "DSD-to-PCM Decimator".to_owned(),
-                format!("64-tap FIR · f64 -> {}", format_khz(source.sample_rate)),
+                "Multi-Stage DSD Decimator".to_owned(),
+                format!(
+                    "3-stage Byte-LUT/HB/Kaiser · {} kHz LPF · {:+.0} dB -> {}",
+                    config.dsp.dsd_pcm.lowpass_hz / 1000,
+                    config.dsp.dsd_pcm.gain_db,
+                    format_khz(source.sample_rate)
+                ),
                 NodeStatus::Enhanced,
             )
         } else if bit_perfect_bypass {
@@ -135,9 +190,21 @@ impl SignalPath {
             status: dec_status,
         });
 
-        let mut any_dsp_active = source.dsd_rate.is_some() && !source.is_dop;
+        let mut any_dsp_active = source.dsd_rate.is_some() && !source.is_dop && !source.is_native_dsd;
+        let mut classification_detail: Option<String> = None;
 
-        // 3. Optional ReplayGain
+        // 3. Optional Headroom (ISP guard)
+        if !bit_perfect_bypass && config.dsp.headroom_db < -1e-6 {
+            any_dsp_active = true;
+            nodes.push(SignalNode {
+                stage: "Headroom".to_owned(),
+                label: "Digital Headroom".to_owned(),
+                detail: format!("{:.1} dB ISP Guard", config.dsp.headroom_db),
+                status: NodeStatus::Enhanced,
+            });
+        }
+
+        // 4. Optional ReplayGain
         if !bit_perfect_bypass && config.dsp.replay_gain != ReplayGainMode::Off {
             any_dsp_active = true;
             let mode_label = match config.dsp.replay_gain {
@@ -153,9 +220,15 @@ impl SignalPath {
             });
         }
 
-        // 4. Optional Parametric EQ
+        // 5. Optional Parametric EQ
         if !bit_perfect_bypass && config.dsp.eq.enabled {
-            let active_bands = config.dsp.eq.bands.iter().filter(|b| b.enabled && b.gain_db.abs() > 1e-6).count();
+            let active_bands = config
+                .dsp
+                .eq
+                .bands
+                .iter()
+                .filter(|b| b.enabled && b.gain_db.abs() > 1e-6)
+                .count();
             if active_bands > 0 || config.dsp.eq.preamp_db.abs() > 1e-6 {
                 any_dsp_active = true;
                 nodes.push(SignalNode {
@@ -170,7 +243,53 @@ impl SignalPath {
             }
         }
 
-        // 5. Resampler
+        // 5b. Optional Partitioned FFT Convolution
+        if !bit_perfect_bypass
+            && config.dsp.convolution.enabled
+            && config.dsp.convolution.ir_path.is_some()
+        {
+            any_dsp_active = true;
+            let ch_label = match config.dsp.convolution.ir_channels {
+                4 => "True-Stereo 4ch",
+                2 => "Stereo",
+                _ => "Mono",
+            };
+            nodes.push(SignalNode {
+                stage: "Convolution".to_owned(),
+                label: format!("Partitioned FFT ({ch_label})"),
+                detail: format!(
+                    "Overlap-Save f64 · {} taps · {:+.1} dB",
+                    config.dsp.convolution.ir_frames, config.dsp.convolution.gain_db
+                ),
+                status: NodeStatus::Enhanced,
+            });
+        }
+
+        // 5c. Optional BS2B Headphone Crossfeed
+        if !bit_perfect_bypass && config.dsp.crossfeed.preset != CrossfeedPreset::Off {
+            any_dsp_active = true;
+            if let Some((fcut, feed)) = config.dsp.crossfeed.effective_params() {
+                nodes.push(SignalNode {
+                    stage: "Crossfeed".to_owned(),
+                    label: "BS2B Headphone Crossfeed".to_owned(),
+                    detail: format!("{fcut} Hz · {feed:.1} dB ({:?})", config.dsp.crossfeed.preset),
+                    status: NodeStatus::Enhanced,
+                });
+            }
+        }
+
+        // 5d. Optional PCM → DSD Sigma-Delta Modulator
+        if !bit_perfect_bypass && config.dsp.pcm_to_dsd.rate != PcmToDsdRate::Off {
+            any_dsp_active = true;
+            nodes.push(SignalNode {
+                stage: "Modulator".to_owned(),
+                label: "PCM -> DSD Sigma-Delta".to_owned(),
+                detail: format!("{:?} · {:?}", config.dsp.pcm_to_dsd.rate, config.dsp.pcm_to_dsd.order),
+                status: NodeStatus::Enhanced,
+            });
+        }
+
+        // 6. Resampler
         if !bit_perfect_bypass && target_rate != source.sample_rate {
             any_dsp_active = true;
             let mode_str = match config.dsp.upsampling {
@@ -189,14 +308,46 @@ impl SignalPath {
             };
             nodes.push(SignalNode {
                 stage: "Resampler".to_owned(),
-                label: "Rubato Windowed Sinc".to_owned(),
+                label: "Rubato FFT Sinc".to_owned(),
                 detail: format!("{mode_str} · {phase_str} · {rolloff_str} · {}", format_khz(target_rate)),
                 status: NodeStatus::Enhanced,
             });
         }
 
-        // 6. Dither / Quantization
-        if !bit_perfect_bypass && !wire.is_float && config.dsp.dither == DitherMode::Tpdf {
+        // 7. Volume control (Exclusive / ASIO modes)
+        let is_dsd = source.is_dop || source.is_native_dsd;
+        let sw_vol_attenuating = !is_dsd
+            && actual_output_mode != OutputMode::WasapiShared
+            && config.volume_mode == VolumeMode::Software64BitDithered
+            && config.exclusive_volume_linear < 0.9999;
+        if actual_output_mode != OutputMode::WasapiShared {
+            match config.volume_mode {
+                VolumeMode::HardwareEndpoint => {
+                    let db = linear_to_db_str(config.exclusive_volume_linear);
+                    nodes.push(SignalNode {
+                        stage: "Volume".to_owned(),
+                        label: "Hardware Endpoint Volume".to_owned(),
+                        detail: format!("{db} · UAC2 / DAC gain (Bit-Perfect)"),
+                        status: NodeStatus::BitPerfect,
+                    });
+                }
+                VolumeMode::Software64BitDithered if sw_vol_attenuating => {
+                    any_dsp_active = true;
+                    classification_detail = Some("64-bit Volume".to_owned());
+                    let db = linear_to_db_str(config.exclusive_volume_linear);
+                    nodes.push(SignalNode {
+                        stage: "Volume".to_owned(),
+                        label: "64-bit Float Volume".to_owned(),
+                        detail: format!("{db} · de-zippered f64 + TPDF dither"),
+                        status: NodeStatus::Enhanced,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // 8. Dither / Quantization
+        if !bit_perfect_bypass && !wire.is_float && !wire.is_native_dsd && config.dsp.dither == DitherMode::Tpdf {
             any_dsp_active = true;
             nodes.push(SignalNode {
                 stage: "Dither".to_owned(),
@@ -206,12 +357,19 @@ impl SignalPath {
             });
         }
 
-        // 7. Output
+        // 9. Output
         let (out_label, out_status) = match actual_output_mode {
             OutputMode::WasapiExclusive => ("WASAPI Exclusive", NodeStatus::BitPerfect),
+            OutputMode::Asio if wire.is_native_dsd => ("ASIO Native DSD", NodeStatus::BitPerfect),
+            OutputMode::Asio => ("ASIO PCM", NodeStatus::BitPerfect),
             OutputMode::WasapiShared => ("WASAPI Shared", NodeStatus::Shared),
         };
-        let wire_fmt_str = if wire.is_float {
+        let wire_fmt_str = if wire.is_native_dsd {
+            format!(
+                "DSD{} Direct",
+                source.dsd_rate.unwrap_or(wire.sample_rate * 8) / 44_100
+            )
+        } else if wire.is_float {
             format!("32-bit float / {}", format_khz(wire.sample_rate))
         } else if wire.bits_per_sample != wire.valid_bits_per_sample {
             format!(
@@ -230,23 +388,26 @@ impl SignalPath {
         nodes.push(SignalNode {
             stage: "Output".to_owned(),
             label: out_label.to_owned(),
-            detail: format!("Event-Driven · {} · {} ms", wire_fmt_str, config.buffer_ms),
+            detail: match actual_output_mode {
+                OutputMode::Asio => format!("Direct Driver · {wire_fmt_str}"),
+                _ => format!("Event-Driven · {} · {} ms", wire_fmt_str, config.buffer_ms),
+            },
             status: out_status,
         });
 
-        // 8. Device
+        // 10. Device
         nodes.push(SignalNode {
             stage: "Device".to_owned(),
             label: device_name.to_owned(),
             detail: match actual_output_mode {
-                OutputMode::WasapiExclusive => "Hardware clock active".to_owned(),
+                OutputMode::WasapiExclusive | OutputMode::Asio => "Hardware clock active".to_owned(),
                 OutputMode::WasapiShared => "Windows system mixer".to_owned(),
             },
             status: out_status,
         });
 
         let rate_preserved = source.sample_rate == wire.sample_rate;
-        let depth_preserved = wire.is_float || wire.valid_bits_per_sample >= source.bit_depth;
+        let depth_preserved = wire.is_native_dsd || wire.is_float || wire.valid_bits_per_sample >= source.bit_depth;
         let classification = if actual_output_mode == OutputMode::WasapiShared {
             SignalQuality::Shared
         } else if bit_perfect_bypass && rate_preserved && depth_preserved && !any_dsp_active {
@@ -257,10 +418,23 @@ impl SignalPath {
 
         Self {
             classification,
+            classification_detail,
+            ram_cached,
             output_mode: actual_output_mode,
             device_name: device_name.to_owned(),
             nodes,
         }
+    }
+}
+
+fn linear_to_db_str(linear: f32) -> String {
+    let clamped = linear.clamp(0.0, 1.0);
+    if clamped <= 0.0001 {
+        "-∞ dB".to_owned()
+    } else if clamped >= 0.9999 {
+        "0.0 dB".to_owned()
+    } else {
+        format!("{:.1} dB", 20.0 * clamped.log10())
     }
 }
 

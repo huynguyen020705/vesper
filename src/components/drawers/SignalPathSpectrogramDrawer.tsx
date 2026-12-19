@@ -20,6 +20,8 @@ export function SignalPathSpectrogramDrawer() {
   const inspectTrackId = useUiStore((s) => s.inspectTrackId);
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const signalPath = useAudioConfigStore((s) => s.signalPath);
+  const clipTelemetry = useAudioConfigStore((s) => s.clipTelemetry);
+  const resetClipCounter = useAudioConfigStore((s) => s.resetClipCounter);
 
   const [specData, setSpecData] = useState<SpectrogramData | null>(null);
   const [loadingSpec, setLoadingSpec] = useState(false);
@@ -75,7 +77,9 @@ export function SignalPathSpectrogramDrawer() {
                 <Badge variant={badgeVariant}>
                   {signalPath.classification === "BitPerfect"
                     ? "Bit-Perfect"
-                    : signalPath.classification}
+                    : signalPath.classificationDetail
+                      ? `${signalPath.classification} (${signalPath.classificationDetail})`
+                      : signalPath.classification}
                 </Badge>
               )}
             </div>
@@ -95,6 +99,49 @@ export function SignalPathSpectrogramDrawer() {
               </TabsList>
 
               <TabsContent value="path" className="max-h-[58vh] overflow-y-auto pr-1">
+                {/* Real-time Peak & Clip Telemetry Strip */}
+                <div className="mb-2.5 flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0A0B0D] px-4 py-2 text-xs">
+                  <div className="flex items-center gap-4">
+                    <span className="text-[#8A8F98]">
+                      Peak:{" "}
+                      <span
+                        className={cn(
+                          "tabular-mono font-medium",
+                          clipTelemetry.peakDbfs > 0
+                            ? "text-[#F87171]"
+                            : "text-[#F3F4F6]",
+                        )}
+                      >
+                        {clipTelemetry.peakDbfs <= -119
+                          ? "-∞"
+                          : `${clipTelemetry.peakDbfs >= 0 ? "+" : ""}${clipTelemetry.peakDbfs.toFixed(1)}`}{" "}
+                        dBFS
+                      </span>
+                    </span>
+                    <span className="text-[#8A8F98]">
+                      Clips:{" "}
+                      <span
+                        className={cn(
+                          "tabular-mono font-medium",
+                          clipTelemetry.clipCount > 0
+                            ? "text-[#F87171]"
+                            : "text-[#34D399]",
+                        )}
+                      >
+                        {clipTelemetry.clipCount}
+                      </span>
+                    </span>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void resetClipCounter()}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    Reset Clip
+                  </Button>
+                </div>
+
                 {!signalPath ? (
                   <div className="py-12 text-center text-[13px] text-[#8A8F98]">
                     Start playing a track to inspect the live native Rust signal path.

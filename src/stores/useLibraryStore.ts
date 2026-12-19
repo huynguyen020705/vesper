@@ -2,10 +2,13 @@ import { create } from "zustand";
 import { api } from "@/lib/tauri";
 import type {
   AlbumSummary,
+  AnalysisProgress,
   ArtistSummary,
+  FocusFilter,
   FolderNode,
   PlaylistSummary,
   ScanProgress,
+  SmartPlaylist,
   TrackRecord,
 } from "@/lib/types";
 
@@ -17,8 +20,10 @@ interface LibraryState {
   favorites: TrackRecord[];
   folderTree: FolderNode[];
   playlists: PlaylistSummary[];
+  smartPlaylists: SmartPlaylist[];
   scanning: boolean;
   scanProgress: ScanProgress | null;
+  analysisProgress: AnalysisProgress | null;
   hydrate: () => Promise<void>;
   refreshAll: () => Promise<void>;
   addFolder: (path: string) => Promise<void>;
@@ -28,7 +33,10 @@ interface LibraryState {
   createPlaylist: (name: string) => Promise<PlaylistSummary>;
   deletePlaylist: (id: number) => Promise<void>;
   addTrackToPlaylist: (playlistId: number, trackId: number) => Promise<void>;
+  createSmartPlaylist: (name: string, filter: FocusFilter) => Promise<SmartPlaylist>;
+  deleteSmartPlaylist: (id: number) => Promise<void>;
   setScanProgress: (progress: ScanProgress | null) => void;
+  setAnalysisProgress: (progress: AnalysisProgress | null) => void;
 }
 
 export const useLibraryStore = create<LibraryState>((set, get) => ({
@@ -39,8 +47,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   favorites: [],
   folderTree: [],
   playlists: [],
+  smartPlaylists: [],
   scanning: false,
   scanProgress: null,
+  analysisProgress: null,
 
   hydrate: async () => {
     await get().refreshAll();
@@ -55,6 +65,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       favorites,
       folderTree,
       playlists,
+      smartPlaylists,
     ] = await Promise.all([
       api.getWatchedFolders(),
       api.getAlbums(),
@@ -63,6 +74,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       api.getFavoriteTracks(),
       api.getFolderTree(),
       api.getPlaylists(),
+      api.getSmartPlaylists().catch(() => [] as SmartPlaylist[]),
     ]);
     set({
       watchedFolders,
@@ -72,6 +84,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       favorites,
       folderTree,
       playlists,
+      smartPlaylists,
       scanning: false,
       scanProgress: null,
     });
@@ -125,9 +138,27 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     set({ playlists });
   },
 
+  createSmartPlaylist: async (name, filter) => {
+    const created = await api.createSmartPlaylist(name, filter);
+    const smartPlaylists = await api.getSmartPlaylists();
+    set({ smartPlaylists });
+    return created;
+  },
+
+  deleteSmartPlaylist: async (id) => {
+    await api.deleteSmartPlaylist(id);
+    const smartPlaylists = await api.getSmartPlaylists();
+    set({ smartPlaylists });
+  },
+
   setScanProgress: (scanProgress) =>
     set({
       scanProgress,
       scanning: scanProgress ? scanProgress.scanned < scanProgress.total : false,
+    }),
+
+  setAnalysisProgress: (analysisProgress) =>
+    set({
+      analysisProgress: analysisProgress?.running ? analysisProgress : null,
     }),
 }));

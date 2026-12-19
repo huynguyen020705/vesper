@@ -13,6 +13,7 @@ pub mod analysis;
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
+pub mod memory_play;
 pub mod output;
 pub mod signal_path;
 pub mod types;
@@ -20,8 +21,9 @@ pub mod types;
 pub use engine::{AudioEngine, EngineSnapshot};
 pub use signal_path::{SignalNode, SignalPath, SignalQuality};
 pub use types::{
-    AudioConfig, AudioEngineEvent, AudioError, AudioFormat, CodecKind, DitherMode, DsdMode,
-    DspConfig, EqBand, EqConfig, EqFilterType, FilterPhase, FilterRollOff, NoticeLevel, OutputMode,
-    PlaybackState, ReplayGainMode, SampleFormat, StreamFormatDescriptor, TrackRequest,
-    UpsamplingMode,
+    AudioConfig, AudioEngineEvent, AudioError, AudioFormat, ClipTelemetry, CodecKind,
+    ConvolutionConfig, CrossfeedConfig, CrossfeedPreset, DitherMode, DsdMode, DsdPcmConfig,
+    DspConfig, EqBand, EqConfig, EqFilterType, FilterPhase, FilterRollOff, MemoryPlayConfig,
+    NoticeLevel, OutputMode, PcmToDsdConfig, PcmToDsdOrder, PcmToDsdRate, PlaybackState,
+    ReplayGainMode, SampleFormat, StreamFormatDescriptor, TrackRequest, UpsamplingMode, VolumeMode,
 };

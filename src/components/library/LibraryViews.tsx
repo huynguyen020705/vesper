@@ -1,8 +1,20 @@
-import { Disc3, Folder, FolderOpen, ListMusic, Plus, Trash2, Users } from "lucide-react";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import {
+  Disc3,
+  Download,
+  Folder,
+  FolderOpen,
+  ListMusic,
+  Plus,
+  Sparkles,
+  Trash2,
+  Upload,
+  Users,
+} from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { coverUrl } from "@/lib/tauri";
-import type { ArtistSummary, FolderNode, PlaylistSummary } from "@/lib/types";
+import { api, coverUrl } from "@/lib/tauri";
+import type { ArtistSummary, FolderNode, PlaylistSummary, SmartPlaylist } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { AlphabetRail, getIndexLetter } from "@/components/library/AlphabetRail";
 import { useScrollRailVisibility } from "@/lib/useScrollRailVisibility";
@@ -203,14 +215,22 @@ export function FolderTree({
 
 export function PlaylistsView({
   playlists,
+  smartPlaylists,
   onSelect,
+  onSelectSmart,
   onCreate,
   onDelete,
+  onDeleteSmart,
+  onRefresh,
 }: {
   playlists: PlaylistSummary[];
+  smartPlaylists: SmartPlaylist[];
   onSelect: (id: number) => void;
+  onSelectSmart: (id: number) => void;
   onCreate: (name: string) => Promise<void>;
   onDelete: (id: number) => Promise<void>;
+  onDeleteSmart: (id: number) => Promise<void>;
+  onRefresh: () => Promise<void>;
 }) {
   const [name, setName] = useState("");
 
@@ -223,22 +243,62 @@ export function PlaylistsView({
     toast.success(`Created playlist "${trimmed}"`);
   };
 
-  return (
-    <div className="space-y-5 p-6 pb-32">
-      <form onSubmit={(e) => void handleCreate(e)} className="flex max-w-md gap-2">
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="New playlist name..."
-          className="flex-1 rounded-lg border border-white/[0.08] bg-[#111317] px-3 py-1.5 text-[13px] text-[#F3F4F6] placeholder:text-[#5B6069] focus:border-[#818CF8] focus:outline-none"
-        />
-        <Button type="submit" variant="default">
-          <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
-          <span>Create</span>
-        </Button>
-      </form>
+  const handleImportM3u8 = async () => {
+    const file = await open({
+      filters: [{ name: "M3U / M3U8 Playlist", extensions: ["m3u8", "m3u"] }],
+      multiple: false,
+    });
+    if (typeof file === "string") {
+      try {
+        const res = await api.importM3u8Playlist(file);
+        await onRefresh();
+        toast.success(
+          `Imported "${res.playlist.name}" (${res.matched} matched${res.missing > 0 ? `, ${res.missing} missing` : ""})`,
+        );
+      } catch (e) {
+        toast.error(String(e));
+      }
+    }
+  };
 
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3">
+  const handleExportM3u8 = async (pl: PlaylistSummary) => {
+    const file = await save({
+      filters: [{ name: "M3U8 Playlist", extensions: ["m3u8"] }],
+      defaultPath: `${pl.name}.m3u8`,
+    });
+    if (typeof file === "string") {
+      try {
+        await api.exportM3u8Playlist(pl.id, file);
+        toast.success(`Exported "${pl.name}.m3u8"`);
+      } catch (e) {
+        toast.error(String(e));
+      }
+    }
+  };
+
+  return (
+    <div className="space-y-6 p-6 pb-32">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <form onSubmit={(e) => void handleCreate(e)} className="flex w-full max-w-md gap-2">
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="New playlist name..."
+            className="flex-1 rounded-lg border border-white/[0.08] bg-[#111317] px-3 py-1.5 text-[13px] text-[#F3F4F6] placeholder:text-[#5B6069] focus:border-[#818CF8] focus:outline-none"
+          />
+          <Button type="submit" variant="default">
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+            <span>Create</span>
+          </Button>
+        </form>
+
+        <Button variant="secondary" size="sm" onClick={() => void handleImportM3u8()}>
+          <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
+          <span>Import .m3u8</span>
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-3">
         {playlists.map((pl) => (
           <div
             key={pl.id}
@@ -262,20 +322,74 @@ export function PlaylistsView({
                 </div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                void onDelete(pl.id);
-              }}
-              className="opacity-0 group-hover:opacity-100 text-[#8A8F98] hover:text-[#F87171] transition-opacity p-1"
-              title="Delete Playlist"
-            >
-              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-            </button>
+            <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleExportM3u8(pl);
+                }}
+                className="text-[#8A8F98] hover:text-[#F3F4F6] p-1"
+                title="Export .m3u8"
+              >
+                <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void onDelete(pl.id);
+                }}
+                className="text-[#8A8F98] hover:text-[#F87171] p-1"
+                title="Delete Playlist"
+              >
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+              </button>
+            </div>
           </div>
         ))}
       </div>
+
+      {smartPlaylists.length > 0 && (
+        <div className="space-y-3 pt-2">
+          <div className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.08em] text-[#5B6069]">
+            <Sparkles className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+            <span>Smart Playlists (Focus Rules)</span>
+          </div>
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-3">
+            {smartPlaylists.map((sp) => (
+              <div
+                key={sp.id}
+                onClick={() => onSelectSmart(sp.id)}
+                className="group flex cursor-pointer items-center justify-between rounded-xl border border-[#818CF8]/20 bg-[#111317] p-3.5 transition-colors hover:border-[#818CF8]/45 hover:bg-[#161920]"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#34D399]/10 text-[#34D399]">
+                    <Sparkles className="h-4 w-4" strokeWidth={1.5} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="truncate text-[13px] font-medium text-[#F3F4F6]">
+                      {sp.name}
+                    </div>
+                    <div className="text-[11px] text-[#8A8F98]">Dynamic Focus Filter</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void onDeleteSmart(sp.id);
+                  }}
+                  className="opacity-0 group-hover:opacity-100 text-[#8A8F98] hover:text-[#F87171] p-1 transition-opacity"
+                  title="Delete Smart Playlist"
+                >
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

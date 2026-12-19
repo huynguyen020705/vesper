@@ -42,6 +42,10 @@ impl CueTrack {
             replay_gain_track_db: None,
             replay_gain_album_db: None,
             replay_gain_peak: None,
+            iso_area: None,
+            iso_track_index: None,
+            iso_start_lsn: None,
+            iso_end_lsn: None,
         }
     }
 }

@@ -7,6 +7,7 @@ pub mod audio;
 pub mod commands;
 pub mod config;
 pub mod library;
+pub mod platform;
 pub mod state;
 
 use std::sync::atomic::AtomicBool;
@@ -31,10 +32,13 @@ use crate::state::{track_to_request, AppState, PlayQueue};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.set_focus();
+            }
+            if args.len() > 1 {
+                let _ = platform::open_paths::handle_external_paths(app, &args[1..]);
             }
         }))
         .plugin(tauri_plugin_window_state::Builder::default().build())
@@ -69,6 +73,8 @@ pub fn run() {
             let queue = Arc::new(Mutex::new(PlayQueue::default()));
             let fft_channel = Arc::new(Mutex::new(None));
             let is_scanning = Arc::new(AtomicBool::new(false));
+            let is_analyzing = Arc::new(AtomicBool::new(false));
+            let cancel_analysis = Arc::new(AtomicBool::new(false));
 
             // Start filesystem watcher for automatic incremental library updates.
             let watcher_app = app_handle.clone();
@@ -79,6 +85,13 @@ pub fn run() {
             })
             .ok();
 
+            let hwnd_raw = app
+                .get_webview_window("main")
+                .and_then(|w| w.hwnd().ok())
+                .map(|h| h.0 as isize)
+                .unwrap_or(0);
+            let smtc = platform::smtc::SmtcController::attach(&app_handle, hwnd_raw);
+
             let app_state = AppState {
                 engine: Arc::clone(&engine),
                 db: Arc::clone(&db),
@@ -86,8 +99,11 @@ pub fn run() {
                 watcher: Mutex::new(watcher),
                 fft_channel: Arc::clone(&fft_channel),
                 is_scanning,
+                is_analyzing,
+                cancel_analysis,
                 config_path,
                 covers_dir,
+                smtc: smtc.clone(),
             };
 
             app.manage(app_state);
@@ -96,9 +112,25 @@ pub fn run() {
             setup_tray(&app_handle)?;
 
             // Spawn background bridge threads.
-            spawn_event_bridge(app_handle.clone(), Arc::clone(&engine), Arc::clone(&queue));
+            spawn_event_bridge(
+                app_handle.clone(),
+                Arc::clone(&engine),
+                Arc::clone(&queue),
+                Arc::clone(&db),
+                smtc,
+            );
             spawn_progress_ticker(app_handle.clone(), Arc::clone(&engine));
             spawn_fft_streamer(Arc::clone(&engine), fft_channel);
+
+            // Handle cold-start File Association / Open With CLI arguments.
+            let startup_args: Vec<String> = std::env::args().skip(1).collect();
+            if !startup_args.is_empty() {
+                let app_open = app_handle.clone();
+                let _ = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(250));
+                    let _ = platform::open_paths::handle_external_paths(&app_open, &startup_args);
+                });
+            }
 
             Ok(())
         })
@@ -123,12 +155,26 @@ pub fn run() {
             commands::audio_settings::set_buffer_ms,
             commands::audio_settings::set_dsd_mode,
             commands::audio_settings::set_upsampling,
+            commands::audio_settings::open_asio_control_panel,
+            commands::audio_settings::set_memory_play,
+            commands::audio_settings::set_volume_mode,
+            commands::audio_settings::set_exclusive_volume,
+            commands::audio_settings::get_clip_telemetry,
+            commands::audio_settings::reset_clip_counter,
+            commands::audio_settings::open_external_paths,
             // DSP
             commands::dsp::set_dsp_bypass,
             commands::dsp::update_eq,
+            commands::dsp::set_headroom_db,
             commands::dsp::set_replaygain_mode,
             commands::dsp::import_autoeq,
             commands::dsp::export_autoeq,
+            commands::dsp::set_dsd_pcm_config,
+            commands::dsp::set_pcm_to_dsd,
+            commands::dsp::load_convolution_ir,
+            commands::dsp::set_convolution_config,
+            commands::dsp::clear_convolution_ir,
+            commands::dsp::set_crossfeed_config,
             // Library
             commands::library::get_watched_folders,
             commands::library::add_music_folder,
@@ -150,6 +196,22 @@ pub fn run() {
             commands::library::remove_track_from_playlist,
             commands::library::get_playlist_tracks,
             commands::library::get_lyrics,
+            commands::library::start_loudness_scan,
+            commands::library::cancel_loudness_scan,
+            commands::library::analyze_single_track,
+            commands::library::edit_track_tags,
+            commands::library::get_album_editions,
+            commands::library::query_focus_tracks,
+            commands::library::get_smart_playlists,
+            commands::library::create_smart_playlist,
+            commands::library::delete_smart_playlist,
+            commands::library::get_smart_playlist_tracks,
+            commands::library::import_m3u8_playlist,
+            commands::library::export_m3u8_playlist,
+            commands::library::get_play_history,
+            commands::library::get_listening_stats,
+            commands::library::fetch_and_save_lyrics,
+            commands::library::check_for_updates,
             // Analysis
             commands::analysis::subscribe_fft,
             commands::analysis::unsubscribe_fft,
@@ -198,6 +260,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(track) = next {
                         let _ = state.engine.play_track(track_to_request(&track));
                         state.sync_gapless_preload();
+                        let _ = app.emit("player://progress", 0_u64);
                         let _ = app.emit("player://track-changed", &track);
                     }
                 }
@@ -225,6 +288,8 @@ fn spawn_event_bridge(
     app: AppHandle,
     engine: Arc<AudioEngine>,
     queue: Arc<Mutex<PlayQueue>>,
+    db: Arc<LibraryDb>,
+    smtc: platform::smtc::SmtcController,
 ) {
     let rx = engine.subscribe_events();
     let _ = thread::Builder::new()
@@ -233,10 +298,14 @@ fn spawn_event_bridge(
             while let Ok(evt) = rx.recv() {
                 match &evt {
                     AudioEngineEvent::StateChanged { state } => {
+                        smtc.set_state(*state);
                         let _ = app.emit("player://state-changed", state);
                     }
                     AudioEngineEvent::SignalPathUpdated { signal_path } => {
                         let _ = app.emit("audio://signal-path", signal_path);
+                    }
+                    AudioEngineEvent::ClipTelemetryUpdated { telemetry } => {
+                        let _ = app.emit("audio://clip-telemetry", telemetry);
                     }
                     AudioEngineEvent::DeviceLost { device_id, reason } => {
                         let _ = app.emit(
@@ -257,7 +326,11 @@ fn spawn_event_bridge(
                         let _ = app.emit("audio://error", message);
                     }
                     AudioEngineEvent::TrackFinished { .. } => {
-                        // Advance queue metadata when gapless playback transitions automatically.
+                        // Record 100% local play history & advance queue metadata on gapless transition.
+                        let finished_track = queue.lock().current().cloned();
+                        if let Some(ft) = finished_track {
+                            let _ = db.record_play_history(ft.id, ft.duration_ms);
+                        }
                         let next_track = {
                             let mut q = queue.lock();
                             if let Some(idx) = q.next_index() {
@@ -268,6 +341,8 @@ fn spawn_event_bridge(
                             }
                         };
                         if let Some(track) = next_track {
+                            smtc.set_track(&track);
+                            let _ = app.emit("player://progress", 0_u64);
                             let _ = app.emit("player://track-changed", &track);
                             let preload = {
                                 let q = queue.lock();
@@ -289,6 +364,9 @@ fn spawn_progress_ticker(app: AppHandle, engine: Arc<AudioEngine>) {
         .name("vesper-progress-tick".to_owned())
         .spawn(move || {
             let mut last_ms = u64::MAX;
+            let mut last_clip_count = 0_u64;
+            let mut last_peak_bits = (-120.0_f32).to_bits();
+            let mut clip_tick = 0u8;
             loop {
                 thread::sleep(Duration::from_millis(100));
                 if engine.is_playing() {
@@ -296,6 +374,16 @@ fn spawn_progress_ticker(app: AppHandle, engine: Arc<AudioEngine>) {
                     if pos != last_ms {
                         last_ms = pos;
                         let _ = app.emit("player://progress", pos);
+                    }
+                    clip_tick = clip_tick.wrapping_add(1);
+                    if clip_tick.is_multiple_of(3) {
+                        let t = engine.clip_telemetry();
+                        let pb = t.peak_dbfs.to_bits();
+                        if t.clip_count != last_clip_count || pb != last_peak_bits {
+                            last_clip_count = t.clip_count;
+                            last_peak_bits = pb;
+                            let _ = app.emit("audio://clip-telemetry", t);
+                        }
                     }
                 } else {
                     last_ms = u64::MAX;

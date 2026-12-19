@@ -1,20 +1,28 @@
 import { Command } from "cmdk";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   AudioLines,
+  BarChart3,
+  Clock,
+  Cpu,
   Disc3,
+  DownloadCloud,
   Headphones,
   ListMusic,
   Maximize2,
   MicVocal,
   Music2,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Volume2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { formatKhzShort } from "@/lib/format";
+import { api } from "@/lib/tauri";
 import { useAudioConfigStore } from "@/stores/useAudioConfigStore";
 import { useLibraryStore } from "@/stores/useLibraryStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
@@ -40,6 +48,11 @@ export function CommandPalette() {
   const setOutputMode = useAudioConfigStore((s) => s.setOutputMode);
   const setUpsampling = useAudioConfigStore((s) => s.setUpsampling);
   const setDspBypass = useAudioConfigStore((s) => s.setDspBypass);
+  const setMemoryPlay = useAudioConfigStore((s) => s.setMemoryPlay);
+  const setVolumeMode = useAudioConfigStore((s) => s.setVolumeMode);
+  const setCrossfeedConfig = useAudioConfigStore((s) => s.setCrossfeedConfig);
+  const setConvolutionConfig = useAudioConfigStore((s) => s.setConvolutionConfig);
+  const resetClipCounter = useAudioConfigStore((s) => s.resetClipCounter);
 
   if (!open) return null;
 
@@ -90,6 +103,164 @@ export function CommandPalette() {
                     : "Enable WASAPI Exclusive Mode"}
                 </span>
               </Command.Item>
+
+              <Command.Item
+                onSelect={() => {
+                  void setOutputMode("Asio").then(() =>
+                    toast.success("Vesper · Switched to ASIO Direct"),
+                  );
+                  close();
+                }}
+              >
+                <Headphones className="h-4 w-4 text-[#34D399]" strokeWidth={1.5} />
+                <span>Switch to ASIO Direct Output (Native DSD)</span>
+              </Command.Item>
+
+              {config && (
+                <>
+                  <Command.Item
+                    onSelect={() => {
+                      const nextEnabled = !config.memory_play.enabled;
+                      void setMemoryPlay({
+                        enabled: nextEnabled,
+                        max_budget_mb: config.memory_play.max_budget_mb,
+                      }).then(() =>
+                        toast.success(
+                          nextEnabled
+                            ? `Memory Play enabled (${config.memory_play.max_budget_mb} MB)`
+                            : "Memory Play disabled",
+                        ),
+                      );
+                      close();
+                    }}
+                  >
+                    <Cpu className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
+                    <span>
+                      {config.memory_play.enabled
+                        ? "Disable Memory Play (RAM Preloading)"
+                        : "Enable Memory Play (RAM Preloading)"}
+                    </span>
+                  </Command.Item>
+
+                  <Command.Item
+                    onSelect={() => {
+                      const order = [
+                        "FixedFullScale",
+                        "HardwareEndpoint",
+                        "Software64BitDithered",
+                      ] as const;
+                      const next =
+                        order[
+                          (order.indexOf(config.volume_mode) + 1) % order.length
+                        ];
+                      void setVolumeMode(next).then(() =>
+                        toast.success(`Volume Mode: ${next}`),
+                      );
+                      close();
+                    }}
+                  >
+                    <Volume2 className="h-4 w-4 text-[#60A5FA]" strokeWidth={1.5} />
+                    <span>Cycle Exclusive Volume Mode (Fixed / HW / 64-bit)</span>
+                  </Command.Item>
+
+                  <Command.Item
+                    onSelect={() => {
+                      const nextOrder = ["Off", "Default", "ChuMoy", "JanMeier"] as const;
+                      const idx = nextOrder.indexOf(
+                        config.dsp.crossfeed.preset === "Custom"
+                          ? "Off"
+                          : config.dsp.crossfeed.preset,
+                      );
+                      const next = nextOrder[(idx + 1) % nextOrder.length];
+                      void setCrossfeedConfig({
+                        ...config.dsp.crossfeed,
+                        preset: next,
+                      }).then(() => toast.success(`BS2B Crossfeed: ${next}`));
+                      close();
+                    }}
+                  >
+                    <Headphones className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
+                    <span>Cycle BS2B Crossfeed Preset</span>
+                  </Command.Item>
+
+                  {config.dsp.convolution.ir_path && (
+                    <Command.Item
+                      onSelect={() => {
+                        const next = !config.dsp.convolution.enabled;
+                        void setConvolutionConfig(next, config.dsp.convolution.gain_db).then(() =>
+                          toast.success(next ? "Convolution ON" : "Convolution OFF"),
+                        );
+                        close();
+                      }}
+                    >
+                      <AudioLines className="h-4 w-4 text-[#60A5FA]" strokeWidth={1.5} />
+                      <span>
+                        {config.dsp.convolution.enabled
+                          ? "Disable Convolution IR"
+                          : "Enable Convolution IR"}
+                      </span>
+                    </Command.Item>
+                  )}
+
+                  <Command.Item
+                    onSelect={() => {
+                      void resetClipCounter().then(() =>
+                        toast.success("Clip counter & peak hold reset"),
+                      );
+                      close();
+                    }}
+                  >
+                    <RotateCcw className="h-4 w-4 text-[#F87171]" strokeWidth={1.5} />
+                    <span>Reset Clip Counter & Peak Meter</span>
+                  </Command.Item>
+
+                  <Command.Item
+                    onSelect={() => {
+                      void api.startLoudnessScan(false);
+                      toast.info("Started EBU R128 / DR background scan");
+                      close();
+                    }}
+                  >
+                    <BarChart3 className="h-4 w-4 text-[#34D399]" strokeWidth={1.5} />
+                    <span>Analyze Library Loudness & DR (EBU R128)</span>
+                  </Command.Item>
+
+                  <Command.Item
+                    onSelect={() => {
+                      setNav("history");
+                      close();
+                    }}
+                  >
+                    <Clock className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
+                    <span>Open Local Play History & Stats</span>
+                  </Command.Item>
+
+                  <Command.Item
+                    onSelect={() => {
+                      toast.info("Checking GitHub Releases...");
+                      void api
+                        .checkForUpdates()
+                        .then((res) => {
+                          if (res.updateAvailable) {
+                            toast.success(`Vesper v${res.latestVersion} available`, {
+                              action: {
+                                label: "Open",
+                                onClick: () => void openUrl(res.releaseUrl),
+                              },
+                            });
+                          } else {
+                            toast.success(`Up to date (v${res.currentVersion})`);
+                          }
+                        })
+                        .catch((e) => toast.error(String(e)));
+                      close();
+                    }}
+                  >
+                    <DownloadCloud className="h-4 w-4 text-[#60A5FA]" strokeWidth={1.5} />
+                    <span>Check for Vesper Updates (GitHub)</span>
+                  </Command.Item>
+                </>
+              )}
 
               <Command.Item
                 onSelect={() => {

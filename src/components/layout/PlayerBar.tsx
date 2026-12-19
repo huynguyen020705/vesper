@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   Activity,
   AudioLines,
@@ -35,12 +35,17 @@ import {
 
 /** Isolated memoized SeekBar with drag lock so 10 Hz ticks never fight user scrubbing. */
 const SeekBar = memo(function SeekBar() {
+  const currentTrackId = usePlayerStore((s) => s.currentTrack?.id ?? null);
   const positionMs = useProgressStore((s) => s.positionMs);
   const durationMs = useProgressStore((s) => s.durationMs);
   const seek = usePlayerStore((s) => s.seek);
   const [draggingMs, setDraggingMs] = useState<number | null>(null);
   const max = Math.max(1, durationMs);
   const displayMs = draggingMs ?? positionMs;
+
+  useEffect(() => {
+    setDraggingMs(null);
+  }, [currentTrackId]);
 
   return (
     <div
@@ -93,14 +98,26 @@ export function PlayerBar() {
 
   const config = useAudioConfigStore((s) => s.config);
   const signalPath = useAudioConfigStore((s) => s.signalPath);
+  const clipTelemetry = useAudioConfigStore((s) => s.clipTelemetry);
+  const resetClipCounter = useAudioConfigStore((s) => s.resetClipCounter);
   const setSharedVolume = useAudioConfigStore((s) => s.setSharedVolume);
+  const setExclusiveVolume = useAudioConfigStore((s) => s.setExclusiveVolume);
 
   if (nowPlayingOpen) return null;
 
-  const isExclusive = config?.output_mode === "WasapiExclusive";
+  const isExclusive =
+    config?.output_mode === "WasapiExclusive" || config?.output_mode === "Asio";
   const isPlaying = state === "Playing";
   const art = coverUrl(currentTrack?.coverPath ?? null);
-  const volume = config?.shared_volume_linear ?? 1;
+  const isDsd =
+    currentTrack?.codec === "DSF" || currentTrack?.codec === "DFF";
+  const volumeLocked =
+    isExclusive &&
+    (config?.volume_mode === "FixedFullScale" ||
+      (config?.volume_mode === "Software64BitDithered" && isDsd));
+  const volume = isExclusive
+    ? (config?.exclusive_volume_linear ?? 1)
+    : (config?.shared_volume_linear ?? 1);
 
   const quality = signalPath?.classification;
   const pillColor =
@@ -264,33 +281,62 @@ export function PlayerBar() {
             onClick={() => toggleDrawer("signal")}
           />
 
+          {clipTelemetry.clipCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void resetClipCounter()}
+              title={`${clipTelemetry.clipCount} clipped samples (Peak ${clipTelemetry.peakDbfs.toFixed(1)} dBFS) — click to reset`}
+              className="rounded border border-[#F87171]/40 bg-[#F87171]/15 px-1.5 py-0.5 text-[9.5px] font-semibold tabular-mono text-[#F87171] hover:bg-[#F87171]/25 transition-colors"
+            >
+              CLIP
+            </button>
+          )}
+
           <Tooltip>
             <TooltipTrigger asChild>
               <div className="flex items-center gap-1.5 w-[82px]">
-                {isExclusive ? (
+                {volumeLocked ? (
                   <Lock className="h-3.5 w-3.5 shrink-0 text-[#34D399]" strokeWidth={1.5} />
                 ) : volume < 0.01 ? (
                   <VolumeX className="h-3.5 w-3.5 shrink-0 text-[#8A8F98]" strokeWidth={1.5} />
                 ) : (
-                  <Volume2 className="h-3.5 w-3.5 shrink-0 text-[#8A8F98]" strokeWidth={1.5} />
+                  <Volume2
+                    className={cn(
+                      "h-3.5 w-3.5 shrink-0",
+                      isExclusive && config?.volume_mode === "Software64BitDithered"
+                        ? "text-[#60A5FA]"
+                        : isExclusive
+                          ? "text-[#34D399]"
+                          : "text-[#8A8F98]",
+                    )}
+                    strokeWidth={1.5}
+                  />
                 )}
                 <Slider
-                  disabled={isExclusive}
-                  value={[isExclusive ? 100 : Math.round(volume * 100)]}
+                  disabled={volumeLocked}
+                  value={[volumeLocked ? 100 : Math.round(volume * 100)]}
                   max={100}
                   step={1}
                   onValueChange={(v) => {
-                    if (!isExclusive && typeof v[0] === "number") {
-                      void setSharedVolume(v[0] / 100);
+                    if (!volumeLocked && typeof v[0] === "number") {
+                      if (isExclusive) {
+                        void setExclusiveVolume(v[0] / 100);
+                      } else {
+                        void setSharedVolume(v[0] / 100);
+                      }
                     }
                   }}
                 />
               </div>
             </TooltipTrigger>
             <TooltipContent>
-              {isExclusive
-                ? "Hardware bypass active — control volume on your DAC/amp"
-                : `Shared volume: ${Math.round(volume * 100)}%`}
+              {volumeLocked
+                ? "Fixed 0 dB Bit-Perfect output — control volume on your DAC/amp"
+                : isExclusive && config?.volume_mode === "HardwareEndpoint"
+                  ? `Hardware Endpoint Volume (Bit-Perfect): ${Math.round(volume * 100)}%`
+                  : isExclusive && config?.volume_mode === "Software64BitDithered"
+                    ? `64-bit Float Dithered Volume (Enhanced): ${Math.round(volume * 100)}%`
+                    : `Shared volume: ${Math.round(volume * 100)}%`}
             </TooltipContent>
           </Tooltip>
 

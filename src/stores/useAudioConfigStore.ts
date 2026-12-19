@@ -3,21 +3,28 @@ import { api } from "@/lib/tauri";
 import type {
   AudioConfig,
   AudioDeviceInfo,
+  ClipTelemetry,
+  CrossfeedConfig,
   DitherMode,
   DsdMode,
+  DsdPcmConfig,
   EqConfig,
   FilterPhase,
   FilterRollOff,
+  MemoryPlayConfig,
   OutputMode,
+  PcmToDsdConfig,
   ReplayGainMode,
   SignalPath,
   UpsamplingMode,
+  VolumeMode,
 } from "@/lib/types";
 
 interface AudioConfigState {
   config: AudioConfig | null;
   devices: AudioDeviceInfo[];
   signalPath: SignalPath | null;
+  clipTelemetry: ClipTelemetry;
   hydrate: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   setOutputDevice: (deviceId: string | null) => Promise<void>;
@@ -30,9 +37,22 @@ interface AudioConfigState {
     rollOff: FilterRollOff,
     dither: DitherMode,
   ) => Promise<void>;
+  openAsioControlPanel: (deviceId: string | null) => Promise<void>;
+  setMemoryPlay: (memoryPlay: MemoryPlayConfig) => Promise<void>;
+  setVolumeMode: (mode: VolumeMode) => Promise<void>;
+  setExclusiveVolume: (linear: number) => Promise<void>;
+  setHeadroomDb: (headroomDb: number) => Promise<void>;
+  resetClipCounter: () => Promise<void>;
+  setClipTelemetry: (telemetry: ClipTelemetry) => void;
   setDspBypass: (bypass: boolean) => Promise<void>;
   updateEq: (eq: EqConfig) => Promise<void>;
   setReplayGainMode: (mode: ReplayGainMode) => Promise<void>;
+  setDsdPcmConfig: (dsdPcm: DsdPcmConfig) => Promise<void>;
+  setPcmToDsd: (pcmToDsd: PcmToDsdConfig) => Promise<void>;
+  loadConvolutionIr: (path: string) => Promise<void>;
+  setConvolutionConfig: (enabled: boolean, gainDb: number) => Promise<void>;
+  clearConvolutionIr: () => Promise<void>;
+  setCrossfeedConfig: (crossfeed: CrossfeedConfig) => Promise<void>;
   setSharedVolume: (linear: number) => Promise<void>;
   importAutoEq: (path: string) => Promise<void>;
   exportAutoEq: (path: string) => Promise<void>;
@@ -43,14 +63,16 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
   config: null,
   devices: [],
   signalPath: null,
+  clipTelemetry: { clipCount: 0, peakDbfs: -120 },
 
   hydrate: async () => {
-    const [config, devices, signalPath] = await Promise.all([
+    const [config, devices, signalPath, clipTelemetry] = await Promise.all([
       api.getAudioConfig(),
       api.listAudioDevices().catch(() => [] as AudioDeviceInfo[]),
       api.getSignalPath(),
+      api.getClipTelemetry().catch(() => ({ clipCount: 0, peakDbfs: -120 })),
     ]);
-    set({ config, devices, signalPath });
+    set({ config, devices, signalPath, clipTelemetry });
   },
 
   refreshDevices: async () => {
@@ -83,6 +105,42 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
     set({ config });
   },
 
+  openAsioControlPanel: async (deviceId) => {
+    await api.openAsioControlPanel(deviceId);
+  },
+
+  setMemoryPlay: async (memoryPlay) => {
+    const config = await api.setMemoryPlay(memoryPlay);
+    set({ config });
+  },
+
+  setVolumeMode: async (mode) => {
+    const config = await api.setVolumeMode(mode);
+    set({ config });
+  },
+
+  setExclusiveVolume: async (linear) => {
+    set((prev) =>
+      prev.config
+        ? { config: { ...prev.config, exclusive_volume_linear: linear } }
+        : prev,
+    );
+    const config = await api.setExclusiveVolume(linear);
+    set({ config });
+  },
+
+  setHeadroomDb: async (headroomDb) => {
+    const config = await api.setHeadroomDb(headroomDb);
+    set({ config });
+  },
+
+  resetClipCounter: async () => {
+    const clipTelemetry = await api.resetClipCounter();
+    set({ clipTelemetry });
+  },
+
+  setClipTelemetry: (clipTelemetry) => set({ clipTelemetry }),
+
   setDspBypass: async (bypass) => {
     const config = await api.setDspBypass(bypass);
     set({ config });
@@ -95,6 +153,36 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
 
   setReplayGainMode: async (mode) => {
     const config = await api.setReplayGainMode(mode);
+    set({ config });
+  },
+
+  setDsdPcmConfig: async (dsdPcm) => {
+    const config = await api.setDsdPcmConfig(dsdPcm);
+    set({ config });
+  },
+
+  setPcmToDsd: async (pcmToDsd) => {
+    const config = await api.setPcmToDsd(pcmToDsd);
+    set({ config });
+  },
+
+  loadConvolutionIr: async (path) => {
+    const config = await api.loadConvolutionIr(path);
+    set({ config });
+  },
+
+  setConvolutionConfig: async (enabled, gainDb) => {
+    const config = await api.setConvolutionConfig(enabled, gainDb);
+    set({ config });
+  },
+
+  clearConvolutionIr: async () => {
+    const config = await api.clearConvolutionIr();
+    set({ config });
+  },
+
+  setCrossfeedConfig: async (crossfeed) => {
+    const config = await api.setCrossfeedConfig(crossfeed);
     set({ config });
   },
 

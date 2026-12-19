@@ -22,6 +22,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import { toast } from "sonner";
 import { subscribeFftFrames } from "@/lib/fftHub";
 import { api, coverUrl } from "@/lib/tauri";
 import { formatDurationMs, formatKhzShort, formatTrackBadge, isHiRes } from "@/lib/format";
@@ -158,12 +159,17 @@ const WideSpectrumCanvas = memo(function WideSpectrumCanvas({
 });
 
 const ImmersiveSeekBar = memo(function ImmersiveSeekBar() {
+  const currentTrackId = usePlayerStore((s) => s.currentTrack?.id ?? null);
   const positionMs = useProgressStore((s) => s.positionMs);
   const durationMs = useProgressStore((s) => s.durationMs);
   const seek = usePlayerStore((s) => s.seek);
   const [draggingMs, setDraggingMs] = useState<number | null>(null);
   const max = Math.max(1, durationMs);
   const displayMs = draggingMs ?? positionMs;
+
+  useEffect(() => {
+    setDraggingMs(null);
+  }, [currentTrackId]);
 
   return (
     <div className="flex w-full items-center gap-3">
@@ -226,14 +232,20 @@ export function NowPlayingView() {
 
   const config = useAudioConfigStore((s) => s.config);
   const signalPath = useAudioConfigStore((s) => s.signalPath);
+  const clipTelemetry = useAudioConfigStore((s) => s.clipTelemetry);
+  const resetClipCounter = useAudioConfigStore((s) => s.resetClipCounter);
   const setSharedVolume = useAudioConfigStore((s) => s.setSharedVolume);
+  const setExclusiveVolume = useAudioConfigStore((s) => s.setExclusiveVolume);
   const toggleFavorite = useLibraryStore((s) => s.toggleFavorite);
   const trackInLib = useLibraryStore((s) =>
     currentTrack ? s.tracks.find((t) => t.id === currentTrack.id) : undefined,
   );
 
   const [panelTab, setPanelTab] = useState<"lyrics" | "queue" | "signal">("lyrics");
-  const [lyrics, setLyrics] = useState<LyricsPayload | null>(null);
+  const [lyricsState, setLyricsState] = useState<{
+    trackId: number;
+    payload: LyricsPayload | null;
+  } | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [chromeIdle, setChromeIdle] = useState(false);
   const idleTimerRef = useRef<number | null>(null);
@@ -242,25 +254,30 @@ export function NowPlayingView() {
 
   useEffect(() => {
     if (!open || trackId === null) {
-      setLyrics(null);
+      setLyricsState(null);
       return;
     }
     let cancelled = false;
     void api
       .getLyrics(trackId)
       .then((res) => {
-        if (!cancelled) setLyrics(res);
+        if (!cancelled) setLyricsState({ trackId, payload: res });
       })
       .catch(() => {
-        if (!cancelled) setLyrics(null);
+        if (!cancelled) setLyricsState({ trackId, payload: null });
       });
     return () => {
       cancelled = true;
     };
   }, [open, trackId]);
 
-  const hasLyrics = Boolean(lyrics && lyrics.lines.length > 0);
-  const showRightPanel = panelTab !== "lyrics" || hasLyrics;
+  const isLyricsForCurrent = lyricsState !== null && lyricsState.trackId === trackId;
+  const currentLyrics = isLyricsForCurrent ? lyricsState.payload : null;
+  const hasLyrics = Boolean(currentLyrics && currentLyrics.lines.length > 0);
+  const showRightPanel =
+    panelTab !== "lyrics" ||
+    hasLyrics ||
+    (!isLyricsForCurrent && Boolean(lyricsState?.payload?.lines.length));
 
   const toggleFullscreen = useCallback(async () => {
     const nextState = !isFullscreen;
@@ -334,8 +351,17 @@ export function NowPlayingView() {
   if (!open) return null;
 
   const isPlaying = state === "Playing";
-  const isExclusive = config?.output_mode === "WasapiExclusive";
-  const volume = config?.shared_volume_linear ?? 1;
+  const isExclusive =
+    config?.output_mode === "WasapiExclusive" || config?.output_mode === "Asio";
+  const isDsd =
+    currentTrack?.codec === "DSF" || currentTrack?.codec === "DFF";
+  const volumeLocked =
+    isExclusive &&
+    (config?.volume_mode === "FixedFullScale" ||
+      (config?.volume_mode === "Software64BitDithered" && isDsd));
+  const volume = isExclusive
+    ? (config?.exclusive_volume_linear ?? 1)
+    : (config?.shared_volume_linear ?? 1);
   const art = coverUrl(currentTrack?.coverPath ?? null);
   const isFav = trackInLib?.isFavorite ?? currentTrack?.isFavorite ?? false;
 
@@ -410,7 +436,9 @@ export function NowPlayingView() {
                 {quality === "BitPerfect"
                   ? "BIT-PERFECT"
                   : quality === "Enhanced"
-                    ? "ENHANCED"
+                    ? signalPath.classificationDetail
+                      ? `ENHANCED (${signalPath.classificationDetail})`
+                      : "ENHANCED"
                     : "SHARED"}
                 {currentTrack
                   ? ` · ${currentTrack.bitDepth > 1 ? `${currentTrack.bitDepth}/` : ""}${formatKhzShort(currentTrack.sampleRate)}`
@@ -584,6 +612,36 @@ export function NowPlayingView() {
                     {currentTrack.year}
                   </span>
                 )}
+                {typeof (trackInLib?.drScore ?? currentTrack.drScore) === "number" && (
+                  <Badge variant="bitperfect">
+                    DR{trackInLib?.drScore ?? currentTrack.drScore}
+                  </Badge>
+                )}
+                {!hasLyrics && currentTrack.id > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toast.info("Searching LRCLIB for synced lyrics...");
+                      void api
+                        .fetchAndSaveLyrics(currentTrack.id, true)
+                        .then((res) => {
+                          const targetId = currentTrack.id;
+                          void api.getLyrics(targetId).then((reloaded) => {
+                            setLyricsState({ trackId: targetId, payload: reloaded });
+                          });
+                          toast.success(
+                            res.savedPath
+                              ? `Saved local lyrics (.lrc)`
+                              : "Loaded lyrics",
+                          );
+                        })
+                        .catch((e) => toast.error(String(e)));
+                    }}
+                    className="rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-0.5 text-[10.5px] font-medium text-[#8A8F98] hover:border-[#818CF8]/40 hover:text-[#F3F4F6] transition-colors"
+                  >
+                    Fetch .lrc
+                  </button>
+                )}
               </div>
             )}
 
@@ -668,7 +726,7 @@ export function NowPlayingView() {
               <SyncedLyricsPanel
                 trackId={currentTrack?.id ?? null}
                 variant={isFullscreen ? "fullscreen" : "immersive"}
-                preloadedLyrics={lyrics}
+                preloadedLyrics={currentLyrics}
               />
             )}
 
@@ -772,6 +830,16 @@ export function NowPlayingView() {
             {config?.dsp.hard_bypass && (
               <Badge variant="bitperfect">Bypass</Badge>
             )}
+            {clipTelemetry.clipCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void resetClipCounter()}
+                title={`${clipTelemetry.clipCount} clipped samples (Peak ${clipTelemetry.peakDbfs.toFixed(1)} dBFS) — click to reset`}
+                className="rounded border border-[#F87171]/40 bg-[#F87171]/15 px-1.5 py-0.5 text-[9.5px] font-semibold tabular-mono text-[#F87171] hover:bg-[#F87171]/25 transition-colors"
+              >
+                CLIP
+              </button>
+            )}
           </div>
 
           <div className="mx-auto flex items-center gap-3">
@@ -830,30 +898,48 @@ export function NowPlayingView() {
           <Tooltip>
             <TooltipTrigger asChild>
               <div className="hidden sm:flex w-32 items-center justify-end gap-2">
-                {isExclusive ? (
+                {volumeLocked ? (
                   <Lock className="h-3.5 w-3.5 shrink-0 text-[#34D399]" strokeWidth={1.5} />
                 ) : volume < 0.01 ? (
                   <VolumeX className="h-3.5 w-3.5 shrink-0 text-[#8A8F98]" strokeWidth={1.5} />
                 ) : (
-                  <Volume2 className="h-3.5 w-3.5 shrink-0 text-[#8A8F98]" strokeWidth={1.5} />
+                  <Volume2
+                    className={cn(
+                      "h-3.5 w-3.5 shrink-0",
+                      isExclusive && config?.volume_mode === "Software64BitDithered"
+                        ? "text-[#60A5FA]"
+                        : isExclusive
+                          ? "text-[#34D399]"
+                          : "text-[#8A8F98]",
+                    )}
+                    strokeWidth={1.5}
+                  />
                 )}
                 <Slider
-                  disabled={isExclusive}
-                  value={[isExclusive ? 100 : Math.round(volume * 100)]}
+                  disabled={volumeLocked}
+                  value={[volumeLocked ? 100 : Math.round(volume * 100)]}
                   max={100}
                   step={1}
                   onValueChange={(v) => {
-                    if (!isExclusive && typeof v[0] === "number") {
-                      void setSharedVolume(v[0] / 100);
+                    if (!volumeLocked && typeof v[0] === "number") {
+                      if (isExclusive) {
+                        void setExclusiveVolume(v[0] / 100);
+                      } else {
+                        void setSharedVolume(v[0] / 100);
+                      }
                     }
                   }}
                 />
               </div>
             </TooltipTrigger>
             <TooltipContent>
-              {isExclusive
-                ? "Hardware bypass active — control volume on your DAC/amp"
-                : `Shared volume: ${Math.round(volume * 100)}%`}
+              {volumeLocked
+                ? "Fixed 0 dB Bit-Perfect output — control volume on your DAC/amp"
+                : isExclusive && config?.volume_mode === "HardwareEndpoint"
+                  ? `Hardware Endpoint Volume (Bit-Perfect): ${Math.round(volume * 100)}%`
+                  : isExclusive && config?.volume_mode === "Software64BitDithered"
+                    ? `64-bit Float Dithered Volume (Enhanced): ${Math.round(volume * 100)}%`
+                    : `Shared volume: ${Math.round(volume * 100)}%`}
             </TooltipContent>
           </Tooltip>
         </div>

@@ -14,6 +14,7 @@ use crate::config::PersistedConfig;
 use crate::library::db::LibraryDb;
 use crate::library::watcher::LibraryWatcher;
 use crate::library::TrackRecord;
+use crate::platform::smtc::SmtcController;
 
 /// Queue repeat behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -78,6 +79,10 @@ pub fn track_to_request(t: &TrackRecord) -> TrackRequest {
         replay_gain_track_db: t.replay_gain_track_db,
         replay_gain_album_db: t.replay_gain_album_db,
         replay_gain_peak: t.replay_gain_peak,
+        iso_area: t.iso_area.clone(),
+        iso_track_index: t.iso_track_index,
+        iso_start_lsn: t.iso_start_lsn,
+        iso_end_lsn: t.iso_end_lsn,
     }
 }
 
@@ -89,8 +94,11 @@ pub struct AppState {
     pub watcher: Mutex<Option<LibraryWatcher>>,
     pub fft_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>,
     pub is_scanning: Arc<AtomicBool>,
+    pub is_analyzing: Arc<AtomicBool>,
+    pub cancel_analysis: Arc<AtomicBool>,
     pub config_path: PathBuf,
     pub covers_dir: PathBuf,
+    pub smtc: SmtcController,
 }
 
 impl AppState {

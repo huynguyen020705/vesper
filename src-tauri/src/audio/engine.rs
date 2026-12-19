@@ -11,9 +11,12 @@ use parking_lot::Mutex;
 use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapRb};
 
-use crate::audio::decoder::{open_decoder, AudioSourceDecoder};
+use crate::audio::decoder::{open_decoder_with_config, AudioSourceDecoder};
+use crate::audio::dsp::dsd_modulator::SigmaDeltaModulator;
 use crate::audio::dsp::resampler::resolve_target_sample_rate;
-use crate::audio::dsp::DspPipeline;
+use crate::audio::dsp::{DspLiveHandles, DspPipeline};
+use crate::audio::memory_play::{try_preload_track, MemoryPreloadResult};
+use crate::audio::output::asio_out::{list_asio_devices, open_asio_control_panel, run_asio_render_loop};
 use crate::audio::output::device_monitor::{DeviceMonitor, DeviceNotification};
 use crate::audio::output::wasapi_out::{
     list_output_devices, negotiate_format, open_device, probe_device_exclusive_rates,
@@ -22,8 +25,8 @@ use crate::audio::output::wasapi_out::{
 use crate::audio::output::{AudioDeviceInfo, StreamExitReason};
 use crate::audio::signal_path::SignalPath;
 use crate::audio::types::{
-    AudioConfig, AudioEngineEvent, AudioError, AudioFormat, NoticeLevel, PlaybackState,
-    TrackRequest, UpsamplingMode,
+    AudioConfig, AudioEngineEvent, AudioError, AudioFormat, ClipTelemetry, NoticeLevel, OutputMode,
+    PlaybackState, StreamFormatDescriptor, TrackRequest, UpsamplingMode, VolumeMode,
 };
 
 /// Size of the drop-oldest mono `f32` FFT tap buffer (~0.35s @ 48 kHz).
@@ -31,7 +34,7 @@ const FFT_RING_CAPACITY: usize = 16_384;
 
 /// Commands sent lock-free from IPC/UI threads to the Decoder/DSP worker thread.
 enum EngineCommand {
-    Play(TrackRequest),
+    Play { req: TrackRequest, generation: u64 },
     PreloadNext(Option<TrackRequest>),
     Pause,
     Resume,
@@ -63,15 +66,25 @@ struct SharedTelemetry {
     active_sample_rate: AtomicU32,
     /// Seek offset in milliseconds (independent of upsampling ratio!).
     position_offset_ms: AtomicU64,
+    /// Monotonic counter incremented synchronously on every `play_track` request.
+    playback_generation: AtomicU64,
+    /// Generation currently bound to the live render thread / telemetry counters.
+    active_generation: AtomicU64,
     rt: Arc<RtControl>,
+    dsp_live: DspLiveHandles,
     device_lost: AtomicBool,
 }
 
 impl SharedTelemetry {
     fn new(config: AudioConfig) -> Self {
         let vol_bits = config.shared_volume_linear.clamp(0.0, 1.0).to_bits();
+        let ex_vol_bits = config.exclusive_volume_linear.clamp(0.0, 1.0).to_bits();
         let rt = Arc::new(RtControl::default());
         rt.shared_volume_bits.store(vol_bits, Ordering::Relaxed);
+        let dsp_live = DspLiveHandles::default();
+        dsp_live
+            .exclusive_volume_bits
+            .store(ex_vol_bits, Ordering::Relaxed);
         Self {
             state: Mutex::new(PlaybackState::Stopped),
             state_atomic: AtomicU8::new(0),
@@ -80,7 +93,10 @@ impl SharedTelemetry {
             signal_path: Mutex::new(None),
             active_sample_rate: AtomicU32::new(44_100),
             position_offset_ms: AtomicU64::new(0),
+            playback_generation: AtomicU64::new(0),
+            active_generation: AtomicU64::new(0),
             rt,
+            dsp_live,
             device_lost: AtomicBool::new(false),
         }
     }
@@ -136,8 +152,15 @@ impl AudioEngine {
 
     /// Starts playback of the given track immediately.
     pub fn play_track(&self, req: TrackRequest) -> Result<(), AudioError> {
+        let generation = self
+            .telemetry
+            .playback_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        self.telemetry.position_offset_ms.store(0, Ordering::Release);
+        self.telemetry.rt.played_frames.store(0, Ordering::Release);
         self.cmd_tx
-            .send(EngineCommand::Play(req))
+            .send(EngineCommand::Play { req, generation })
             .map_err(|_| AudioError::InvalidState("audio engine thread stopped".to_owned()))
     }
 
@@ -170,21 +193,71 @@ impl AudioEngine {
 
     /// Applies updated output/DSP settings (hot-reconfiguring stream if needed).
     pub fn update_config(&self, config: AudioConfig) -> Result<(), AudioError> {
-        // Shared software volume updates lock-free instantly without restarting the stream.
+        // Shared & 64-bit exclusive software volumes update lock-free instantly.
         let vol_bits = config.shared_volume_linear.clamp(0.0, 1.0).to_bits();
         self.telemetry
             .rt
             .shared_volume_bits
             .store(vol_bits, Ordering::Relaxed);
+        let ex_vol_bits = config.exclusive_volume_linear.clamp(0.0, 1.0).to_bits();
+        self.telemetry
+            .dsp_live
+            .exclusive_volume_bits
+            .store(ex_vol_bits, Ordering::Relaxed);
         *self.telemetry.config.lock() = config.clone();
         self.cmd_tx
             .send(EngineCommand::UpdateConfig(Box::new(config)))
             .map_err(|_| AudioError::InvalidState("audio engine thread stopped".to_owned()))
     }
 
-    /// Enumerates active Windows WASAPI output endpoints and their exclusive capabilities.
+    /// Updates live 64-bit exclusive software volume atomic without disturbing playback.
+    pub fn set_exclusive_volume_live(&self, linear: f32) {
+        let clamped = linear.clamp(0.0, 1.0);
+        self.telemetry
+            .dsp_live
+            .exclusive_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        self.telemetry.config.lock().exclusive_volume_linear = clamped;
+    }
+
+    /// Returns the current lock-free peak dBFS and clipping sample count.
+    pub fn clip_telemetry(&self) -> ClipTelemetry {
+        ClipTelemetry {
+            clip_count: self.telemetry.dsp_live.clip_count.load(Ordering::Relaxed),
+            peak_dbfs: f32::from_bits(
+                self.telemetry
+                    .dsp_live
+                    .peak_dbfs_bits
+                    .load(Ordering::Relaxed),
+            ),
+        }
+    }
+
+    /// Resets the cumulative clip counter and peak-hold meter.
+    pub fn reset_clip_counter(&self) -> ClipTelemetry {
+        self.telemetry.dsp_live.clip_count.store(0, Ordering::Relaxed);
+        self.telemetry
+            .dsp_live
+            .peak_dbfs_bits
+            .store((-120.0_f32).to_bits(), Ordering::Relaxed);
+        self.clip_telemetry()
+    }
+
+    /// Opens the vendor control panel dialog for the specified (or configured) ASIO driver.
+    pub fn open_asio_panel(&self, device_id: Option<&str>, hwnd: isize) -> Result<(), AudioError> {
+        let target = device_id
+            .map(ToOwned::to_owned)
+            .or_else(|| self.config().asio_device_id)
+            .or_else(|| list_asio_devices().into_iter().next().map(|d| d.id))
+            .ok_or_else(|| AudioError::Output("no ASIO drivers installed".to_owned()))?;
+        open_asio_control_panel(&target, hwnd)
+    }
+
+    /// Enumerates active Windows WASAPI output endpoints and registered ASIO drivers.
     pub fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError> {
-        list_output_devices()
+        let mut devices = list_output_devices()?;
+        devices.extend(list_asio_devices());
+        Ok(devices)
     }
 
     /// Returns a cloned receiver for engine events (state, track change, signal path, device lost).
@@ -224,9 +297,14 @@ impl AudioEngine {
 
     /// Current playback position in milliseconds (accurate across all upsampling ratios).
     pub fn position_ms(&self) -> u64 {
+        if self.telemetry.active_generation.load(Ordering::Acquire)
+            != self.telemetry.playback_generation.load(Ordering::Acquire)
+        {
+            return 0;
+        }
         let sr = self.telemetry.active_sample_rate.load(Ordering::Relaxed).max(1) as u64;
-        let offset_ms = self.telemetry.position_offset_ms.load(Ordering::Relaxed);
-        let played = self.telemetry.rt.played_frames.load(Ordering::Relaxed);
+        let offset_ms = self.telemetry.position_offset_ms.load(Ordering::Acquire);
+        let played = self.telemetry.rt.played_frames.load(Ordering::Acquire);
         offset_ms.saturating_add((played * 1000) / sr)
     }
 
@@ -257,7 +335,7 @@ impl Drop for AudioEngine {
     }
 }
 
-/// Active decoding + WASAPI output session state owned exclusively by the Decoder/DSP thread.
+/// Active decoding + output backend session owned exclusively by the Decoder/DSP thread.
 struct ActiveSession {
     req: TrackRequest,
     decoder: Box<dyn AudioSourceDecoder>,
@@ -265,6 +343,7 @@ struct ActiveSession {
     audio_prod: ringbuf::HeapProd<u8>,
     render_join: Option<JoinHandle<StreamExitReason>>,
     device_id: String,
+    ram_cached_bytes: Option<usize>,
 }
 
 impl ActiveSession {
@@ -338,17 +417,29 @@ fn run_decoder_orchestrator(
                     }
                     break;
                 }
-                EngineCommand::Play(req) => {
+                EngineCommand::Play { req, generation } => {
                     if let Some(mut s) = session.take() {
                         let _ = s.stop_render(&telemetry.rt);
                     }
                     preloaded_next = None;
-                    match open_session(req, None, &config, &telemetry, &event_tx) {
+                    if generation < telemetry.playback_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    telemetry.rt.paused.store(false, Ordering::Release);
+                    telemetry.position_offset_ms.store(0, Ordering::Release);
+                    telemetry.rt.played_frames.store(0, Ordering::Release);
+                    match open_session(req, None, None, &config, &telemetry, &event_tx) {
                         Ok(s) => {
+                            telemetry
+                                .active_generation
+                                .store(generation, Ordering::Release);
                             session = Some(s);
                             set_state(&telemetry, &event_tx, PlaybackState::Playing);
                         }
                         Err(e) => {
+                            telemetry
+                                .active_generation
+                                .store(generation, Ordering::Release);
                             set_state(&telemetry, &event_tx, PlaybackState::Stopped);
                             let _ = event_tx.try_send(AudioEngineEvent::Error {
                                 message: e.to_string(),
@@ -358,9 +449,20 @@ fn run_decoder_orchestrator(
                 }
                 EngineCommand::PreloadNext(maybe_req) => {
                     preloaded_next = maybe_req.and_then(|r| {
-                        open_decoder(&r, config.dsd_mode)
-                            .ok()
-                            .map(|dec| (r, dec))
+                        let mut dec = open_decoder_with_config(&r, config.dsd_mode, config.dsp.dsd_pcm).ok()?;
+                        let mut cached_bytes = None;
+                        if config.memory_play.enabled {
+                            let budget = (config.memory_play.max_budget_mb as usize)
+                                .saturating_mul(1024 * 1024);
+                            if let Ok(MemoryPreloadResult::Cached { decoder, bytes_used }) =
+                                try_preload_track(dec.as_mut(), budget)
+                            {
+                                dec = decoder;
+                                cached_bytes = Some(bytes_used);
+                            }
+                        }
+                        let _ = cached_bytes;
+                        Some((r, dec))
                     });
                 }
                 EngineCommand::Pause => {
@@ -396,9 +498,11 @@ fn run_decoder_orchestrator(
                             audio_prod: active.audio_prod,
                             render_join: active.render_join,
                             device_id: active.device_id,
+                            ram_cached_bytes: active.ram_cached_bytes,
                         };
                         let _ = old.stop_render(&telemetry.rt);
                         dec = old.decoder;
+                        let cached_bytes = old.ram_cached_bytes;
                         let target_frame = (ms * sr as u64) / 1000;
                         let landed = dec.seek(target_frame).unwrap_or(target_frame);
                         let landed_ms = (landed * 1000) / sr.max(1) as u64;
@@ -406,7 +510,7 @@ fn run_decoder_orchestrator(
                             .position_offset_ms
                             .store(landed_ms, Ordering::Relaxed);
                         telemetry.rt.played_frames.store(0, Ordering::Relaxed);
-                        match open_session(req, Some(dec), &config, &telemetry, &event_tx) {
+                        match open_session(req, Some(dec), cached_bytes, &config, &telemetry, &event_tx) {
                             Ok(s) => {
                                 session = Some(s);
                                 if !telemetry.rt.paused.load(Ordering::Acquire) {
@@ -424,11 +528,20 @@ fn run_decoder_orchestrator(
                 }
                 EngineCommand::UpdateConfig(new_cfg) => {
                     let old_cfg = std::mem::replace(&mut config, *new_cfg);
+                    let old_sw_atten = old_cfg.volume_mode == VolumeMode::Software64BitDithered
+                        && old_cfg.exclusive_volume_linear < 0.9999;
+                    let new_sw_atten = config.volume_mode == VolumeMode::Software64BitDithered
+                        && config.exclusive_volume_linear < 0.9999;
+
                     let only_volume = old_cfg.device_id == config.device_id
+                        && old_cfg.asio_device_id == config.asio_device_id
                         && old_cfg.output_mode == config.output_mode
                         && old_cfg.buffer_ms == config.buffer_ms
                         && old_cfg.dsd_mode == config.dsd_mode
-                        && old_cfg.dsp == config.dsp;
+                        && old_cfg.volume_mode == config.volume_mode
+                        && old_cfg.memory_play == config.memory_play
+                        && old_cfg.dsp == config.dsp
+                        && old_sw_atten == new_sw_atten;
 
                     if !only_volume
                         && let Some(mut active) = session.take()
@@ -447,15 +560,22 @@ fn run_decoder_orchestrator(
                         telemetry
                             .position_offset_ms
                             .store(cur_ms, Ordering::Relaxed);
-                        let existing_dec = if old_cfg.dsd_mode == config.dsd_mode {
+                        let (existing_dec, cached_bytes) = if old_cfg.dsd_mode == config.dsd_mode {
                             let mut dec = active.decoder;
                             let target_frame = (cur_ms * dec.format().sample_rate as u64) / 1000;
                             let _ = dec.seek(target_frame);
-                            Some(dec)
+                            (Some(dec), active.ram_cached_bytes)
                         } else {
-                            None
+                            (None, None)
                         };
-                        match open_session(req, existing_dec, &config, &telemetry, &event_tx) {
+                        match open_session(
+                            req,
+                            existing_dec,
+                            cached_bytes,
+                            &config,
+                            &telemetry,
+                            &event_tx,
+                        ) {
                             Ok(s) => session = Some(s),
                             Err(e) => {
                                 set_state(&telemetry, &event_tx, PlaybackState::Stopped);
@@ -527,7 +647,8 @@ fn run_decoder_orchestrator(
                         == active.decoder.format().sample_rate
                         && next_dec.format().channels == active.decoder.format().channels
                         && next_dec.format().bit_depth == active.decoder.format().bit_depth
-                        && next_dec.is_dop() == active.decoder.is_dop();
+                        && next_dec.is_dop() == active.decoder.is_dop()
+                        && next_dec.is_native_dsd() == active.decoder.is_native_dsd();
 
                     if same_format {
                         // True zero-gap transition: keep WASAPI stream open and swap decoder in place!
@@ -551,7 +672,9 @@ fn run_decoder_orchestrator(
                             }
                         }
                         telemetry.rt.drain_before_exit.store(false, Ordering::Release);
-                        match open_session(next_req, Some(next_dec), &config, &telemetry, &event_tx)
+                        telemetry.position_offset_ms.store(0, Ordering::Release);
+                        telemetry.rt.played_frames.store(0, Ordering::Release);
+                        match open_session(next_req, Some(next_dec), None, &config, &telemetry, &event_tx)
                         {
                             Ok(s) => session = Some(s),
                             Err(e) => {
@@ -609,85 +732,225 @@ fn run_decoder_orchestrator(
 fn open_session(
     req: TrackRequest,
     existing_decoder: Option<Box<dyn AudioSourceDecoder>>,
+    mut ram_cached_bytes: Option<usize>,
     config: &AudioConfig,
     telemetry: &Arc<SharedTelemetry>,
     event_tx: &Sender<AudioEngineEvent>,
 ) -> Result<ActiveSession, AudioError> {
-    let decoder = match existing_decoder {
+    let mut decoder = match existing_decoder {
         Some(d) => d,
-        None => open_decoder(&req, config.dsd_mode)?,
+        None => open_decoder_with_config(&req, config.dsd_mode, config.dsp.dsd_pcm)?,
     };
+
+    // Memory Play: pre-decode full track into RAM when enabled and within budget.
+    if config.memory_play.enabled && ram_cached_bytes.is_none() {
+        let budget_bytes = (config.memory_play.max_budget_mb as usize).saturating_mul(1024 * 1024);
+        match try_preload_track(decoder.as_mut(), budget_bytes) {
+            Ok(MemoryPreloadResult::Cached {
+                decoder: mem_dec,
+                bytes_used,
+            }) => {
+                decoder = mem_dec;
+                ram_cached_bytes = Some(bytes_used);
+            }
+            Ok(MemoryPreloadResult::SkippedOverBudget { estimated_bytes }) => {
+                let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                    level: NoticeLevel::Info,
+                    message: format!(
+                        "Track exceeds RAM budget ({:.0} MB > {} MB) — using streaming buffer",
+                        estimated_bytes as f64 / (1024.0 * 1024.0),
+                        config.memory_play.max_budget_mb
+                    ),
+                });
+            }
+            Err(e) => {
+                let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    message: format!("Memory Play preload failed ({e}) — using streaming buffer"),
+                });
+            }
+        }
+    }
+
     let source_fmt = decoder.format().clone();
     let is_dop = decoder.is_dop();
+    let is_native_dsd = decoder.is_native_dsd();
 
-    let (device, device_id, device_name) = open_device(config.device_id.as_deref())?;
+    // Branch cleanly between ASIO and WASAPI backends (with safe fallback from ASIO -> WASAPI Shared).
+    let (
+        device_id,
+        device_name,
+        actual_mode,
+        wire,
+        wasapi_negotiated,
+    ) = if config.output_mode == OutputMode::Asio {
+        let asio_drivers = list_asio_devices();
+        let chosen = config
+            .asio_device_id
+            .as_deref()
+            .and_then(|id| asio_drivers.iter().find(|d| d.id == id))
+            .or_else(|| asio_drivers.first());
 
-    // Only probe the active DAC's exclusive rates when upsampling is enabled.
-    let (target_rate, rate_notice) = if is_dop || config.dsp.upsampling == UpsamplingMode::Off {
-        (source_fmt.sample_rate, None)
+        if let Some(drv) = chosen {
+            let (target_rate, rate_notice) = if is_dop || is_native_dsd || config.dsp.upsampling == UpsamplingMode::Off {
+                (source_fmt.sample_rate, None)
+            } else {
+                resolve_target_sample_rate(
+                    source_fmt.sample_rate,
+                    config.dsp.upsampling,
+                    &drv.supported_exclusive_rates,
+                )
+            };
+            if let Some(msg) = rate_notice {
+                let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    message: msg,
+                });
+            }
+            let wire = if is_native_dsd {
+                StreamFormatDescriptor {
+                    sample_rate: target_rate,
+                    channels: source_fmt.channels,
+                    bits_per_sample: 8,
+                    valid_bits_per_sample: 8,
+                    is_float: false,
+                    is_dop: false,
+                    is_native_dsd: true,
+                }
+            } else if !config.dsp.hard_bypass
+                && let Some(mod_dsd_rate) =
+                    SigmaDeltaModulator::target_dsd_rate_hz(config.dsp.pcm_to_dsd.rate, source_fmt.sample_rate)
+            {
+                StreamFormatDescriptor {
+                    sample_rate: mod_dsd_rate / 8,
+                    channels: source_fmt.channels,
+                    bits_per_sample: 8,
+                    valid_bits_per_sample: 8,
+                    is_float: false,
+                    is_dop: false,
+                    is_native_dsd: true,
+                }
+            } else if is_dop {
+                StreamFormatDescriptor {
+                    sample_rate: target_rate,
+                    channels: source_fmt.channels,
+                    bits_per_sample: 24,
+                    valid_bits_per_sample: 24,
+                    is_float: false,
+                    is_dop: true,
+                    is_native_dsd: false,
+                }
+            } else {
+                let bps = if source_fmt.bit_depth <= 16 {
+                    16
+                } else if source_fmt.bit_depth <= 24 {
+                    24
+                } else {
+                    32
+                };
+                StreamFormatDescriptor {
+                    sample_rate: target_rate,
+                    channels: source_fmt.channels,
+                    bits_per_sample: bps,
+                    valid_bits_per_sample: bps,
+                    is_float: false,
+                    is_dop: false,
+                    is_native_dsd: false,
+                }
+            };
+            (
+                drv.id.clone(),
+                drv.name.clone(),
+                OutputMode::Asio,
+                wire,
+                None,
+            )
+        } else {
+            let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                level: NoticeLevel::Warning,
+                message: "No ASIO driver detected — falling back to WASAPI Shared mode".to_owned(),
+            });
+            let (device, dev_id, dev_name) = open_device(config.device_id.as_deref())?;
+            let neg = negotiate_format(
+                &device,
+                &dev_id,
+                &dev_name,
+                source_fmt.sample_rate,
+                source_fmt.bit_depth,
+                source_fmt.channels,
+                is_dop,
+                OutputMode::WasapiShared,
+            )?;
+            (neg.device_id.clone(), neg.device_name.clone(), neg.actual_mode, neg.wire, Some(neg))
+        }
     } else {
-        let device_rates = probe_device_exclusive_rates(&device);
-        resolve_target_sample_rate(source_fmt.sample_rate, config.dsp.upsampling, &device_rates)
+        let (device, dev_id, dev_name) = open_device(config.device_id.as_deref())?;
+        // Only probe the active DAC's exclusive rates when upsampling is enabled.
+        let (target_rate, rate_notice) = if is_dop || is_native_dsd || config.dsp.upsampling == UpsamplingMode::Off {
+            (source_fmt.sample_rate, None)
+        } else {
+            let device_rates = probe_device_exclusive_rates(&device);
+            resolve_target_sample_rate(source_fmt.sample_rate, config.dsp.upsampling, &device_rates)
+        };
+        if let Some(msg) = rate_notice {
+            let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                level: NoticeLevel::Warning,
+                message: msg,
+            });
+        }
+        let neg = negotiate_format(
+            &device,
+            &dev_id,
+            &dev_name,
+            target_rate,
+            source_fmt.bit_depth,
+            source_fmt.channels,
+            is_dop,
+            config.output_mode,
+        )?;
+        if let Some(msg) = &neg.notice {
+            let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                level: NoticeLevel::Warning,
+                message: msg.clone(),
+            });
+        }
+        (neg.device_id.clone(), neg.device_name.clone(), neg.actual_mode, neg.wire, Some(neg))
     };
-    if let Some(msg) = rate_notice {
-        let _ = event_tx.try_send(AudioEngineEvent::Notice {
-            level: NoticeLevel::Warning,
-            message: msg,
-        });
-    }
 
-    let negotiated = negotiate_format(
-        &device,
-        &device_id,
-        &device_name,
-        target_rate,
-        source_fmt.bit_depth,
-        source_fmt.channels,
-        is_dop,
-        config.output_mode,
-    )?;
-
-    if let Some(msg) = &negotiated.notice {
-        let _ = event_tx.try_send(AudioEngineEvent::Notice {
-            level: NoticeLevel::Warning,
-            message: msg.clone(),
-        });
-    }
-
-    let effective_target_rate = negotiated.wire.sample_rate;
-    let dsp = DspPipeline::new(
+    let effective_target_rate = wire.sample_rate;
+    let dsp = DspPipeline::with_live_handles(
         &source_fmt,
         &req,
         config,
         effective_target_rate,
-        negotiated.wire,
-        negotiated.actual_mode,
+        wire,
+        actual_mode,
+        telemetry.dsp_live.clone(),
     )?;
 
-    let signal_path = SignalPath::build(
+    let signal_path = SignalPath::build_with_memory(
         &source_fmt,
         config,
         effective_target_rate,
-        negotiated.wire,
-        &negotiated.device_name,
-        negotiated.actual_mode,
+        wire,
+        &device_name,
+        actual_mode,
         dsp.is_bypass_active(),
+        ram_cached_bytes,
     );
 
-    // Allocate generous lock-free SPSC ring buffer (~600 ms minimum) so even 384 kHz
-    // upsampling stays deeply cushioned against OS scheduler jitter and disk latency.
+    // Allocate generous lock-free SPSC ring buffer (~600 ms minimum) so high sample rates
+    // (192/384/768 kHz) stay deeply cushioned against OS scheduler jitter and disk latency.
     let rb_ms = config.buffer_ms.max(600) as usize;
-    let block_align = negotiated.wire.block_align().max(1);
-    let rb_bytes = ((negotiated.wire.sample_rate as usize * rb_ms) / 1000) * block_align;
+    let block_align = wire.block_align().max(1);
+    let rb_bytes = ((wire.sample_rate as usize * rb_ms) / 1000) * block_align;
     let rb = HeapRb::<u8>::new(rb_bytes.max(65_536));
     let (mut audio_prod, mut audio_cons) = rb.split();
 
-    let mut decoder = decoder;
     let mut dsp = dsp;
 
-    // Pre-fill ~150 ms of decoded/resampled wire audio BEFORE opening the WASAPI stream
-    // so the hardware buffer primes cleanly with zero startup pop or underrun.
-    let prefill_target_bytes = ((negotiated.wire.sample_rate as usize * 150) / 1000) * block_align;
+    // Pre-fill ~150 ms of decoded/resampled wire audio BEFORE opening the output stream.
+    let prefill_target_bytes = ((wire.sample_rate as usize * 150) / 1000) * block_align;
     let mut prefilled = 0usize;
     let mut pf_f64 = Vec::<f64>::new();
     let mut pf_i32 = Vec::<i32>::new();
@@ -719,7 +982,7 @@ fn open_session(
     telemetry.rt.played_frames.store(0, Ordering::Relaxed);
     telemetry
         .active_sample_rate
-        .store(negotiated.wire.sample_rate, Ordering::Relaxed);
+        .store(wire.sample_rate, Ordering::Relaxed);
     telemetry.device_lost.store(false, Ordering::Release);
 
     *telemetry.current_format.lock() = Some(source_fmt.clone());
@@ -732,23 +995,31 @@ fn open_session(
     let _ = event_tx.try_send(AudioEngineEvent::SignalPathUpdated { signal_path });
 
     let rt_clone = Arc::clone(&telemetry.rt);
-    let negotiated_clone = negotiated.clone();
     let buffer_ms = config.buffer_ms;
 
-    // `wasapi::Device` wraps an `IMMDevice` COM pointer; re-open cleanly by ID inside the RT MTA thread.
-    let thread_device_id = device_id.clone();
-    let render_join = thread::Builder::new()
-        .name("vesper-wasapi-rt".to_owned())
-        .spawn(move || {
-            let Ok((rt_dev, _, _)) = open_device(Some(&thread_device_id)) else {
-                return StreamExitReason::DeviceLost {
-                    device_id: thread_device_id,
-                    reason: "DAC unavailable".to_owned(),
+    let render_join = if actual_mode == OutputMode::Asio {
+        let asio_id = device_id.clone();
+        thread::Builder::new()
+            .name("vesper-asio-rt".to_owned())
+            .spawn(move || run_asio_render_loop(&asio_id, wire, &mut audio_cons, &rt_clone))
+            .map_err(|e| AudioError::Output(format!("failed to spawn ASIO RT thread: {e}")))?
+    } else {
+        let negotiated_clone = wasapi_negotiated
+            .ok_or_else(|| AudioError::Output("missing WASAPI negotiated format".to_owned()))?;
+        let thread_device_id = device_id.clone();
+        thread::Builder::new()
+            .name("vesper-wasapi-rt".to_owned())
+            .spawn(move || {
+                let Ok((rt_dev, _, _)) = open_device(Some(&thread_device_id)) else {
+                    return StreamExitReason::DeviceLost {
+                        device_id: thread_device_id,
+                        reason: "DAC unavailable".to_owned(),
+                    };
                 };
-            };
-            run_wasapi_render_loop(&rt_dev, &negotiated_clone, buffer_ms, &mut audio_cons, &rt_clone)
-        })
-        .map_err(|e| AudioError::Output(format!("failed to spawn RT audio thread: {e}")))?;
+                run_wasapi_render_loop(&rt_dev, &negotiated_clone, buffer_ms, &mut audio_cons, &rt_clone)
+            })
+            .map_err(|e| AudioError::Output(format!("failed to spawn RT audio thread: {e}")))?
+    };
 
     Ok(ActiveSession {
         req,
@@ -757,6 +1028,7 @@ fn open_session(
         audio_prod,
         render_join: Some(render_join),
         device_id,
+        ram_cached_bytes,
     })
 }
 

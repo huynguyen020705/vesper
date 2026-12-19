@@ -1,8 +1,28 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeft, Disc3, Play, Search } from "lucide-react";
+import { openPath } from "@tauri-apps/plugin-opener";
+import {
+  ArrowLeft,
+  BarChart3,
+  BookOpen,
+  Clock,
+  Disc3,
+  Filter,
+  Play,
+  Save,
+  Search,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
 import { api, coverUrl } from "@/lib/tauri";
 import { formatDurationMs, formatKhzShort, isHiRes } from "@/lib/format";
-import type { TrackRecord, TrackSortField } from "@/lib/types";
+import type {
+  AlbumSummary,
+  FocusFilter,
+  ListeningStats,
+  PlayHistoryEntry,
+  TrackRecord,
+  TrackSortField,
+} from "@/lib/types";
 import { useLibraryStore } from "@/stores/useLibraryStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import { useUiStore } from "@/stores/useUiStore";
@@ -14,18 +34,47 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
+const EMPTY_FOCUS: FocusFilter = {
+  codecs: [],
+  minBitDepth: null,
+  minSampleRate: null,
+  minDr: null,
+  maxDr: null,
+  minYear: null,
+  maxYear: null,
+  genres: [],
+  onlyFavorites: false,
+  onlyHires: false,
+  onlyDsd: false,
+  minPlayCount: null,
+};
+
+function hasActiveFocus(f: FocusFilter): boolean {
+  return (
+    f.codecs.length > 0 ||
+    f.onlyFavorites ||
+    f.onlyHires ||
+    f.onlyDsd ||
+    f.minDr !== null ||
+    f.minYear !== null ||
+    f.maxYear !== null
+  );
+}
+
 export function MainView() {
   const activeNav = useUiStore((s) => s.activeNav);
   const selectedAlbum = useUiStore((s) => s.selectedAlbum);
   const selectedArtist = useUiStore((s) => s.selectedArtist);
   const selectedFolder = useUiStore((s) => s.selectedFolder);
   const selectedPlaylistId = useUiStore((s) => s.selectedPlaylistId);
+  const selectedSmartPlaylistId = useUiStore((s) => s.selectedSmartPlaylistId);
   const searchQuery = useUiStore((s) => s.searchQuery);
   const trackSort = useUiStore((s) => s.trackSort);
   const selectAlbum = useUiStore((s) => s.selectAlbum);
   const selectArtist = useUiStore((s) => s.selectArtist);
   const selectFolder = useUiStore((s) => s.selectFolder);
   const selectPlaylist = useUiStore((s) => s.selectPlaylist);
+  const selectSmartPlaylist = useUiStore((s) => s.selectSmartPlaylist);
   const setSearchQuery = useUiStore((s) => s.setSearchQuery);
   const setTrackSort = useUiStore((s) => s.setTrackSort);
 
@@ -36,25 +85,84 @@ export function MainView() {
   const favorites = useLibraryStore((s) => s.favorites);
   const folderTree = useLibraryStore((s) => s.folderTree);
   const playlists = useLibraryStore((s) => s.playlists);
+  const smartPlaylists = useLibraryStore((s) => s.smartPlaylists);
   const createPlaylist = useLibraryStore((s) => s.createPlaylist);
   const deletePlaylist = useLibraryStore((s) => s.deletePlaylist);
+  const createSmartPlaylist = useLibraryStore((s) => s.createSmartPlaylist);
+  const deleteSmartPlaylist = useLibraryStore((s) => s.deleteSmartPlaylist);
+  const refreshAll = useLibraryStore((s) => s.refreshAll);
   const playTracks = usePlayerStore((s) => s.playTracks);
 
   const [detailTracks, setDetailTracks] = useState<TrackRecord[]>([]);
+  const [editions, setEditions] = useState<AlbumSummary[]>([]);
+  const [showFocusBar, setShowFocusBar] = useState(false);
+  const [focus, setFocus] = useState<FocusFilter>(EMPTY_FOCUS);
+  const [focusedTracks, setFocusedTracks] = useState<TrackRecord[] | null>(null);
+  const [historyEntries, setHistoryEntries] = useState<PlayHistoryEntry[]>([]);
+  const [stats, setStats] = useState<ListeningStats | null>(null);
+
+  const albumMeta = selectedAlbum
+    ? albums.find(
+        (a) =>
+          a.album === selectedAlbum.album &&
+          a.albumArtist === selectedAlbum.albumArtist,
+      )
+    : null;
 
   useEffect(() => {
     if (selectedAlbum) {
       void api
         .getAlbumTracks(selectedAlbum.album, selectedAlbum.albumArtist)
         .then(setDetailTracks);
+      if (albumMeta?.canonicalAlbumKey) {
+        void api
+          .getAlbumEditions(albumMeta.canonicalAlbumKey)
+          .then(setEditions)
+          .catch(() => setEditions([]));
+      } else {
+        setEditions([]);
+      }
     } else if (selectedFolder) {
       void api.getTracksInFolder(selectedFolder).then(setDetailTracks);
+      setEditions([]);
     } else if (selectedPlaylistId !== null) {
       void api.getPlaylistTracks(selectedPlaylistId).then(setDetailTracks);
+      setEditions([]);
+    } else if (selectedSmartPlaylistId !== null) {
+      void api
+        .getSmartPlaylistTracks(selectedSmartPlaylistId)
+        .then(setDetailTracks)
+        .catch(() => setDetailTracks([]));
+      setEditions([]);
     } else {
       setDetailTracks([]);
+      setEditions([]);
     }
-  }, [selectedAlbum, selectedFolder, selectedPlaylistId]);
+  }, [
+    selectedAlbum,
+    selectedFolder,
+    selectedPlaylistId,
+    selectedSmartPlaylistId,
+    albumMeta?.canonicalAlbumKey,
+  ]);
+
+  useEffect(() => {
+    if (activeNav === "history") {
+      void api.getPlayHistory(100).then(setHistoryEntries).catch(() => {});
+      void api.getListeningStats().then(setStats).catch(() => {});
+    }
+  }, [activeNav, tracks.length]);
+
+  useEffect(() => {
+    if (!hasActiveFocus(focus)) {
+      setFocusedTracks(null);
+      return;
+    }
+    void api
+      .queryFocusTracks(focus)
+      .then(setFocusedTracks)
+      .catch(() => setFocusedTracks(null));
+  }, [focus]);
 
   const filteredAlbums = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -67,7 +175,12 @@ export function MainView() {
   }, [albums, searchQuery]);
 
   const filteredTracks = useMemo(() => {
-    const source = activeNav === "favorites" ? favorites : tracks;
+    const source =
+      activeNav === "favorites"
+        ? favorites
+        : focusedTracks !== null
+          ? focusedTracks
+          : tracks;
     const q = searchQuery.trim().toLowerCase();
     const list = q
       ? source.filter(
@@ -80,12 +193,9 @@ export function MainView() {
     return [...list].sort((a, b) =>
       a[trackSort].localeCompare(b[trackSort], undefined, { sensitivity: "base" }),
     );
-  }, [activeNav, favorites, tracks, searchQuery, trackSort]);
+  }, [activeNav, favorites, focusedTracks, tracks, searchQuery, trackSort]);
 
-  const alphabetKeyFn = useCallback(
-    (t: TrackRecord) => t[trackSort],
-    [trackSort],
-  );
+  const alphabetKeyFn = useCallback((t: TrackRecord) => t[trackSort], [trackSort]);
 
   const artistTracks = useMemo(() => {
     if (!selectedArtist) return [];
@@ -102,14 +212,6 @@ export function MainView() {
     );
   }
 
-  const albumMeta = selectedAlbum
-    ? albums.find(
-        (a) =>
-          a.album === selectedAlbum.album &&
-          a.albumArtist === selectedAlbum.albumArtist,
-      )
-    : null;
-
   const heading = selectedAlbum
     ? selectedAlbum.album
     : selectedArtist
@@ -118,29 +220,55 @@ export function MainView() {
         ? selectedFolder.split(/[/\\]/).filter(Boolean).pop() ?? selectedFolder
         : selectedPlaylistId !== null
           ? playlists.find((p) => p.id === selectedPlaylistId)?.name ?? "Playlist"
-          : activeNav === "albums"
-            ? "Albums"
-            : activeNav === "artists"
-              ? "Artists"
-              : activeNav === "folders"
-                ? "Folders"
-                : activeNav === "playlists"
-                  ? "Playlists"
-                  : activeNav === "favorites"
-                    ? "Favorites"
-                    : "All Tracks";
+          : selectedSmartPlaylistId !== null
+            ? smartPlaylists.find((p) => p.id === selectedSmartPlaylistId)?.name ??
+              "Smart Playlist"
+            : activeNav === "albums"
+              ? "Albums"
+              : activeNav === "artists"
+                ? "Artists"
+                : activeNav === "folders"
+                  ? "Folders"
+                  : activeNav === "playlists"
+                    ? "Playlists"
+                    : activeNav === "favorites"
+                      ? "Favorites"
+                      : activeNav === "history"
+                        ? "History & Stats"
+                        : "All Tracks";
 
   const showBack =
     selectedAlbum !== null ||
     selectedArtist !== null ||
     selectedFolder !== null ||
-    selectedPlaylistId !== null;
+    selectedPlaylistId !== null ||
+    selectedSmartPlaylistId !== null;
 
   const handleBack = () => {
     selectAlbum(null);
     selectArtist(null);
     selectFolder(null);
     selectPlaylist(null);
+    selectSmartPlaylist(null);
+  };
+
+  const handleSaveSmartPlaylist = async () => {
+    const label = [
+      focus.onlyHires ? "Hi-Res" : "",
+      focus.onlyDsd ? "DSD" : "",
+      focus.minDr ? `DR${focus.minDr}+` : "",
+      focus.onlyFavorites ? "Favorites" : "",
+      focus.codecs.join("/"),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const name = label || "Audiophile Focus";
+    try {
+      await createSmartPlaylist(name, focus);
+      toast.success(`Saved Smart Playlist "${name}"`);
+    } catch (e) {
+      toast.error(String(e));
+    }
   };
 
   return (
@@ -158,8 +286,18 @@ export function MainView() {
           </h1>
         </div>
 
-        {!showBack && (
-          <div className="flex items-center gap-3">
+        {!showBack && activeNav !== "history" && (
+          <div className="flex items-center gap-2.5">
+            {activeNav === "tracks" && (
+              <Button
+                variant={showFocusBar || hasActiveFocus(focus) ? "secondary" : "ghost"}
+                size="sm"
+                onClick={() => setShowFocusBar((v) => !v)}
+              >
+                <Filter className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+                <span>Focus</span>
+              </Button>
+            )}
             {(activeNav === "tracks" || activeNav === "favorites") && (
               <div className="hidden sm:flex items-center rounded-lg border border-white/[0.08] bg-[#111317] p-0.5 text-[11px]">
                 {(["title", "artist", "album"] as TrackSortField[]).map((field) => (
@@ -179,7 +317,7 @@ export function MainView() {
                 ))}
               </div>
             )}
-            <div className="relative w-56">
+            <div className="relative w-52">
               <Search
                 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#5B6069]"
                 strokeWidth={1.5}
@@ -194,6 +332,82 @@ export function MainView() {
           </div>
         )}
       </header>
+
+      {/* Collapsible Audiophile Focus Filter Bar */}
+      {!showBack && activeNav === "tracks" && showFocusBar && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.06] bg-[#111317]/60 px-6 py-2.5 text-xs">
+          <FilterChip
+            active={focus.onlyHires}
+            label="Hi-Res"
+            onClick={() => setFocus((f) => ({ ...f, onlyHires: !f.onlyHires }))}
+          />
+          <FilterChip
+            active={focus.onlyDsd}
+            label="DSD / SACD"
+            onClick={() => setFocus((f) => ({ ...f, onlyDsd: !f.onlyDsd }))}
+          />
+          <FilterChip
+            active={focus.onlyFavorites}
+            label="Favorites"
+            onClick={() => setFocus((f) => ({ ...f, onlyFavorites: !f.onlyFavorites }))}
+          />
+          <FilterChip
+            active={focus.minDr === 10}
+            label="DR10+"
+            onClick={() =>
+              setFocus((f) => ({ ...f, minDr: f.minDr === 10 ? null : 10 }))
+            }
+          />
+          <FilterChip
+            active={focus.minDr === 12}
+            label="DR12+"
+            onClick={() =>
+              setFocus((f) => ({ ...f, minDr: f.minDr === 12 ? null : 12 }))
+            }
+          />
+          {["FLAC", "WAV", "WV", "ALAC"].map((codec) => {
+            const on = focus.codecs.includes(codec);
+            return (
+              <FilterChip
+                key={codec}
+                active={on}
+                label={codec}
+                onClick={() =>
+                  setFocus((f) => ({
+                    ...f,
+                    codecs: on
+                      ? f.codecs.filter((c) => c !== codec)
+                      : [...f.codecs, codec],
+                  }))
+                }
+              />
+            );
+          })}
+          <div className="ml-auto flex items-center gap-1.5">
+            {hasActiveFocus(focus) && (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="h-7 text-[11px]"
+                  onClick={() => void handleSaveSmartPlaylist()}
+                >
+                  <Save className="h-3 w-3" strokeWidth={1.5} />
+                  <span>Save Smart Playlist</span>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => setFocus(EMPTY_FOCUS)}
+                  title="Clear filters"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Album Detail View */}
       {selectedAlbum && (
@@ -212,8 +426,8 @@ export function MainView() {
                 </div>
               )}
             </div>
-            <div className="space-y-2 min-w-0">
-              <div className="flex items-center gap-2">
+            <div className="space-y-2 min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
                 {albumMeta && (
                   <Badge
                     variant={
@@ -227,6 +441,9 @@ export function MainView() {
                     {formatKhzShort(albumMeta.maxSampleRate)}Hz
                   </Badge>
                 )}
+                {typeof albumMeta?.albumDrScore === "number" && (
+                  <Badge variant="bitperfect">DR{albumMeta.albumDrScore}</Badge>
+                )}
               </div>
               <h2 className="truncate text-2xl font-semibold tracking-[-0.02em] text-[#F3F4F6]">
                 {selectedAlbum.album}
@@ -238,16 +455,74 @@ export function MainView() {
                   ? ` · ${albumMeta.trackCount} tracks · ${formatDurationMs(albumMeta.totalDurationMs)}`
                   : ""}
               </p>
-              <Button
-                variant="default"
-                size="sm"
-                className="mt-1"
-                onClick={() => void playTracks(detailTracks, 0)}
-                disabled={detailTracks.length === 0}
-              >
-                <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
-                <span>Play Album</span>
-              </Button>
+
+              {/* Multi-Version Album Edition Switcher */}
+              {editions.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  {editions.map((ed) => {
+                    const active =
+                      ed.album === selectedAlbum.album &&
+                      ed.albumArtist === selectedAlbum.albumArtist;
+                    return (
+                      <button
+                        key={`${ed.albumArtist}::${ed.album}`}
+                        type="button"
+                        onClick={() =>
+                          selectAlbum({ album: ed.album, albumArtist: ed.albumArtist })
+                        }
+                        className={cn(
+                          "rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                          active
+                            ? "border-[#818CF8]/60 bg-[#818CF8]/15 text-[#C7D2FE]"
+                            : "border-white/[0.08] bg-white/[0.03] text-[#8A8F98] hover:text-[#F3F4F6]",
+                        )}
+                      >
+                        {ed.editionLabel || ed.album}
+                        {typeof ed.albumDrScore === "number" ? ` · DR${ed.albumDrScore}` : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  variant="default"
+                  size="sm"
+                  onClick={() => void playTracks(detailTracks, 0)}
+                  disabled={detailTracks.length === 0}
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
+                  <span>Play Album</span>
+                </Button>
+                {albumMeta?.bookletPath && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      if (albumMeta.bookletPath) {
+                        void openPath(albumMeta.bookletPath).catch((e) =>
+                          toast.error(String(e)),
+                        );
+                      }
+                    }}
+                  >
+                    <BookOpen className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+                    <span>Booklet</span>
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    toast.info("Running background EBU R128 / DR analysis...");
+                    void api.startLoudnessScan(false);
+                  }}
+                >
+                  <BarChart3 className="h-3.5 w-3.5 text-[#34D399]" strokeWidth={1.5} />
+                  <span>Analyze DR</span>
+                </Button>
+              </div>
             </div>
           </div>
           <div className="flex-1 overflow-hidden">
@@ -270,12 +545,15 @@ export function MainView() {
         </div>
       )}
 
-      {/* Playlist Detail */}
-      {!selectedAlbum && !selectedArtist && !selectedFolder && selectedPlaylistId !== null && (
-        <div className="flex-1 overflow-hidden">
-          <TrackListVirtual tracks={detailTracks} showTrackNumber={false} />
-        </div>
-      )}
+      {/* Playlist / Smart Playlist Detail */}
+      {!selectedAlbum &&
+        !selectedArtist &&
+        !selectedFolder &&
+        (selectedPlaylistId !== null || selectedSmartPlaylistId !== null) && (
+          <div className="flex-1 overflow-hidden">
+            <TrackListVirtual tracks={detailTracks} showTrackNumber={false} />
+          </div>
+        )}
 
       {/* Primary Views */}
       {!showBack && activeNav === "albums" && (
@@ -309,13 +587,19 @@ export function MainView() {
         <div className="flex-1 overflow-y-auto">
           <PlaylistsView
             playlists={playlists}
+            smartPlaylists={smartPlaylists}
             onSelect={(id) => selectPlaylist(id)}
+            onSelectSmart={(id) => selectSmartPlaylist(id)}
             onCreate={async (n) => {
               await createPlaylist(n);
             }}
             onDelete={async (id) => {
               await deletePlaylist(id);
             }}
+            onDeleteSmart={async (id) => {
+              await deleteSmartPlaylist(id);
+            }}
+            onRefresh={refreshAll}
           />
         </div>
       )}
@@ -330,6 +614,116 @@ export function MainView() {
           />
         </div>
       )}
+
+      {/* 100% Local Play History & Listening Stats */}
+      {!showBack && activeNav === "history" && (
+        <div className="flex-1 overflow-y-auto p-6 pb-32 space-y-6">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="rounded-xl border border-white/[0.07] bg-[#111317] p-4">
+              <div className="text-[11px] uppercase tracking-[0.06em] text-[#5B6069]">
+                Total Plays
+              </div>
+              <div className="mt-1 text-2xl font-semibold tabular-mono text-[#F3F4F6]">
+                {stats?.totalPlays ?? 0}
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#111317] p-4">
+              <div className="text-[11px] uppercase tracking-[0.06em] text-[#5B6069]">
+                Listening Time
+              </div>
+              <div className="mt-1 text-2xl font-semibold tabular-mono text-[#818CF8]">
+                {((stats?.totalDurationMs ?? 0) / 3_600_000).toFixed(1)} h
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-[#111317] p-4">
+              <div className="text-[11px] uppercase tracking-[0.06em] text-[#5B6069]">
+                Top Codec
+              </div>
+              <div className="mt-1 text-2xl font-semibold tabular-mono text-[#34D399]">
+                {stats?.byCodec[0]?.codec ?? "—"}
+              </div>
+            </div>
+          </div>
+
+          {stats && stats.topArtists.length > 0 && (
+            <div className="rounded-xl border border-white/[0.07] bg-[#111317] p-4 space-y-2">
+              <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#5B6069]">
+                Top Artists (Local Only)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {stats.topArtists.map(([artist, cnt]) => (
+                  <div
+                    key={artist}
+                    className="flex items-center justify-between rounded-lg bg-[#0A0B0D] px-3 py-2 text-xs"
+                  >
+                    <span className="truncate text-[#F3F4F6]">{artist}</span>
+                    <span className="tabular-mono text-[#8A8F98]">{cnt} plays</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-xl border border-white/[0.07] bg-[#111317] overflow-hidden">
+            <div className="flex items-center gap-2 border-b border-white/[0.06] px-4 py-3 text-[11px] font-medium uppercase tracking-[0.06em] text-[#5B6069]">
+              <Clock className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+              <span>Recent Play History</span>
+            </div>
+            {historyEntries.length === 0 ? (
+              <div className="py-12 text-center text-xs text-[#5B6069]">
+                No local listening history recorded yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.04]">
+                {historyEntries.map((h) => (
+                  <div
+                    key={h.id}
+                    className="flex items-center justify-between px-4 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0 pr-3">
+                      <div className="truncate font-medium text-[#F3F4F6]">{h.title}</div>
+                      <div className="truncate text-[#8A8F98]">
+                        {h.artist} · {h.album}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <Badge variant="default">{h.codec}</Badge>
+                      <span className="tabular-mono text-[#5B6069]">
+                        {new Date(h.playedAt * 1000).toLocaleDateString()}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </main>
+  );
+}
+
+function FilterChip({
+  label,
+  active,
+  onClick,
+}: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+        active
+          ? "border-[#818CF8]/60 bg-[#818CF8]/18 text-[#C7D2FE]"
+          : "border-white/[0.08] bg-white/[0.03] text-[#8A8F98] hover:text-[#F3F4F6]",
+      )}
+    >
+      {label}
+    </button>
   );
 }

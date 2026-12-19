@@ -4,22 +4,36 @@ import type {
   ArtistSummary,
   AudioConfig,
   AudioDeviceInfo,
+  ClipTelemetry,
+  CrossfeedConfig,
   DitherMode,
   DsdMode,
+  DsdPcmConfig,
   EqConfig,
+  FetchedLyricsResult,
   FilterPhase,
   FilterRollOff,
+  FocusFilter,
   FolderNode,
+  ListeningStats,
   LyricsPayload,
+  M3uImportResult,
+  MemoryPlayConfig,
   OutputMode,
+  PcmToDsdConfig,
+  PlayHistoryEntry,
   PlayerSnapshot,
   PlaylistSummary,
   RepeatMode,
   ReplayGainMode,
   SignalPath,
+  SmartPlaylist,
   SpectrogramData,
+  TagEditPayload,
   TrackRecord,
+  UpdateCheckResult,
   UpsamplingMode,
+  VolumeMode,
 } from "./types";
 
 export function coverUrl(path: string | null): string | null {
@@ -71,15 +85,40 @@ export const api = {
       filterRollOff,
       dither,
     }),
+  openAsioControlPanel: (deviceId: string | null) =>
+    invoke<void>("open_asio_control_panel", { deviceId }),
+  setMemoryPlay: (memoryPlay: MemoryPlayConfig) =>
+    invoke<AudioConfig>("set_memory_play", { memoryPlay }),
+  setVolumeMode: (mode: VolumeMode) =>
+    invoke<AudioConfig>("set_volume_mode", { mode }),
+  setExclusiveVolume: (volumeLinear: number) =>
+    invoke<AudioConfig>("set_exclusive_volume", { volumeLinear }),
+  getClipTelemetry: () => invoke<ClipTelemetry>("get_clip_telemetry"),
+  resetClipCounter: () => invoke<ClipTelemetry>("reset_clip_counter"),
+  openExternalPaths: (paths: string[]) =>
+    invoke<number>("open_external_paths", { paths }),
 
   // DSP
   setDspBypass: (bypass: boolean) =>
     invoke<AudioConfig>("set_dsp_bypass", { bypass }),
   updateEq: (eq: EqConfig) => invoke<AudioConfig>("update_eq", { eq }),
+  setHeadroomDb: (headroomDb: number) =>
+    invoke<AudioConfig>("set_headroom_db", { headroomDb }),
   setReplayGainMode: (mode: ReplayGainMode) =>
     invoke<AudioConfig>("set_replaygain_mode", { mode }),
   importAutoEq: (path: string) => invoke<AudioConfig>("import_autoeq", { path }),
   exportAutoEq: (path: string) => invoke<void>("export_autoeq", { path }),
+  setDsdPcmConfig: (dsdPcm: DsdPcmConfig) =>
+    invoke<AudioConfig>("set_dsd_pcm_config", { dsdPcm }),
+  setPcmToDsd: (pcmToDsd: PcmToDsdConfig) =>
+    invoke<AudioConfig>("set_pcm_to_dsd", { pcmToDsd }),
+  loadConvolutionIr: (path: string) =>
+    invoke<AudioConfig>("load_convolution_ir", { path }),
+  setConvolutionConfig: (enabled: boolean, gainDb: number) =>
+    invoke<AudioConfig>("set_convolution_config", { enabled, gainDb }),
+  clearConvolutionIr: () => invoke<AudioConfig>("clear_convolution_ir"),
+  setCrossfeedConfig: (crossfeed: CrossfeedConfig) =>
+    invoke<AudioConfig>("set_crossfeed_config", { crossfeed }),
 
   // Library
   getWatchedFolders: () => invoke<string[]>("get_watched_folders"),
@@ -112,6 +151,34 @@ export const api = {
   getPlaylistTracks: (playlistId: number) =>
     invoke<TrackRecord[]>("get_playlist_tracks", { playlistId }),
   getLyrics: (trackId: number) => invoke<LyricsPayload>("get_lyrics", { trackId }),
+  startLoudnessScan: (force = false) =>
+    invoke<void>("start_loudness_scan", { force }),
+  cancelLoudnessScan: () => invoke<void>("cancel_loudness_scan"),
+  analyzeSingleTrack: (trackId: number) =>
+    invoke<TrackRecord>("analyze_single_track", { trackId }),
+  editTrackTags: (trackId: number, payload: TagEditPayload) =>
+    invoke<TrackRecord>("edit_track_tags", { trackId, payload }),
+  getAlbumEditions: (canonicalKey: string) =>
+    invoke<AlbumSummary[]>("get_album_editions", { canonicalKey }),
+  queryFocusTracks: (filter: FocusFilter) =>
+    invoke<TrackRecord[]>("query_focus_tracks", { filter }),
+  getSmartPlaylists: () => invoke<SmartPlaylist[]>("get_smart_playlists"),
+  createSmartPlaylist: (name: string, filter: FocusFilter) =>
+    invoke<SmartPlaylist>("create_smart_playlist", { name, filter }),
+  deleteSmartPlaylist: (id: number) =>
+    invoke<void>("delete_smart_playlist", { id }),
+  getSmartPlaylistTracks: (id: number) =>
+    invoke<TrackRecord[]>("get_smart_playlist_tracks", { id }),
+  importM3u8Playlist: (path: string) =>
+    invoke<M3uImportResult>("import_m3u8_playlist", { path }),
+  exportM3u8Playlist: (playlistId: number, path: string) =>
+    invoke<void>("export_m3u8_playlist", { playlistId, path }),
+  getPlayHistory: (limit = 100) =>
+    invoke<PlayHistoryEntry[]>("get_play_history", { limit }),
+  getListeningStats: () => invoke<ListeningStats>("get_listening_stats"),
+  fetchAndSaveLyrics: (trackId: number, saveLocal = true) =>
+    invoke<FetchedLyricsResult>("fetch_and_save_lyrics", { trackId, saveLocal }),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
 
   // Analysis
   subscribeFft: (onFrame: (bins: Uint8Array) => void) => {

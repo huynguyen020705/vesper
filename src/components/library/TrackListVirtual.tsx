@@ -3,14 +3,17 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   Activity,
+  BarChart3,
   FolderOpen,
   Heart,
   ListPlus,
   Pause,
+  Pencil,
   Play,
   Plus,
 } from "lucide-react";
 import { toast } from "sonner";
+import { api } from "@/lib/tauri";
 import { formatDurationMs, formatTrackBadge, isHiRes } from "@/lib/format";
 import type { TrackRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -55,6 +58,8 @@ export const TrackListVirtual = memo(function TrackListVirtual({
   const playlists = useLibraryStore((s) => s.playlists);
   const addTrackToPlaylist = useLibraryStore((s) => s.addTrackToPlaylist);
   const openSpectrogram = useUiStore((s) => s.openSpectrogram);
+  const openTagEditor = useUiStore((s) => s.openTagEditor);
+  const refreshAll = useLibraryStore((s) => s.refreshAll);
 
   const virtualizer = useVirtualizer({
     count: tracks.length,
@@ -209,10 +214,25 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                       {showAlbumColumn ? track.album : ""}
                     </span>
 
-                    <div>
+                    <div className="flex items-center gap-1.5">
                       <Badge variant={hiRes ? "hires" : "default"}>
                         {formatTrackBadge(track.codec, track.bitDepth, track.sampleRate)}
                       </Badge>
+                      {typeof track.drScore === "number" && (
+                        <span
+                          className={cn(
+                            "rounded border px-1 py-0.5 text-[9.5px] font-semibold tabular-mono",
+                            track.drScore >= 10
+                              ? "border-[#34D399]/30 bg-[#34D399]/10 text-[#34D399]"
+                              : track.drScore >= 7
+                                ? "border-white/[0.1] bg-white/[0.04] text-[#8A8F98]"
+                                : "border-[#FBBF24]/30 bg-[#FBBF24]/10 text-[#FBBF24]",
+                          )}
+                          title={`Dynamic Range DR${track.drScore}${track.truePeakDbtp !== null && track.truePeakDbtp !== undefined ? ` · Peak ${track.truePeakDbtp.toFixed(1)} dBTP` : ""}`}
+                        >
+                          DR{track.drScore}
+                        </span>
+                      )}
                     </div>
 
                     <button
@@ -277,6 +297,27 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                   <ContextMenuItem onSelect={() => openSpectrogram(track.id)}>
                     <Activity className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
                     <span>Inspect Spectrogram</span>
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => openTagEditor(track)}>
+                    <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Edit Tags & Cover Art</span>
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    onSelect={() => {
+                      toast.info(`Analyzing DR & EBU R128 for "${track.title}"...`);
+                      void api
+                        .analyzeSingleTrack(track.id)
+                        .then(async (updated) => {
+                          await refreshAll();
+                          toast.success(
+                            `${updated.title}: DR${updated.drScore ?? "?"} (${updated.replayGainTrackDb?.toFixed(1) ?? "0.0"} dB RG)`,
+                          );
+                        })
+                        .catch((e) => toast.error(String(e)));
+                    }}
+                  >
+                    <BarChart3 className="h-3.5 w-3.5 text-[#34D399]" strokeWidth={1.5} />
+                    <span>Analyze Loudness & DR</span>
                   </ContextMenuItem>
                   <ContextMenuItem
                     onSelect={() => {

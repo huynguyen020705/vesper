@@ -1,13 +1,24 @@
-//! Windows WASAPI output backend and hot-unplug device monitoring.
+//! Windows audio output backends (WASAPI Exclusive/Shared, pure-Rust ASIO COM,
+//! hardware endpoint volume control, and hot-unplug device monitoring).
 
+pub mod asio_out;
 pub mod device_monitor;
+pub mod endpoint_volume;
 pub mod wasapi_out;
 
 use serde::{Deserialize, Serialize};
 
 use crate::audio::types::{OutputMode, StreamFormatDescriptor};
 
-/// Metadata describing an active Windows render endpoint (DAC / USB Audio / Speakers).
+/// Driver family backing an [`AudioDeviceInfo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AudioDeviceBackend {
+    #[default]
+    Wasapi,
+    Asio,
+}
+
+/// Metadata describing an active Windows render endpoint or ASIO driver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioDeviceInfo {
@@ -18,6 +29,12 @@ pub struct AudioDeviceInfo {
     pub supported_exclusive_rates: Vec<u32>,
     pub mix_rate: u32,
     pub mix_channels: u16,
+    #[serde(default)]
+    pub backend: AudioDeviceBackend,
+    #[serde(default)]
+    pub supports_native_dsd: bool,
+    #[serde(default)]
+    pub supports_hardware_volume: bool,
 }
 
 /// Result of format negotiation with a WASAPI endpoint.
@@ -32,7 +49,7 @@ pub struct NegotiatedFormat {
     pub notice: Option<String>,
 }
 
-/// Reason why the real-time WASAPI render loop exited.
+/// Reason why a real-time audio render loop exited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamExitReason {
     /// Clean stop requested by engine.

@@ -1,9 +1,15 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { BarChart3, DownloadCloud, UploadCloud } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import vesperLogo from "@/assets/vesper-logo.png";
 import { registerVesperShortcuts } from "@/lib/shortcuts";
+import { api } from "@/lib/tauri";
 import type {
+  AnalysisProgress,
+  ClipTelemetry,
   PlaybackState,
   ScanProgress,
   SignalPath,
@@ -19,6 +25,7 @@ import { AudioOutputDrawer } from "@/components/drawers/AudioOutputDrawer";
 import { EqDrawer } from "@/components/drawers/EqDrawer";
 import { LyricsQueueDrawer } from "@/components/drawers/LyricsQueueDrawer";
 import { SignalPathSpectrogramDrawer } from "@/components/drawers/SignalPathSpectrogramDrawer";
+import { TagEditorDrawer } from "@/components/drawers/TagEditorDrawer";
 import { MainView } from "@/components/layout/MainView";
 import { NowPlayingView } from "@/components/layout/NowPlayingView";
 import { PlayerBar } from "@/components/layout/PlayerBar";
@@ -29,6 +36,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 function AboutModal() {
   const open = useUiStore((s) => s.aboutOpen);
   const setOpen = useUiStore((s) => s.setAboutOpen);
+  const analysisProgress = useLibraryStore((s) => s.analysisProgress);
   if (!open) return null;
   return (
     <div
@@ -48,15 +56,61 @@ function AboutModal() {
           Vesper
         </h2>
         <p className="mt-1 text-xs tabular-mono text-[#8A8F98]">
-          v0.1.0 · com.vesper.audio
+          v0.4.0 · com.vesper.audio
         </p>
         <p className="mt-3 text-[12.5px] leading-relaxed text-[#8A8F98]">
-          Local audiophile music player powered by native Rust Symphonia + Opus,
-          DSD DoP/PCM, Rubato Windowed Sinc, and WASAPI Exclusive output.
+          100% local audiophile music player powered by native Rust Symphonia, WavPack,
+          SACD ISO, multi-stage DSD, Partitioned FFT Convolution, BS2B Crossfeed,
+          EBU R128/DR, and WASAPI / ASIO output.
         </p>
+
+        <div className="mt-4 grid grid-cols-2 gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              if (analysisProgress?.running) {
+                void api.cancelLoudnessScan();
+                toast.info("Cancelled Loudness & DR scan");
+              } else {
+                void api.startLoudnessScan(false);
+                toast.info("Started EBU R128 / DR background scan");
+              }
+            }}
+          >
+            <BarChart3 className="h-3.5 w-3.5 text-[#34D399]" strokeWidth={1.5} />
+            <span>{analysisProgress?.running ? "Cancel DR" : "Scan DR / RG"}</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              toast.info("Checking GitHub Releases...");
+              void api
+                .checkForUpdates()
+                .then((res) => {
+                  if (res.updateAvailable) {
+                    toast.success(`Vesper v${res.latestVersion} available`, {
+                      action: {
+                        label: "Open",
+                        onClick: () => void openUrl(res.releaseUrl),
+                      },
+                    });
+                  } else {
+                    toast.success(`You are up to date (v${res.currentVersion})`);
+                  }
+                })
+                .catch((e) => toast.error(String(e)));
+            }}
+          >
+            <DownloadCloud className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+            <span>Check Updates</span>
+          </Button>
+        </div>
+
         <Button
-          variant="secondary"
-          className="mt-5 w-full"
+          variant="ghost"
+          className="mt-3 w-full"
           onClick={() => setOpen(false)}
         >
           Close
@@ -67,6 +121,8 @@ function AboutModal() {
 }
 
 export function App() {
+  const [draggingFiles, setDraggingFiles] = useState(false);
+
   useEffect(() => {
     void Promise.all([
       useAudioConfigStore.getState().hydrate(),
@@ -78,6 +134,35 @@ export function App() {
     const unlisteners: Array<() => void> = [];
 
     const setupListeners = async () => {
+      unlisteners.push(
+        await listen<ClipTelemetry>("audio://clip-telemetry", (e) => {
+          useAudioConfigStore.getState().setClipTelemetry(e.payload);
+        }),
+      );
+      unlisteners.push(
+        await getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type === "over" || event.payload.type === "enter") {
+            setDraggingFiles(true);
+          } else if (event.payload.type === "leave") {
+            setDraggingFiles(false);
+          } else if (event.payload.type === "drop") {
+            setDraggingFiles(false);
+            const paths = event.payload.paths;
+            if (paths.length > 0) {
+              void api
+                .openExternalPaths(paths)
+                .then((count) => {
+                  if (count > 0) {
+                    toast.success(`Opened ${count} item(s)`);
+                  } else {
+                    toast.warning("No supported audio files or folders found");
+                  }
+                })
+                .catch((err) => toast.error(String(err)));
+            }
+          }
+        }),
+      );
       unlisteners.push(
         await listen<PlaybackState>("player://state-changed", (e) => {
           usePlayerStore.getState().setPlaybackState(e.payload);
@@ -134,9 +219,16 @@ export function App() {
         }),
       );
       unlisteners.push(
+        await listen<AnalysisProgress>("library://analysis-progress", (e) => {
+          useLibraryStore.getState().setAnalysisProgress(e.payload);
+        }),
+      );
+      unlisteners.push(
         await listen<number>("library://updated", (e) => {
           void useLibraryStore.getState().refreshAll();
-          toast.success(`Indexed ${e.payload.toLocaleString()} tracks`);
+          if (e.payload > 0) {
+            toast.success(`Indexed ${e.payload.toLocaleString()} tracks`);
+          }
         }),
       );
     };
@@ -168,12 +260,28 @@ export function App() {
       <EqDrawer />
       <SignalPathSpectrogramDrawer />
       <LyricsQueueDrawer />
+      <TagEditorDrawer />
 
       {/* cmdk Command Palette (Ctrl+K) */}
       <CommandPalette />
 
       {/* About Modal */}
       <AboutModal />
+
+      {/* Native Drag-and-Drop Overlay */}
+      {draggingFiles && (
+        <div className="pointer-events-none fixed inset-0 z-[110] flex items-center justify-center bg-[#0A0B0D]/80 backdrop-blur-sm">
+          <div className="flex flex-col items-center gap-3 rounded-2xl border border-[#818CF8]/60 bg-[#111317]/95 px-10 py-8 shadow-2xl">
+            <UploadCloud className="h-9 w-9 text-[#818CF8]" strokeWidth={1.5} />
+            <div className="text-[15px] font-medium text-[#F3F4F6]">
+              Drop audio files to play or folders to scan
+            </div>
+            <div className="text-xs text-[#8A8F98]">
+              FLAC · WAV · ALAC · AIFF · WV · DSF · DFF · ISO · CUE · MP3 · OGG · OPUS
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* sonner Toast Notifications */}
       <Toaster

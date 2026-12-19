@@ -119,6 +119,7 @@ impl SymphoniaDecoder {
             total_frames: effective_frames,
             bitrate_kbps,
             is_dop: false,
+            is_native_dsd: false,
             dsd_rate: None,
         };
 

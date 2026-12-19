@@ -84,6 +84,7 @@ function WordSweepLine({
   }
 
   const lift = variant !== "drawer";
+  const glowEnabled = variant === "immersive" || variant === "fullscreen";
 
   return (
     <span className="inline-flex flex-wrap gap-x-[0.26em] gap-y-1">
@@ -92,24 +93,90 @@ function WordSweepLine({
           0,
           Math.min(100, ((clockMs - w.startMs) / (w.endMs - w.startMs)) * 100),
         );
-        const singing = pct > 0 && pct < 100;
+        if (pct <= 0) {
+          return (
+            <span
+              key={`${i}-${w.startMs}`}
+              style={{
+                color: "rgba(138, 143, 152, 0.42)",
+                transform: "translateY(0)",
+              }}
+              className="inline-block will-change-transform transition-transform duration-100"
+            >
+              {w.text}
+            </span>
+          );
+        }
+        if (pct >= 100) {
+          return (
+            <span
+              key={`${i}-${w.startMs}`}
+              style={{
+                color: "#F3F4F6",
+                transform: "translateY(0)",
+              }}
+              className="inline-block will-change-transform transition-transform duration-100"
+            >
+              {w.text}
+            </span>
+          );
+        }
+
+        const fadeIn = Math.min(1, pct / 14);
+        const fadeOut = Math.min(1, (100 - pct) / 18);
+        const edgeStrength = fadeIn * fadeOut;
+
+        const feather = 12;
+        const lead = pct * (1 + feather / 100) - feather;
+        const trail = lead - 12;
+        const edgePos = lead + feather * 0.5;
+        const dimStart = lead + feather;
+
+        const rHot = Math.round(243 + (255 - 243) * edgeStrength);
+        const gHot = Math.round(244 + (255 - 244) * edgeStrength);
+        const bHot = Math.round(246 + (255 - 246) * edgeStrength);
+        const rTint = Math.round(243 + (199 - 243) * edgeStrength);
+        const gTint = Math.round(244 + (210 - 244) * edgeStrength);
+        const bTint = Math.round(246 + (254 - 246) * edgeStrength);
+
+        const baseStyle: React.CSSProperties = {
+          backgroundImage: `linear-gradient(90deg, #F3F4F6 ${trail.toFixed(2)}%, rgb(${rHot},${gHot},${bHot}) ${lead.toFixed(2)}%, rgb(${rTint},${gTint},${bTint}) ${(lead + 4.5).toFixed(2)}%, rgba(138, 143, 152, 0.42) ${dimStart.toFixed(2)}%)`,
+          WebkitBackgroundClip: "text",
+          backgroundClip: "text",
+          color: "transparent",
+        };
+
         return (
           <span
             key={`${i}-${w.startMs}`}
             style={{
-              backgroundImage: `linear-gradient(90deg, #F3F4F6 ${pct}%, rgba(138, 143, 152, 0.42) ${Math.min(100, pct + 8)}%)`,
-              WebkitBackgroundClip: "text",
-              backgroundClip: "text",
-              color: "transparent",
-              transform: lift && singing ? "translateY(-1px)" : "translateY(0)",
-              textShadow:
-                singing && variant === "fullscreen"
-                  ? "0 0 24px rgba(129, 140, 248, 0.4)"
-                  : undefined,
+              transform: lift ? "translateY(-1px)" : "translateY(0)",
             }}
-            className="inline-block will-change-transform transition-transform duration-100"
+            className="relative inline-block will-change-transform transition-transform duration-100"
           >
-            {w.text}
+            <span className="block" style={baseStyle}>
+              {w.text}
+            </span>
+            {glowEnabled && edgeStrength > 0.01 && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 block select-none will-change-[opacity]"
+                style={{
+                  backgroundImage: `linear-gradient(90deg, transparent ${(edgePos - 24).toFixed(2)}%, rgba(199, 210, 254, 0.85) ${(edgePos - 9).toFixed(2)}%, rgba(255, 255, 255, 1) ${edgePos.toFixed(2)}%, rgba(165, 180, 252, 0.75) ${(edgePos + 4).toFixed(2)}%, transparent ${(edgePos + 9).toFixed(2)}%)`,
+                  WebkitBackgroundClip: "text",
+                  backgroundClip: "text",
+                  color: "transparent",
+                  opacity: edgeStrength,
+                  mixBlendMode: "screen",
+                  filter:
+                    variant === "fullscreen"
+                      ? "drop-shadow(0 0 4px rgba(255, 255, 255, 1)) drop-shadow(0 0 12px rgba(255, 255, 255, 0.92)) drop-shadow(0 0 28px rgba(165, 180, 252, 1))"
+                      : "drop-shadow(0 0 3px rgba(255, 255, 255, 1)) drop-shadow(0 0 9px rgba(255, 255, 255, 0.85)) drop-shadow(0 0 20px rgba(165, 180, 252, 0.95))",
+                }}
+              >
+                {w.text}
+              </span>
+            )}
           </span>
         );
       })}
@@ -121,16 +188,21 @@ function WordSweepLine({
  * 60fps interpolated playback clock driven from `useProgressStore` (10 Hz)
  * + `performance.now()` while playing so word-by-word lyrics glide smoothly.
  */
-function useSmoothClockMs(enabled: boolean): number {
+function useSmoothClockMs(enabled: boolean, trackId: number | null): number {
   const rawPos = useProgressStore((s) => s.positionMs);
   const playing = usePlayerStore((s) => s.state === "Playing");
   const anchorRef = useRef({ pos: rawPos, ts: performance.now() });
   const [clockMs, setClockMs] = useState(rawPos);
 
   useEffect(() => {
+    anchorRef.current = { pos: 0, ts: performance.now() };
+    setClockMs(0);
+  }, [trackId]);
+
+  useEffect(() => {
     anchorRef.current = { pos: rawPos, ts: performance.now() };
     setClockMs(rawPos);
-  }, [rawPos]);
+  }, [rawPos, trackId]);
 
   useEffect(() => {
     if (!enabled || !playing) return;
@@ -161,7 +233,7 @@ export function SyncedLyricsPanel({
   const seek = usePlayerStore((s) => s.seek);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const activeRef = useRef<HTMLButtonElement | null>(null);
-  const clockMs = useSmoothClockMs(Boolean(lyrics?.synced));
+  const clockMs = useSmoothClockMs(Boolean(lyrics?.synced), trackId);
 
   useEffect(() => {
     if (preloadedLyrics !== undefined) return;
@@ -169,8 +241,24 @@ export function SyncedLyricsPanel({
       setFetchedLyrics(null);
       return;
     }
-    void api.getLyrics(trackId).then(setFetchedLyrics).catch(() => setFetchedLyrics(null));
+    let cancelled = false;
+    setFetchedLyrics(null);
+    void api
+      .getLyrics(trackId)
+      .then((res) => {
+        if (!cancelled) setFetchedLyrics(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedLyrics(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [trackId, preloadedLyrics]);
+
+  useEffect(() => {
+    containerRef.current?.scrollTo({ top: 0, behavior: "auto" });
+  }, [trackId]);
 
   const activeIdx =
     lyrics?.synced

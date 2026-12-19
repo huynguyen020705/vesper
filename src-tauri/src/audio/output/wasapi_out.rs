@@ -22,12 +22,14 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
 };
 
-use crate::audio::output::{AudioDeviceInfo, NegotiatedFormat, StreamExitReason};
+use crate::audio::output::{
+    endpoint_volume, AudioDeviceBackend, AudioDeviceInfo, NegotiatedFormat, StreamExitReason,
+};
 use crate::audio::types::{AudioError, OutputMode, StreamFormatDescriptor};
 
-/// Standard audiophile sample rates probed against each endpoint for Exclusive mode.
+/// Standard audiophile sample rates probed against each endpoint for Exclusive mode (up to 768 kHz).
 pub const STANDARD_PROBE_RATES: &[u32] = &[
-    44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+    44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000, 705_600, 768_000,
 ];
 
 /// Fixed session GUID identifying Vesper in the Windows Volume Mixer.
@@ -119,6 +121,7 @@ pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>, AudioError> {
         let is_default = default_id.as_deref() == Some(id.as_str());
 
         let (mix_rate, mix_channels, supported_exclusive_rates) = probe_device_capabilities(&device);
+        let supports_hardware_volume = endpoint_volume::probe_hardware_volume_support(Some(&id));
 
         devices.push(AudioDeviceInfo {
             id,
@@ -128,6 +131,9 @@ pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>, AudioError> {
             supported_exclusive_rates,
             mix_rate,
             mix_channels,
+            backend: AudioDeviceBackend::Wasapi,
+            supports_native_dsd: false,
+            supports_hardware_volume,
         });
     }
 
@@ -329,6 +335,7 @@ pub fn wave_format_to_descriptor(fmt: &WaveFormat, is_dop: bool) -> StreamFormat
         valid_bits_per_sample,
         is_float,
         is_dop,
+        is_native_dsd: false,
     }
 }
 
@@ -370,6 +377,11 @@ pub fn run_wasapi_render_loop(
             autoconvert: true,
             buffer_duration_hns: target_hns,
         },
+        OutputMode::Asio => {
+            return StreamExitReason::Error(
+                "ASIO mode must be routed to asio_out::run_asio_render_loop".to_owned(),
+            );
+        }
     };
 
     // Retry briefly on transient AUDCLNT_E_DEVICE_IN_USE (0x8889000A) during hot switches.

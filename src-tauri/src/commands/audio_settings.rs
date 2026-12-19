@@ -1,10 +1,11 @@
 //! Audio output device, WASAPI Exclusive, buffer, DSD, and upscaling IPC commands.
 
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::audio::output::AudioDeviceInfo;
+use crate::audio::output::{endpoint_volume, AudioDeviceInfo};
 use crate::audio::types::{
-    AudioConfig, DitherMode, DsdMode, FilterPhase, FilterRollOff, OutputMode, UpsamplingMode,
+    AudioConfig, ClipTelemetry, DitherMode, DsdMode, FilterPhase, FilterRollOff, MemoryPlayConfig,
+    OutputMode, UpsamplingMode, VolumeMode,
 };
 use crate::audio::SignalPath;
 use crate::state::AppState;
@@ -30,7 +31,13 @@ pub fn set_output_device(
     device_id: Option<String>,
 ) -> Result<AudioConfig, String> {
     let mut cfg = state.engine.config();
-    cfg.device_id = device_id;
+    if let Some(ref id) = device_id
+        && id.starts_with("asio:")
+    {
+        cfg.asio_device_id = Some(id.clone());
+    } else {
+        cfg.device_id = device_id;
+    }
     state
         .engine
         .update_config(cfg.clone())
@@ -87,14 +94,133 @@ pub fn set_upsampling(
     dither: DitherMode,
 ) -> Result<AudioConfig, String> {
     let mut cfg = state.engine.config();
+    let enabling_upsampling =
+        cfg.dsp.upsampling == UpsamplingMode::Off && upsampling != UpsamplingMode::Off;
     cfg.dsp.upsampling = upsampling;
     cfg.dsp.filter_phase = filter_phase;
     cfg.dsp.filter_roll_off = filter_roll_off;
     cfg.dsp.dither = dither;
+    // Smart ISP headroom default when turning on upsampling from 0 dB.
+    if enabling_upsampling && !cfg.dsp.hard_bypass && cfg.dsp.headroom_db.abs() < 1e-6 {
+        cfg.dsp.headroom_db = -3.0;
+    }
     state
         .engine
         .update_config(cfg.clone())
         .map_err(|e| e.to_string())?;
     state.save_config();
     Ok(cfg)
+}
+
+#[tauri::command]
+pub fn open_asio_control_panel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<(), String> {
+    let hwnd = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+    state
+        .engine
+        .open_asio_panel(device_id.as_deref(), hwnd)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_memory_play(
+    state: State<'_, AppState>,
+    memory_play: MemoryPlayConfig,
+) -> Result<AudioConfig, String> {
+    let mut cfg = state.engine.config();
+    let clamped_budget = match memory_play.max_budget_mb {
+        0..=512 => 512,
+        513..=1024 => 1024,
+        _ => 2048,
+    };
+    cfg.memory_play = MemoryPlayConfig {
+        enabled: memory_play.enabled,
+        max_budget_mb: clamped_budget,
+    };
+    state
+        .engine
+        .update_config(cfg.clone())
+        .map_err(|e| e.to_string())?;
+    state.save_config();
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn set_volume_mode(
+    state: State<'_, AppState>,
+    mode: VolumeMode,
+) -> Result<AudioConfig, String> {
+    let mut cfg = state.engine.config();
+    cfg.volume_mode = mode;
+    if mode == VolumeMode::HardwareEndpoint
+        && let Ok(hw_vol) = endpoint_volume::get_endpoint_volume(cfg.device_id.as_deref())
+    {
+        cfg.exclusive_volume_linear = hw_vol;
+    } else if mode == VolumeMode::FixedFullScale {
+        cfg.exclusive_volume_linear = 1.0;
+    }
+    state
+        .engine
+        .update_config(cfg.clone())
+        .map_err(|e| e.to_string())?;
+    state.save_config();
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn set_exclusive_volume(
+    state: State<'_, AppState>,
+    volume_linear: f32,
+) -> Result<AudioConfig, String> {
+    let clamped = volume_linear.clamp(0.0, 1.0);
+    let mut cfg = state.engine.config();
+    match cfg.volume_mode {
+        VolumeMode::FixedFullScale => Ok(cfg),
+        VolumeMode::HardwareEndpoint => {
+            endpoint_volume::set_endpoint_volume(cfg.device_id.as_deref(), clamped)
+                .map_err(|e| e.to_string())?;
+            cfg.exclusive_volume_linear = clamped;
+            state.engine.set_exclusive_volume_live(clamped);
+            state.save_config();
+            Ok(cfg)
+        }
+        VolumeMode::Software64BitDithered => {
+            let prev_atten = cfg.exclusive_volume_linear < 0.9999;
+            let next_atten = clamped < 0.9999;
+            cfg.exclusive_volume_linear = clamped;
+            state.engine.set_exclusive_volume_live(clamped);
+            if prev_atten != next_atten {
+                state
+                    .engine
+                    .update_config(cfg.clone())
+                    .map_err(|e| e.to_string())?;
+            }
+            state.save_config();
+            Ok(cfg)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_clip_telemetry(state: State<'_, AppState>) -> ClipTelemetry {
+    state.engine.clip_telemetry()
+}
+
+#[tauri::command]
+pub fn reset_clip_counter(app: AppHandle, state: State<'_, AppState>) -> ClipTelemetry {
+    let t = state.engine.reset_clip_counter();
+    let _ = app.emit("audio://clip-telemetry", t);
+    t
+}
+
+#[tauri::command]
+pub fn open_external_paths(app: AppHandle, paths: Vec<String>) -> Result<usize, String> {
+    crate::platform::open_paths::handle_external_paths(&app, &paths)
 }

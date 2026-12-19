@@ -1,8 +1,13 @@
-//! Local music library indexing, SQLite storage, file watching, and lyrics parsing.
+//! Local music library indexing, SQLite storage, EBU R128/DR analysis,
+//! tag editing, M3U8 playlists, on-demand `.lrc` saving, and file watching.
 
+pub mod analysis_worker;
 pub mod db;
 pub mod lyrics;
+pub mod lyrics_fetcher;
+pub mod m3u;
 pub mod scanner;
+pub mod tag_editor;
 pub mod watcher;
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +27,9 @@ pub enum LibraryError {
 
     #[error("watcher error: {0}")]
     Watcher(String),
+
+    #[error("network error: {0}")]
+    Network(String),
 }
 
 /// Complete track metadata record returned to the frontend.
@@ -34,6 +42,8 @@ pub struct TrackRecord {
     pub artist: String,
     pub album_artist: String,
     pub album: String,
+    #[serde(default)]
+    pub composer: Option<String>,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
     pub year: Option<u32>,
@@ -51,9 +61,33 @@ pub struct TrackRecord {
     pub replay_gain_track_db: Option<f64>,
     pub replay_gain_album_db: Option<f64>,
     pub replay_gain_peak: Option<f64>,
+    #[serde(default)]
+    pub true_peak_dbtp: Option<f64>,
+    #[serde(default)]
+    pub dr_score: Option<u8>,
+    #[serde(default)]
+    pub album_dr_score: Option<u8>,
+    #[serde(default)]
+    pub canonical_album_key: Option<String>,
+    #[serde(default)]
+    pub edition_label: Option<String>,
+    #[serde(default)]
+    pub play_count: u32,
+    #[serde(default)]
+    pub last_played_at: Option<i64>,
+    #[serde(default)]
+    pub booklet_path: Option<String>,
+    #[serde(default)]
+    pub iso_area: Option<String>,
+    #[serde(default)]
+    pub iso_track_index: Option<u32>,
+    #[serde(default)]
+    pub iso_start_lsn: Option<u32>,
+    #[serde(default)]
+    pub iso_end_lsn: Option<u32>,
 }
 
-/// Aggregated album summary card.
+/// Aggregated album summary card (with multi-version edition & DR metadata).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumSummary {
@@ -66,6 +100,16 @@ pub struct AlbumSummary {
     pub max_sample_rate: u32,
     pub max_bit_depth: u16,
     pub primary_codec: String,
+    #[serde(default)]
+    pub canonical_album_key: Option<String>,
+    #[serde(default)]
+    pub edition_label: Option<String>,
+    #[serde(default)]
+    pub album_dr_score: Option<u8>,
+    #[serde(default)]
+    pub booklet_path: Option<String>,
+    #[serde(default)]
+    pub edition_count: u32,
 }
 
 /// Aggregated artist summary row.
@@ -85,6 +129,141 @@ pub struct PlaylistSummary {
     pub id: i64,
     pub name: String,
     pub track_count: u32,
+}
+
+/// Saved Focus Filter smart playlist definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartPlaylist {
+    pub id: i64,
+    pub name: String,
+    pub rules_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Composable audiophile Focus Filter criteria stored as JSON in Smart Playlists.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusFilter {
+    #[serde(default)]
+    pub codecs: Vec<String>,
+    #[serde(default)]
+    pub min_bit_depth: Option<u16>,
+    #[serde(default)]
+    pub max_bit_depth: Option<u16>,
+    #[serde(default)]
+    pub min_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub max_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub min_dr: Option<u8>,
+    #[serde(default)]
+    pub max_dr: Option<u8>,
+    #[serde(default)]
+    pub min_year: Option<u32>,
+    #[serde(default)]
+    pub max_year: Option<u32>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub only_favorites: bool,
+    #[serde(default)]
+    pub only_hires: bool,
+    #[serde(default)]
+    pub only_dsd: bool,
+    #[serde(default)]
+    pub min_play_count: Option<u32>,
+}
+
+/// Local playback history entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayHistoryEntry {
+    pub id: i64,
+    pub track_id: i64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub codec: String,
+    pub played_at: i64,
+    pub duration_played_ms: u64,
+}
+
+/// Aggregated listening duration per codec.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodecListeningStat {
+    pub codec: String,
+    pub plays: u32,
+    pub total_ms: u64,
+}
+
+/// 100% local listening statistics summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningStats {
+    pub total_plays: u32,
+    pub total_duration_ms: u64,
+    pub top_artists: Vec<(String, u32)>,
+    pub top_albums: Vec<(String, String, u32)>,
+    pub by_codec: Vec<CodecListeningStat>,
+}
+
+/// Payload for editing track tags & embedded front cover art via `lofty`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagEditPayload {
+    pub title: String,
+    pub artist: String,
+    pub album_artist: String,
+    pub album: String,
+    #[serde(default)]
+    pub composer: Option<String>,
+    #[serde(default)]
+    pub year: Option<u32>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub track_number: Option<u32>,
+    #[serde(default)]
+    pub disc_number: Option<u32>,
+    #[serde(default)]
+    pub embedded_lyrics: Option<String>,
+    /// Optional path to a new front-cover image file to embed into the audio file.
+    #[serde(default)]
+    pub cover_image_path: Option<String>,
+    #[serde(default)]
+    pub remove_cover: bool,
+}
+
+/// Result of importing a `.m3u` / `.m3u8` playlist file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct M3uImportResult {
+    pub playlist: PlaylistSummary,
+    pub matched: usize,
+    pub missing: usize,
+}
+
+/// Result of a manual on-demand lyrics fetch from LRCLIB.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchedLyricsResult {
+    pub synced: bool,
+    pub lrc_content: String,
+    pub saved_path: Option<String>,
+}
+
+/// Result of an opt-in GitHub Releases update check.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub notes: String,
 }
 
 /// Node in the filesystem folder browser.
@@ -132,4 +311,14 @@ pub struct ScanProgress {
     pub scanned: usize,
     pub total: usize,
     pub current_file: String,
+}
+
+/// Progress snapshot emitted by the background EBU R128 + DR Meter worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisProgress {
+    pub analyzed: usize,
+    pub total: usize,
+    pub current_title: String,
+    pub running: bool,
 }
