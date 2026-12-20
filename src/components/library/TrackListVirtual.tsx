@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
@@ -13,6 +13,7 @@ import {
   Plus,
 } from "lucide-react";
 import { toast } from "sonner";
+import { getSavedScroll, saveScroll } from "@/lib/scrollMemory";
 import { api } from "@/lib/tauri";
 import { formatDurationMs, formatTrackBadge, isHiRes } from "@/lib/format";
 import type { TrackRecord } from "@/lib/types";
@@ -37,6 +38,7 @@ interface TrackListVirtualProps {
   showTrackNumber?: boolean;
   enableAlphabetRail?: boolean;
   alphabetKey?: (track: TrackRecord) => string;
+  scrollKey?: string;
 }
 
 const ROW_HEIGHT = 44;
@@ -47,6 +49,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
   showTrackNumber = true,
   enableAlphabetRail = false,
   alphabetKey,
+  scrollKey,
 }: TrackListVirtualProps) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const currentTrackId = usePlayerStore((s) => s.currentTrack?.id ?? null);
@@ -67,6 +70,15 @@ export const TrackListVirtual = memo(function TrackListVirtual({
     estimateSize: () => ROW_HEIGHT,
     overscan: 14,
   });
+
+  useLayoutEffect(() => {
+    if (!scrollKey || !parentRef.current) return;
+    const top = getSavedScroll(scrollKey);
+    parentRef.current.scrollTop = top;
+    if (top > 0) {
+      virtualizer.scrollToOffset(top);
+    }
+  }, [scrollKey, tracks.length, virtualizer]);
 
   const { visible: railVisible, triggerScroll, setHovering } =
     useScrollRailVisibility();
@@ -131,6 +143,9 @@ export const TrackListVirtual = memo(function TrackListVirtual({
           ref={parentRef}
           onScroll={() => {
             if (enableAlphabetRail) triggerScroll();
+            if (scrollKey && parentRef.current) {
+              saveScroll(scrollKey, parentRef.current.scrollTop);
+            }
           }}
           className="flex-1 overflow-y-auto pb-28"
         >

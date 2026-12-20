@@ -13,7 +13,7 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [What's New](#whats-new-in-v045) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Download](#download--installation) · [What's New](#whats-new-in-v046) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
 
 </div>
 
@@ -27,15 +27,24 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 
 ---
 
-## What's New in v0.4.5
+## What's New in v0.4.6
+
+Library browsing polish and smart album grouping:
+
+- **Menu Persistence & Scroll Position Restoration:** Remembers the active sidebar menu and track sort across restarts, restores exact scroll offsets before paint (`useLayoutEffect`) when returning from Album, Artist, Folder, or Playlist detail views (zero React re-renders while scrolling), and supports `Esc` + Mouse Back button navigation.
+- **Unified Split-Album Grouping:** Groups tracks sharing the same Unicode-normalized album title via Union-Find across featured/collaborating artist tokens (e.g., `Wren Evans` + `Wren Evans; itsnk`), shared content-hashed cover art, or dedicated album subfolders — merging split albums immediately on existing SQLite libraries without rescanning while keeping unrelated same-title albums and `Unknown Album` separate.
+
+---
+
+## Previous Releases
+
+### Earlier in v0.4.5
 
 Layout polish release:
 
 - **Symmetric Floating Player Bar Margins:** Positions the floating `PlayerBar` wrapper across `left-[224px] right-0 px-4` (instead of `inset-x-0 pl-[224px] px-4`, where `px-4` overrode `pl-[224px]`), giving equal `16 px` left and right margins from the sidebar and window edge across all viewport widths.
 
 ---
-
-## Previous Releases
 
 ### Earlier in v0.4.4
 
@@ -190,9 +199,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.5_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.5_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.5_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.6_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.6_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.6_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.

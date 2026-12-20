@@ -101,11 +101,39 @@ export function registerVesperShortcuts(): () => void {
           ui.openDrawer(null);
         } else if (ui.nowPlayingOpen) {
           ui.setNowPlayingOpen(false);
+        } else if (
+          ui.selectedAlbum !== null ||
+          ui.selectedArtist !== null ||
+          ui.selectedFolder !== null ||
+          ui.selectedPlaylistId !== null ||
+          ui.selectedSmartPlaylistId !== null
+        ) {
+          ui.goBack();
         }
         break;
     }
   };
 
+  const onMouseUp = (e: MouseEvent) => {
+    if (e.button !== 3) return;
+    const ui = useUiStore.getState();
+    if (ui.cmdkOpen || ui.activeDrawer !== null || ui.nowPlayingOpen) return;
+    if (
+      ui.selectedAlbum !== null ||
+      ui.selectedArtist !== null ||
+      ui.selectedFolder !== null ||
+      ui.selectedPlaylistId !== null ||
+      ui.selectedSmartPlaylistId !== null
+    ) {
+      e.preventDefault();
+      ui.goBack();
+    }
+  };
+
   window.addEventListener("keydown", onKeyDown);
-  return () => window.removeEventListener("keydown", onKeyDown);
+  window.addEventListener("mouseup", onMouseUp);
+  return () => {
+    window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("mouseup", onMouseUp);
+  };
 }

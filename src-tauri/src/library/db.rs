@@ -1,7 +1,8 @@
 //! SQLite music library index (`rusqlite`, WAL mode) with versioned atomic migrations
 //! (`v0/v1 → v2 → v3`) and automatic pre-migration backups.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -276,44 +277,119 @@ impl LibraryDb {
         album: &str,
         album_artist: &str,
     ) -> Result<Vec<TrackRecord>, LibraryError> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(&format!(
-            "{TRACK_SELECT} WHERE album = ?1 AND album_artist = ?2 ORDER BY disc_number, track_number, title COLLATE NOCASE"
-        ))?;
-        let rows = stmt.query_map(params![album, album_artist], map_track_row)?;
-        collect_rows(rows)
+        let watched_roots = self.normalized_watched_roots()?;
+        let norm_target_album = album.trim().to_lowercase();
+        let norm_target_artist = album_artist.trim().to_lowercase();
+
+        let all_matching: Vec<TrackRecord> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(TRACK_SELECT)?;
+            let rows = stmt.query_map([], map_track_row)?;
+            let all = collect_rows(rows)?;
+            all.into_iter()
+                .filter(|t| t.album.trim().to_lowercase() == norm_target_album)
+                .collect()
+        };
+
+        if all_matching.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let light_rows: Vec<AlbumGroupRow> = all_matching
+            .iter()
+            .map(|t| AlbumGroupRow {
+                path: t.path.clone(),
+                album: t.album.clone(),
+                album_artist: t.album_artist.clone(),
+                year: t.year,
+                cover_path: t.cover_path.clone(),
+                duration_ms: t.duration_ms,
+                sample_rate: t.sample_rate,
+                bit_depth: t.bit_depth,
+                codec: t.codec.clone(),
+                canonical_album_key: t.canonical_album_key.clone(),
+                edition_label: t.edition_label.clone(),
+                album_dr_score: t.album_dr_score,
+                booklet_path: t.booklet_path.clone(),
+            })
+            .collect();
+
+        let components = group_album_components(&light_rows, &watched_roots);
+        let chosen = components
+            .iter()
+            .find(|comp| {
+                let display = resolve_display_album_artist(&light_rows, comp);
+                display.trim().to_lowercase() == norm_target_artist
+            })
+            .or_else(|| {
+                components.iter().find(|comp| {
+                    comp.iter()
+                        .any(|&idx| all_matching[idx].album_artist.trim().to_lowercase() == norm_target_artist)
+                })
+            });
+
+        let Some(comp_indices) = chosen else {
+            return Ok(Vec::new());
+        };
+
+        let mut tracks: Vec<TrackRecord> = comp_indices
+            .iter()
+            .map(|&idx| all_matching[idx].clone())
+            .collect();
+        tracks.sort_by(|a, b| {
+            a.disc_number
+                .cmp(&b.disc_number)
+                .then_with(|| a.track_number.cmp(&b.track_number))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        Ok(tracks)
     }
 
     pub fn get_albums(&self) -> Result<Vec<AlbumSummary>, LibraryError> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT
-                album, album_artist, MAX(year), MAX(cover_path),
-                COUNT(*), SUM(duration_ms), MAX(sample_rate), MAX(bit_depth), MAX(codec),
-                MAX(canonical_album_key), MAX(edition_label), MAX(album_dr_score), MAX(booklet_path)
-             FROM tracks
-             GROUP BY album_artist, album
-             ORDER BY album_artist COLLATE NOCASE, year, album COLLATE NOCASE",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(AlbumSummary {
-                album: r.get(0)?,
-                album_artist: r.get(1)?,
-                year: r.get(2)?,
-                cover_path: r.get(3)?,
-                track_count: r.get::<_, i64>(4)? as u32,
-                total_duration_ms: r.get::<_, i64>(5)? as u64,
-                max_sample_rate: r.get::<_, i64>(6)? as u32,
-                max_bit_depth: r.get::<_, i64>(7)? as u16,
-                primary_codec: r.get(8)?,
-                canonical_album_key: r.get(9)?,
-                edition_label: r.get(10)?,
-                album_dr_score: r.get::<_, Option<i64>>(11)?.map(|v| v as u8),
-                booklet_path: r.get(12)?,
-                edition_count: 1,
-            })
-        })?;
-        let mut albums = collect_rows(rows)?;
+        let watched_roots = self.normalized_watched_roots()?;
+        let rows: Vec<AlbumGroupRow> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT
+                    path, album, album_artist, year, cover_path, duration_ms,
+                    sample_rate, bit_depth, codec, canonical_album_key,
+                    edition_label, album_dr_score, booklet_path
+                 FROM tracks",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok(AlbumGroupRow {
+                    path: r.get(0)?,
+                    album: r.get(1)?,
+                    album_artist: r.get(2)?,
+                    year: r.get(3)?,
+                    cover_path: r.get(4)?,
+                    duration_ms: r.get::<_, i64>(5)? as u64,
+                    sample_rate: r.get::<_, i64>(6)? as u32,
+                    bit_depth: r.get::<_, i64>(7)? as u16,
+                    codec: r.get(8)?,
+                    canonical_album_key: r.get(9)?,
+                    edition_label: r.get(10)?,
+                    album_dr_score: r.get::<_, Option<i64>>(11)?.map(|v| v as u8),
+                    booklet_path: r.get(12)?,
+                })
+            })?;
+            collect_rows(mapped)?
+        };
+
+        let components = group_album_components(&rows, &watched_roots);
+        let mut albums: Vec<AlbumSummary> = components
+            .iter()
+            .map(|comp| summarize_album_component(&rows, comp))
+            .collect();
+
+        albums.sort_by(|a, b| {
+            a.album_artist
+                .to_lowercase()
+                .cmp(&b.album_artist.to_lowercase())
+                .then_with(|| a.year.cmp(&b.year))
+                .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
+        });
+
         let mut key_counts: BTreeMap<String, u32> = BTreeMap::new();
         for a in &albums {
             if let Some(ref k) = a.canonical_album_key {
@@ -330,41 +406,30 @@ impl LibraryDb {
 
     /// Returns all editions sharing the same `canonical_album_key` for multi-version switching.
     pub fn get_album_editions(&self, canonical_key: &str) -> Result<Vec<AlbumSummary>, LibraryError> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT
-                album, album_artist, MAX(year), MAX(cover_path),
-                COUNT(*), SUM(duration_ms), MAX(sample_rate), MAX(bit_depth), MAX(codec),
-                MAX(canonical_album_key), MAX(edition_label), MAX(album_dr_score), MAX(booklet_path)
-             FROM tracks
-             WHERE canonical_album_key = ?1
-             GROUP BY album_artist, album
-             ORDER BY max(sample_rate) DESC, album COLLATE NOCASE",
-        )?;
-        let rows = stmt.query_map(params![canonical_key], |r| {
-            Ok(AlbumSummary {
-                album: r.get(0)?,
-                album_artist: r.get(1)?,
-                year: r.get(2)?,
-                cover_path: r.get(3)?,
-                track_count: r.get::<_, i64>(4)? as u32,
-                total_duration_ms: r.get::<_, i64>(5)? as u64,
-                max_sample_rate: r.get::<_, i64>(6)? as u32,
-                max_bit_depth: r.get::<_, i64>(7)? as u16,
-                primary_codec: r.get(8)?,
-                canonical_album_key: r.get(9)?,
-                edition_label: r.get(10)?,
-                album_dr_score: r.get::<_, Option<i64>>(11)?.map(|v| v as u8),
-                booklet_path: r.get(12)?,
-                edition_count: 1,
-            })
-        })?;
-        let mut out = collect_rows(rows)?;
+        let mut out: Vec<AlbumSummary> = self
+            .get_albums()?
+            .into_iter()
+            .filter(|a| a.canonical_album_key.as_deref() == Some(canonical_key))
+            .collect();
+        out.sort_by(|a, b| {
+            Reverse(a.max_sample_rate)
+                .cmp(&Reverse(b.max_sample_rate))
+                .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
+        });
         let cnt = out.len() as u32;
         for a in &mut out {
             a.edition_count = cnt;
         }
         Ok(out)
+    }
+
+    fn normalized_watched_roots(&self) -> Result<Vec<String>, LibraryError> {
+        let raw = self.get_watched_folders()?;
+        Ok(raw
+            .into_iter()
+            .map(|p| normalize_dir_key(&p))
+            .filter(|s| !s.is_empty())
+            .collect())
     }
 
     pub fn get_artists(&self) -> Result<Vec<ArtistSummary>, LibraryError> {
@@ -1257,3 +1322,539 @@ const MIGRATE_V2_TO_V3_SQL: &str = "
 
     PRAGMA user_version = 3;
 ";
+
+struct AlbumGroupRow {
+    path: String,
+    album: String,
+    album_artist: String,
+    year: Option<u32>,
+    cover_path: Option<String>,
+    duration_ms: u64,
+    sample_rate: u32,
+    bit_depth: u16,
+    codec: String,
+    canonical_album_key: Option<String>,
+    edition_label: Option<String>,
+    album_dr_score: Option<u8>,
+    booklet_path: Option<String>,
+}
+
+struct DisjointSet {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+}
+
+impl DisjointSet {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        if self.rank[ra] < self.rank[rb] {
+            self.parent[ra] = rb;
+        } else if self.rank[ra] > self.rank[rb] {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[rb] = ra;
+            self.rank[ra] += 1;
+        }
+    }
+}
+
+fn normalize_dir_key(path: &str) -> String {
+    path.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn non_root_parent_dir(path: &str, watched_roots_lower: &[String]) -> Option<String> {
+    let parent = Path::new(path).parent()?;
+    let norm = normalize_dir_key(&parent.to_string_lossy());
+    if norm.is_empty() || watched_roots_lower.iter().any(|r| r == &norm) {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Splits multi-artist / featured-artist tags (e.g. `"Wren Evans; itsnk"`,
+/// `"Artist A feat. Artist B"`) into `(lowercase_key, original_trimmed)` tokens.
+fn extract_artist_tokens(raw: &str) -> Vec<(String, String)> {
+    const DELIMS: &[&str] = &[
+        " featuring ",
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " with ",
+        " vs. ",
+        " vs ",
+        " / ",
+        " & ",
+        " + ",
+        " × ",
+        " x ",
+        ";",
+        ",",
+    ];
+    let mut parts = vec![raw.trim().to_owned()];
+    for delim in DELIMS {
+        let mut next = Vec::with_capacity(parts.len());
+        for part in parts {
+            let lower = part.to_lowercase();
+            if !lower.contains(delim) {
+                next.push(part);
+                continue;
+            }
+            let mut cursor = 0usize;
+            while let Some(rel) = lower[cursor..].find(delim) {
+                let abs = cursor + rel;
+                next.push(part[cursor..abs].to_owned());
+                cursor = abs + delim.len();
+            }
+            next.push(part[cursor..].to_owned());
+        }
+        parts = next;
+    }
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in parts {
+        let cleaned = part
+            .trim()
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']'))
+            .trim();
+        let key = cleaned.to_lowercase();
+        if key.is_empty() || key == "various artists" || key == "unknown artist" {
+            continue;
+        }
+        if seen.insert(key.clone()) {
+            out.push((key, cleaned.to_owned()));
+        }
+    }
+    out
+}
+
+/// Groups track rows into logical albums using Union-Find so albums split by
+/// per-track featured artists (e.g. `"Wren Evans"` vs `"Wren Evans; itsnk"`),
+/// shared content-hashed cover art, or dedicated album subfolder merge cleanly
+/// while keeping unrelated same-title albums and `"Unknown Album"` separate.
+fn group_album_components(rows: &[AlbumGroupRow], watched_roots_lower: &[String]) -> Vec<Vec<usize>> {
+    let mut by_album: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let norm_album = row.album.trim().to_lowercase();
+        by_album.entry(norm_album).or_default().push(idx);
+    }
+
+    let mut components = Vec::new();
+    for (norm_album, indices) in by_album {
+        let is_unknown = norm_album.is_empty() || norm_album == "unknown album";
+        let mut bucket_map: HashMap<(String, Option<String>, Option<String>), usize> =
+            HashMap::new();
+        let mut bucket_rows: Vec<Vec<usize>> = Vec::new();
+        let mut bucket_artists: Vec<String> = Vec::new();
+        let mut bucket_covers: Vec<Option<String>> = Vec::new();
+        let mut bucket_dirs: Vec<Option<String>> = Vec::new();
+        let mut bucket_tokens: Vec<Vec<String>> = Vec::new();
+
+        for idx in indices {
+            let r = &rows[idx];
+            let norm_artist = r.album_artist.trim().to_lowercase();
+            let norm_cover = r
+                .cover_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.replace('/', "\\").to_lowercase());
+            let norm_dir = non_root_parent_dir(&r.path, watched_roots_lower);
+            let key = (norm_artist.clone(), norm_cover.clone(), norm_dir.clone());
+            if let Some(&b) = bucket_map.get(&key) {
+                bucket_rows[b].push(idx);
+            } else {
+                let b = bucket_rows.len();
+                bucket_map.insert(key, b);
+                let tokens = extract_artist_tokens(&r.album_artist)
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect();
+                bucket_rows.push(vec![idx]);
+                bucket_artists.push(norm_artist);
+                bucket_covers.push(norm_cover);
+                bucket_dirs.push(norm_dir);
+                bucket_tokens.push(tokens);
+            }
+        }
+
+        let mut dsu = DisjointSet::new(bucket_rows.len());
+        let mut artist_owner: HashMap<&str, usize> = HashMap::new();
+        let mut token_owner: HashMap<&str, usize> = HashMap::new();
+        let mut cover_owner: HashMap<&str, usize> = HashMap::new();
+        let mut dir_owner: HashMap<&str, usize> = HashMap::new();
+
+        for b in 0..bucket_rows.len() {
+            if let Some(&first) = artist_owner.get(bucket_artists[b].as_str()) {
+                dsu.union(first, b);
+            } else {
+                artist_owner.insert(bucket_artists[b].as_str(), b);
+            }
+
+            if !is_unknown {
+                for tok in &bucket_tokens[b] {
+                    if let Some(&first) = token_owner.get(tok.as_str()) {
+                        dsu.union(first, b);
+                    } else {
+                        token_owner.insert(tok.as_str(), b);
+                    }
+                }
+                if let Some(ref cover) = bucket_covers[b] {
+                    if let Some(&first) = cover_owner.get(cover.as_str()) {
+                        dsu.union(first, b);
+                    } else {
+                        cover_owner.insert(cover.as_str(), b);
+                    }
+                }
+                if let Some(ref dir) = bucket_dirs[b] {
+                    if let Some(&first) = dir_owner.get(dir.as_str()) {
+                        dsu.union(first, b);
+                    } else {
+                        dir_owner.insert(dir.as_str(), b);
+                    }
+                }
+            }
+        }
+
+        let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (b, row_list) in bucket_rows.into_iter().enumerate() {
+            let root = dsu.find(b);
+            grouped.entry(root).or_default().extend(row_list);
+        }
+        components.extend(grouped.into_values());
+    }
+    components
+}
+
+fn most_frequent_string<'a>(iter: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut counts: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for s in iter {
+        *counts.entry(s).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .max_by(|(sa, ca), (sb, cb)| ca.cmp(cb).then_with(|| sb.cmp(sa)))
+        .map(|(s, _)| s.to_owned())
+}
+
+fn resolve_display_album_artist(rows: &[AlbumGroupRow], comp: &[usize]) -> String {
+    let norm_set: BTreeSet<String> = comp
+        .iter()
+        .map(|&i| rows[i].album_artist.trim().to_lowercase())
+        .collect();
+    if norm_set.len() == 1 {
+        return most_frequent_string(comp.iter().map(|&i| rows[i].album_artist.trim()))
+            .unwrap_or_else(|| "Unknown Artist".to_owned());
+    }
+    if norm_set.contains("various artists") {
+        return "Various Artists".to_owned();
+    }
+
+    let mut token_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut token_display: HashMap<String, String> = HashMap::new();
+    for &i in comp {
+        for (tok_key, tok_orig) in extract_artist_tokens(&rows[i].album_artist) {
+            *token_counts.entry(tok_key.clone()).or_insert(0) += 1;
+            token_display.entry(tok_key).or_insert(tok_orig);
+        }
+    }
+
+    if let Some((top_tok, top_count)) = token_counts
+        .into_iter()
+        .max_by(|(ka, ca), (kb, cb)| ca.cmp(cb).then_with(|| kb.cmp(ka)))
+        && top_count * 2 >= comp.len()
+    {
+        if let Some(exact_single) = most_frequent_string(
+            comp.iter()
+                .map(|&i| rows[i].album_artist.trim())
+                .filter(|s| s.to_lowercase() == top_tok),
+        ) {
+            return exact_single;
+        }
+        if let Some(orig) = token_display.get(&top_tok) {
+            return orig.clone();
+        }
+    }
+
+    "Various Artists".to_owned()
+}
+
+fn summarize_album_component(rows: &[AlbumGroupRow], comp: &[usize]) -> AlbumSummary {
+    let album = most_frequent_string(comp.iter().map(|&i| rows[i].album.trim()))
+        .unwrap_or_else(|| "Unknown Album".to_owned());
+    let album_artist = resolve_display_album_artist(rows, comp);
+    let norm_display_artist = album_artist.trim().to_lowercase();
+
+    let year = comp.iter().filter_map(|&i| rows[i].year).max();
+    let cover_path = comp
+        .iter()
+        .filter_map(|&i| rows[i].cover_path.as_deref())
+        .max()
+        .map(ToOwned::to_owned);
+    let total_duration_ms: u64 = comp.iter().map(|&i| rows[i].duration_ms).sum();
+    let max_sample_rate = comp.iter().map(|&i| rows[i].sample_rate).max().unwrap_or(44_100);
+    let max_bit_depth = comp.iter().map(|&i| rows[i].bit_depth).max().unwrap_or(16);
+    let primary_codec = comp
+        .iter()
+        .map(|&i| rows[i].codec.as_str())
+        .max()
+        .unwrap_or("FLAC")
+        .to_owned();
+    let edition_label = comp
+        .iter()
+        .filter_map(|&i| rows[i].edition_label.as_deref())
+        .max()
+        .map(ToOwned::to_owned);
+    let album_dr_score = comp.iter().filter_map(|&i| rows[i].album_dr_score).max();
+    let booklet_path = comp
+        .iter()
+        .filter_map(|&i| rows[i].booklet_path.as_deref())
+        .max()
+        .map(ToOwned::to_owned);
+
+    let canonical_album_key = comp
+        .iter()
+        .filter(|&&i| rows[i].album_artist.trim().to_lowercase() == norm_display_artist)
+        .filter_map(|&i| rows[i].canonical_album_key.as_deref())
+        .next()
+        .or_else(|| {
+            comp.iter()
+                .filter_map(|&i| rows[i].canonical_album_key.as_deref())
+                .next()
+        })
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| crate::library::scanner::canonical_album_key(&album_artist, &album));
+
+    AlbumSummary {
+        album,
+        album_artist,
+        year,
+        cover_path,
+        track_count: comp.len() as u32,
+        total_duration_ms,
+        max_sample_rate,
+        max_bit_depth,
+        primary_codec,
+        canonical_album_key: Some(canonical_album_key),
+        edition_label,
+        album_dr_score,
+        booklet_path,
+        edition_count: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_track(
+        path: &str,
+        title: &str,
+        artist: &str,
+        album_artist: &str,
+        album: &str,
+        track_number: u32,
+        cover_path: Option<&str>,
+    ) -> NewTrack {
+        NewTrack {
+            path: path.to_owned(),
+            cue_start_frame: None,
+            cue_end_frame: None,
+            iso_area: None,
+            iso_track_index: None,
+            iso_start_lsn: None,
+            iso_end_lsn: None,
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            album_artist: album_artist.to_owned(),
+            album: album.to_owned(),
+            composer: None,
+            track_number: Some(track_number),
+            disc_number: Some(1),
+            year: Some(2026),
+            genre: None,
+            codec: "FLAC".to_owned(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            channels: 2,
+            bitrate_kbps: None,
+            duration_ms: 180_000,
+            cover_path: cover_path.map(ToOwned::to_owned),
+            replay_gain_track_db: None,
+            replay_gain_album_db: None,
+            replay_gain_peak: None,
+            canonical_album_key: Some(crate::library::scanner::canonical_album_key(
+                album_artist,
+                album,
+            )),
+            edition_label: Some("FLAC 16/48".to_owned()),
+            booklet_path: None,
+            modified_secs: 0,
+        }
+    }
+
+    #[test]
+    fn merges_split_album_with_featured_artists_and_fetches_all_tracks() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open memory db");
+        db.add_watched_folder(r"D:\MusicFLAC").expect("add root");
+
+        let mut tracks = Vec::new();
+        for n in [1u32, 5, 7, 9] {
+            tracks.push(make_track(
+                &format!(r"D:\MusicFLAC\track_{n}.flac"),
+                &format!("Track {n}"),
+                "Wren Evans",
+                "Wren Evans",
+                "NỔ",
+                n,
+                Some(r"C:\Cache\covers\no_cover_a.jpg"),
+            ));
+        }
+        for n in [2u32, 3, 4, 6, 8, 10, 11, 12] {
+            tracks.push(make_track(
+                &format!(r"D:\MusicFLAC\track_{n}.flac"),
+                &format!("Track {n}"),
+                "Wren Evans; itsnk",
+                "Wren Evans; itsnk",
+                "NỔ",
+                n,
+                Some(r"C:\Cache\covers\no_cover_b.jpg"),
+            ));
+        }
+        db.upsert_tracks(&tracks).expect("insert split NỔ tracks");
+
+        let albums = db.get_albums().expect("get albums");
+        assert_eq!(albums.len(), 1, "split album NỔ must merge into one album");
+        assert_eq!(albums[0].album, "NỔ");
+        assert_eq!(albums[0].album_artist, "Wren Evans");
+        assert_eq!(albums[0].track_count, 12);
+
+        let fetched = db.get_album_tracks("NỔ", "Wren Evans").expect("get album tracks");
+        assert_eq!(fetched.len(), 12);
+        let nums: Vec<Option<u32>> = fetched.iter().map(|t| t.track_number).collect();
+        let expected: Vec<Option<u32>> = (1..=12).map(Some).collect();
+        assert_eq!(nums, expected);
+        assert_eq!(fetched[0].artist, "Wren Evans");
+        assert_eq!(fetched[1].artist, "Wren Evans; itsnk");
+    }
+
+    #[test]
+    fn merges_compilation_by_cover_or_subfolder_and_keeps_unrelated_albums_separate() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open memory db");
+        db.add_watched_folder(r"D:\MusicFLAC").expect("add root");
+
+        let tracks = vec![
+            // OST tracks with 3 distinct artists sharing one cover hash inside watched root.
+            make_track(
+                r"D:\MusicFLAC\ost1.flac",
+                "OST 1",
+                "Alpha",
+                "Alpha",
+                "Neon Soundtrack",
+                1,
+                Some(r"C:\Cache\covers\ost_shared.jpg"),
+            ),
+            make_track(
+                r"D:\MusicFLAC\ost2.flac",
+                "OST 2",
+                "Beta",
+                "Beta",
+                "Neon Soundtrack",
+                2,
+                Some(r"C:\Cache\covers\ost_shared.jpg"),
+            ),
+            make_track(
+                r"D:\MusicFLAC\ost3.flac",
+                "OST 3",
+                "Gamma",
+                "Gamma",
+                "Neon Soundtrack",
+                3,
+                Some(r"C:\Cache\covers\ost_shared.jpg"),
+            ),
+            // Two unrelated artists sharing same album title in different subfolders & covers.
+            make_track(
+                r"D:\MusicFLAC\BandOne\Greatest Hits\01.flac",
+                "Hit 1",
+                "Band One",
+                "Band One",
+                "Greatest Hits",
+                1,
+                Some(r"C:\Cache\covers\band1.jpg"),
+            ),
+            make_track(
+                r"D:\MusicFLAC\BandTwo\Greatest Hits\01.flac",
+                "Hit 2",
+                "Band Two",
+                "Band Two",
+                "Greatest Hits",
+                1,
+                Some(r"C:\Cache\covers\band2.jpg"),
+            ),
+            // Unknown Album tracks from different artists sharing folder/cover must stay separate.
+            make_track(
+                r"D:\MusicFLAC\Unknown\a.flac",
+                "Loose A",
+                "Solo A",
+                "Solo A",
+                "Unknown Album",
+                1,
+                Some(r"C:\Cache\covers\same.jpg"),
+            ),
+            make_track(
+                r"D:\MusicFLAC\Unknown\b.flac",
+                "Loose B",
+                "Solo B",
+                "Solo B",
+                "Unknown Album",
+                1,
+                Some(r"C:\Cache\covers\same.jpg"),
+            ),
+        ];
+        db.upsert_tracks(&tracks).expect("insert test tracks");
+
+        let albums = db.get_albums().expect("get albums");
+        let ost: Vec<&AlbumSummary> = albums
+            .iter()
+            .filter(|a| a.album == "Neon Soundtrack")
+            .collect();
+        assert_eq!(ost.len(), 1);
+        assert_eq!(ost[0].album_artist, "Various Artists");
+        assert_eq!(ost[0].track_count, 3);
+
+        let gh: Vec<&AlbumSummary> = albums
+            .iter()
+            .filter(|a| a.album == "Greatest Hits")
+            .collect();
+        assert_eq!(gh.len(), 2, "unrelated Greatest Hits albums must stay separate");
+
+        let unk: Vec<&AlbumSummary> = albums
+            .iter()
+            .filter(|a| a.album == "Unknown Album")
+            .collect();
+        assert_eq!(unk.len(), 2, "Unknown Album tracks by different artists must stay separate");
+    }
+}

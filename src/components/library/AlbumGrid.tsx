@@ -1,5 +1,6 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Disc3, Play } from "lucide-react";
+import { getSavedScroll, saveScroll } from "@/lib/scrollMemory";
 import { api, coverUrl } from "@/lib/tauri";
 import { formatKhzShort, isHiRes } from "@/lib/format";
 import type { AlbumSummary } from "@/lib/types";
@@ -10,10 +11,11 @@ import { Badge } from "@/components/ui/badge";
 
 interface AlbumGridProps {
   albums: AlbumSummary[];
+  scrollKey?: string;
   onSelect: (album: AlbumSummary) => void;
 }
 
-export function AlbumGrid({ albums, onSelect }: AlbumGridProps) {
+export function AlbumGrid({ albums, scrollKey, onSelect }: AlbumGridProps) {
   const playTracks = usePlayerStore((s) => s.playTracks);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [activeLetter, setActiveLetter] = useState<string | null>(null);
@@ -60,8 +62,7 @@ export function AlbumGrid({ albums, onSelect }: AlbumGridProps) {
     }
   }, []);
 
-  const handleScroll = useCallback(() => {
-    triggerScroll();
+  const syncActiveLetter = useCallback(() => {
     const container = scrollRef.current;
     if (!container) return;
     const top = container.getBoundingClientRect().top + 32;
@@ -75,7 +76,24 @@ export function AlbumGrid({ albums, onSelect }: AlbumGridProps) {
       }
     }
     if (current) setActiveLetter(current);
-  }, [triggerScroll]);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!scrollKey || !scrollRef.current) return;
+    const saved = getSavedScroll(scrollKey);
+    scrollRef.current.scrollTop = saved;
+    if (saved > 0) {
+      syncActiveLetter();
+    }
+  }, [scrollKey, sortedAlbums.length, syncActiveLetter]);
+
+  const handleScroll = useCallback(() => {
+    triggerScroll();
+    const container = scrollRef.current;
+    if (!container) return;
+    if (scrollKey) saveScroll(scrollKey, container.scrollTop);
+    syncActiveLetter();
+  }, [triggerScroll, scrollKey, syncActiveLetter]);
 
   if (sortedAlbums.length === 0) {
     return (
@@ -103,7 +121,12 @@ export function AlbumGrid({ albums, onSelect }: AlbumGridProps) {
               <div
                 key={`${album.albumArtist}::${album.album}`}
                 data-alpha-anchor={isAnchor ? letter : undefined}
-                onClick={() => onSelect(album)}
+                onClick={() => {
+                  if (scrollKey && scrollRef.current) {
+                    saveScroll(scrollKey, scrollRef.current.scrollTop);
+                  }
+                  onSelect(album);
+                }}
                 className="group cursor-pointer scroll-mt-4 select-none"
               >
                 <div className="relative aspect-square w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#111317] transition-colors group-hover:border-white/[0.16]">

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import {
   ArrowLeft,
@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { clearSavedScroll, getSavedScroll, saveScroll } from "@/lib/scrollMemory";
 import { api, coverUrl } from "@/lib/tauri";
 import { formatDurationMs, formatKhzShort, isHiRes } from "@/lib/format";
 import type {
@@ -75,6 +76,7 @@ export function MainView() {
   const selectFolder = useUiStore((s) => s.selectFolder);
   const selectPlaylist = useUiStore((s) => s.selectPlaylist);
   const selectSmartPlaylist = useUiStore((s) => s.selectSmartPlaylist);
+  const goBack = useUiStore((s) => s.goBack);
   const setSearchQuery = useUiStore((s) => s.setSearchQuery);
   const setTrackSort = useUiStore((s) => s.setTrackSort);
 
@@ -100,6 +102,9 @@ export function MainView() {
   const [focusedTracks, setFocusedTracks] = useState<TrackRecord[] | null>(null);
   const [historyEntries, setHistoryEntries] = useState<PlayHistoryEntry[]>([]);
   const [stats, setStats] = useState<ListeningStats | null>(null);
+  const foldersScrollRef = useRef<HTMLDivElement | null>(null);
+  const playlistsScrollRef = useRef<HTMLDivElement | null>(null);
+  const historyScrollRef = useRef<HTMLDivElement | null>(null);
 
   const albumMeta = selectedAlbum
     ? albums.find(
@@ -244,12 +249,19 @@ export function MainView() {
     selectedPlaylistId !== null ||
     selectedSmartPlaylistId !== null;
 
+  useLayoutEffect(() => {
+    if (showBack) return;
+    if (activeNav === "folders" && foldersScrollRef.current) {
+      foldersScrollRef.current.scrollTop = getSavedScroll("folders");
+    } else if (activeNav === "playlists" && playlistsScrollRef.current) {
+      playlistsScrollRef.current.scrollTop = getSavedScroll("playlists");
+    } else if (activeNav === "history" && historyScrollRef.current) {
+      historyScrollRef.current.scrollTop = getSavedScroll("history");
+    }
+  }, [showBack, activeNav, folderTree.length, playlists.length, historyEntries.length]);
+
   const handleBack = () => {
-    selectAlbum(null);
-    selectArtist(null);
-    selectFolder(null);
-    selectPlaylist(null);
-    selectSmartPlaylist(null);
+    goBack();
   };
 
   const handleSaveSmartPlaylist = async () => {
@@ -324,7 +336,10 @@ export function MainView() {
               />
               <input
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  clearSavedScroll(activeNav);
+                  setSearchQuery(e.target.value);
+                }}
                 placeholder="Filter view..."
                 className="h-8 w-full rounded-lg border border-white/[0.08] bg-[#111317] pl-8 pr-3 text-[12.5px] text-[#F3F4F6] placeholder:text-[#5B6069] focus:border-[#818CF8] focus:outline-none"
               />
@@ -560,6 +575,7 @@ export function MainView() {
         <div className="flex-1 overflow-hidden">
           <AlbumGrid
             albums={filteredAlbums}
+            scrollKey="albums"
             onSelect={(a) =>
               selectAlbum({ album: a.album, albumArtist: a.albumArtist })
             }
@@ -569,12 +585,20 @@ export function MainView() {
 
       {!showBack && activeNav === "artists" && (
         <div className="flex-1 overflow-hidden">
-          <ArtistList artists={artists} onSelect={(a) => selectArtist(a)} />
+          <ArtistList
+            artists={artists}
+            scrollKey="artists"
+            onSelect={(a) => selectArtist(a)}
+          />
         </div>
       )}
 
       {!showBack && activeNav === "folders" && (
-        <div className="flex-1 overflow-y-auto">
+        <div
+          ref={foldersScrollRef}
+          onScroll={(e) => saveScroll("folders", e.currentTarget.scrollTop)}
+          className="flex-1 overflow-y-auto"
+        >
           <FolderTree
             nodes={folderTree}
             selectedFolder={selectedFolder}
@@ -584,7 +608,11 @@ export function MainView() {
       )}
 
       {!showBack && activeNav === "playlists" && (
-        <div className="flex-1 overflow-y-auto">
+        <div
+          ref={playlistsScrollRef}
+          onScroll={(e) => saveScroll("playlists", e.currentTarget.scrollTop)}
+          className="flex-1 overflow-y-auto"
+        >
           <PlaylistsView
             playlists={playlists}
             smartPlaylists={smartPlaylists}
@@ -611,13 +639,18 @@ export function MainView() {
             showTrackNumber={false}
             enableAlphabetRail
             alphabetKey={alphabetKeyFn}
+            scrollKey={activeNav}
           />
         </div>
       )}
 
       {/* 100% Local Play History & Listening Stats */}
       {!showBack && activeNav === "history" && (
-        <div className="flex-1 overflow-y-auto p-6 pb-32 space-y-6">
+        <div
+          ref={historyScrollRef}
+          onScroll={(e) => saveScroll("history", e.currentTarget.scrollTop)}
+          className="flex-1 overflow-y-auto p-6 pb-32 space-y-6"
+        >
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="rounded-xl border border-white/[0.07] bg-[#111317] p-4">
               <div className="text-[11px] uppercase tracking-[0.06em] text-[#5B6069]">

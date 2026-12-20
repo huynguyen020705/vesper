@@ -12,6 +12,53 @@ interface SelectedAlbum {
   albumArtist: string;
 }
 
+const VALID_NAV_VIEWS: readonly NavView[] = [
+  "albums",
+  "artists",
+  "folders",
+  "playlists",
+  "favorites",
+  "tracks",
+  "history",
+];
+
+const VALID_TRACK_SORTS: readonly TrackSortField[] = ["title", "artist", "album"];
+
+const STORAGE_KEY_NAV = "vesper.ui.activeNav";
+const STORAGE_KEY_SORT = "vesper.ui.trackSort";
+
+function loadPersistedNav(): NavView {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_NAV);
+    if (raw && (VALID_NAV_VIEWS as readonly string[]).includes(raw)) {
+      return raw as NavView;
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+  return "albums";
+}
+
+function loadPersistedSort(): TrackSortField {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_SORT);
+    if (raw && (VALID_TRACK_SORTS as readonly string[]).includes(raw)) {
+      return raw as TrackSortField;
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+  return "title";
+}
+
+function persistValue(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+}
+
 interface UiState {
   activeNav: NavView;
   selectedAlbum: SelectedAlbum | null;
@@ -30,6 +77,7 @@ interface UiState {
   cmdkOpen: boolean;
   aboutOpen: boolean;
   setNav: (nav: NavView) => void;
+  goBack: () => void;
   selectAlbum: (album: SelectedAlbum | null) => void;
   selectArtist: (artist: string | null) => void;
   selectFolder: (folder: string | null) => void;
@@ -51,14 +99,14 @@ interface UiState {
 }
 
 export const useUiStore = create<UiState>((set) => ({
-  activeNav: "albums",
+  activeNav: loadPersistedNav(),
   selectedAlbum: null,
   selectedArtist: null,
   selectedFolder: null,
   selectedPlaylistId: null,
   selectedSmartPlaylistId: null,
   searchQuery: "",
-  trackSort: "title",
+  trackSort: loadPersistedSort(),
   activeDrawer: null,
   lyricsQueueTab: "lyrics",
   signalTab: "path",
@@ -68,9 +116,19 @@ export const useUiStore = create<UiState>((set) => ({
   cmdkOpen: false,
   aboutOpen: false,
 
-  setNav: (activeNav) =>
+  setNav: (activeNav) => {
+    persistValue(STORAGE_KEY_NAV, activeNav);
     set({
       activeNav,
+      selectedAlbum: null,
+      selectedArtist: null,
+      selectedFolder: null,
+      selectedPlaylistId: null,
+      selectedSmartPlaylistId: null,
+    });
+  },
+  goBack: () =>
+    set({
       selectedAlbum: null,
       selectedArtist: null,
       selectedFolder: null,
@@ -85,7 +143,10 @@ export const useUiStore = create<UiState>((set) => ({
   selectSmartPlaylist: (selectedSmartPlaylistId) =>
     set({ selectedSmartPlaylistId, selectedPlaylistId: null }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
-  setTrackSort: (trackSort) => set({ trackSort }),
+  setTrackSort: (trackSort) => {
+    persistValue(STORAGE_KEY_SORT, trackSort);
+    set({ trackSort });
+  },
   openDrawer: (activeDrawer) => set({ activeDrawer }),
   toggleDrawer: (drawer) =>
     set((s) => ({ activeDrawer: s.activeDrawer === drawer ? null : drawer })),

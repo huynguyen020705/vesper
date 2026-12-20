@@ -11,8 +11,9 @@ import {
   Upload,
   Users,
 } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { getSavedScroll, saveScroll } from "@/lib/scrollMemory";
 import { api, coverUrl } from "@/lib/tauri";
 import type { ArtistSummary, FolderNode, PlaylistSummary, SmartPlaylist } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -22,9 +23,11 @@ import { Button } from "@/components/ui/button";
 
 export function ArtistList({
   artists,
+  scrollKey,
   onSelect,
 }: {
   artists: ArtistSummary[];
+  scrollKey?: string;
   onSelect: (artist: string) => void;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -64,8 +67,7 @@ export function ArtistList({
     }
   }, []);
 
-  const handleScroll = useCallback(() => {
-    triggerScroll();
+  const syncActiveLetter = useCallback(() => {
     const container = scrollRef.current;
     if (!container) return;
     const top = container.getBoundingClientRect().top + 32;
@@ -79,7 +81,24 @@ export function ArtistList({
       }
     }
     if (current) setActiveLetter(current);
-  }, [triggerScroll]);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!scrollKey || !scrollRef.current) return;
+    const saved = getSavedScroll(scrollKey);
+    scrollRef.current.scrollTop = saved;
+    if (saved > 0) {
+      syncActiveLetter();
+    }
+  }, [scrollKey, sortedArtists.length, syncActiveLetter]);
+
+  const handleScroll = useCallback(() => {
+    triggerScroll();
+    const container = scrollRef.current;
+    if (!container) return;
+    if (scrollKey) saveScroll(scrollKey, container.scrollTop);
+    syncActiveLetter();
+  }, [triggerScroll, scrollKey, syncActiveLetter]);
 
   if (sortedArtists.length === 0) {
     return (
@@ -105,7 +124,12 @@ export function ArtistList({
                 key={a.artist}
                 data-alpha-anchor={isAnchor ? letter : undefined}
                 type="button"
-                onClick={() => onSelect(a.artist)}
+                onClick={() => {
+                  if (scrollKey && scrollRef.current) {
+                    saveScroll(scrollKey, scrollRef.current.scrollTop);
+                  }
+                  onSelect(a.artist);
+                }}
                 className="flex items-center gap-3 scroll-mt-4 rounded-xl border border-white/[0.06] bg-[#111317] p-3 text-left transition-colors hover:border-white/[0.14] hover:bg-[#161920]"
               >
                 <div className="h-11 w-11 shrink-0 overflow-hidden rounded-full border border-white/[0.08] bg-[#1A1D24]">
