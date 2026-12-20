@@ -20,15 +20,18 @@ export const MiniSpectrumCanvas = memo(function MiniSpectrumCanvas({
 }: MiniSpectrumCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const latestBinsRef = useRef<Uint8Array>(new Uint8Array(64));
+  const lastFrameAtRef = useRef<number>(0);
   const displayRef = useRef<Float32Array>(new Float32Array(BARS));
 
   useEffect(() => {
     if (!active) {
       latestBinsRef.current.fill(0);
+      lastFrameAtRef.current = 0;
       return;
     }
     return subscribeFftFrames((bins) => {
       latestBinsRef.current = bins;
+      lastFrameAtRef.current = performance.now();
     });
   }, [active]);
 
@@ -48,12 +51,13 @@ export const MiniSpectrumCanvas = memo(function MiniSpectrumCanvas({
       if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
         canvas.width = w * dpr;
         canvas.height = h * dpr;
-        ctx.scale(dpr, dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
 
       ctx.clearRect(0, 0, w, h);
       const bins = latestBinsRef.current;
       const disp = displayRef.current;
+      const fresh = active && performance.now() - lastFrameAtRef.current < 450;
       const stride = Math.max(1, Math.floor(bins.length / BARS));
       const gap = 1;
       const barW = (w - gap * (BARS - 1)) / BARS;
@@ -65,7 +69,7 @@ export const MiniSpectrumCanvas = memo(function MiniSpectrumCanvas({
           const v = bins[i * stride + j] ?? 0;
           if (v > maxVal) maxVal = v;
         }
-        const target = active ? maxVal / 255 : 0;
+        const target = fresh ? maxVal / 255 : 0;
         disp[i] = target > disp[i] ? target : disp[i] * 0.84 + target * 0.16;
         if (disp[i] > maxEnergy) maxEnergy = disp[i];
         const barH = Math.max(2, disp[i] * (h - 2));

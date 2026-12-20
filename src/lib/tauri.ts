@@ -185,14 +185,15 @@ export const api = {
     invoke<string>("stage_cover_preview", { sourcePath }),
 
   // Analysis
-  subscribeFft: (onFrame: (bins: Uint8Array) => void) => {
+  subscribeFft: (generation: number, onFrame: (bins: Uint8Array) => void) => {
     const channel = new Channel<number[]>();
     channel.onmessage = (payload) => {
       onFrame(Uint8Array.from(payload));
     };
-    return invoke<void>("subscribe_fft", { channel });
+    return invoke<void>("subscribe_fft", { generation, channel });
   },
-  unsubscribeFft: () => invoke<void>("unsubscribe_fft"),
+  unsubscribeFft: (generation: number) =>
+    invoke<void>("unsubscribe_fft", { generation }),
   inspectSpectrogram: (trackId: number) =>
     invoke<SpectrogramData>("inspect_spectrogram", { trackId }),
 };

@@ -13,7 +13,7 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [What's New](#whats-new-in-v043) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Download](#download--installation) · [What's New](#whats-new-in-v044) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
 
 </div>
 
@@ -27,7 +27,18 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 
 ---
 
-## What's New in v0.4.3
+## What's New in v0.4.4
+
+Visualizer stability fix for track switching and Now Playing transitions:
+
+- **Fixed Real-Time FFT Spectrum Freeze:** Prevents a late `unsubscribe_fft` IPC call from wiping out a newer `subscribe_fft` channel when `PlayerBar` (`MiniSpectrumCanvas`) unmounts and `NowPlayingView` (`WideSpectrumCanvas`) mounts in the same render commit, using a monotonic generation-guarded `FftChannelSlot` in Rust and a 200 ms unsubscribe debounce in `fftHub.ts`.
+- **Stale Buffer Drain & Smooth Idle Decay:** Drains buffered FFT ringbuf samples when playback stops/pauses and smoothly decays spectrum bars to idle if no fresh frame arrives within 450 ms (instead of freezing mid-air), while unifying DPR canvas transform scaling (`ctx.setTransform`).
+
+---
+
+## Previous Releases
+
+### Earlier in v0.4.3
 
 Critical updater hotfix and verified one-click installer updates:
 
@@ -36,8 +47,6 @@ Critical updater hotfix and verified one-click installer updates:
 - **One-Click SHA-256-Verified In-App Update:** When a newer release is found, clicking **Update Now** downloads the official `Vesper_*_x64-setup.exe` installer from GitHub Releases, verifies its SHA-256 hash against `SHA256SUMS.txt` (rejecting untrusted URLs, unsafe filenames, or mismatches), launches the installer, and cleanly exits Vesper to apply the upgrade.
 
 ---
-
-## Previous Releases
 
 ### Earlier in v0.4.2
 
@@ -173,9 +182,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.3_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.3_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.3_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.4_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.4_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.4_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.

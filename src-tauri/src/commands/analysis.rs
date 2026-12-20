@@ -9,13 +9,13 @@ use crate::audio::analysis::{compute_offline_spectrogram, SpectrogramData};
 use crate::state::AppState;
 
 #[tauri::command]
-pub fn subscribe_fft(state: State<'_, AppState>, channel: Channel<Vec<u8>>) {
-    *state.fft_channel.lock() = Some(channel);
+pub fn subscribe_fft(state: State<'_, AppState>, generation: u64, channel: Channel<Vec<u8>>) {
+    state.fft_channel.lock().subscribe(generation, channel);
 }
 
 #[tauri::command]
-pub fn unsubscribe_fft(state: State<'_, AppState>) {
-    *state.fft_channel.lock() = None;
+pub fn unsubscribe_fft(state: State<'_, AppState>, generation: u64) {
+    state.fft_channel.lock().unsubscribe(generation);
 }
 
 #[tauri::command]

@@ -53,15 +53,18 @@ const WideSpectrumCanvas = memo(function WideSpectrumCanvas({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const latestBinsRef = useRef<Uint8Array>(new Uint8Array(64));
+  const lastFrameAtRef = useRef<number>(0);
   const displayRef = useRef<Float32Array>(new Float32Array(WIDE_BARS));
 
   useEffect(() => {
     if (!active) {
       latestBinsRef.current.fill(0);
+      lastFrameAtRef.current = 0;
       return;
     }
     return subscribeFftFrames((bins) => {
       latestBinsRef.current = bins;
+      lastFrameAtRef.current = performance.now();
     });
   }, [active]);
 
@@ -88,6 +91,7 @@ const WideSpectrumCanvas = memo(function WideSpectrumCanvas({
       ctx.clearRect(0, 0, w, h);
       const bins = latestBinsRef.current;
       const disp = displayRef.current;
+      const fresh = active && performance.now() - lastFrameAtRef.current < 450;
       const gap = 2;
       const barW = (w - gap * (WIDE_BARS - 1)) / WIDE_BARS;
       let maxEnergy = 0;
@@ -97,7 +101,7 @@ const WideSpectrumCanvas = memo(function WideSpectrumCanvas({
           bins.length - 1,
           Math.floor((i / WIDE_BARS) * bins.length),
         );
-        const target = active ? (bins[srcIdx] ?? 0) / 255 : 0;
+        const target = fresh ? (bins[srcIdx] ?? 0) / 255 : 0;
         disp[i] = target > disp[i] ? target : disp[i] * 0.85 + target * 0.15;
         if (disp[i] > maxEnergy) maxEnergy = disp[i];
         const barH = Math.max(2, disp[i] * (h - 4));

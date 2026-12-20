@@ -86,13 +86,50 @@ pub fn track_to_request(t: &TrackRecord) -> TrackRequest {
     }
 }
 
+/// Generation-guarded slot preventing a stale `unsubscribe_fft` IPC call from
+/// wiping out a newer `subscribe_fft` channel during rapid view transitions.
+pub struct VersionedSlot<T> {
+    pub generation: u64,
+    pub channel: Option<T>,
+}
+
+impl<T> Default for VersionedSlot<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            channel: None,
+        }
+    }
+}
+
+impl<T> VersionedSlot<T> {
+    /// Installs `channel` only if `generation` is at least the latest seen generation.
+    pub fn subscribe(&mut self, generation: u64, channel: T) {
+        if generation >= self.generation {
+            self.generation = generation;
+            self.channel = Some(channel);
+        }
+    }
+
+    /// Clears the active channel only if `generation` is at least the latest seen generation.
+    pub fn unsubscribe(&mut self, generation: u64) {
+        if generation >= self.generation {
+            self.generation = generation;
+            self.channel = None;
+        }
+    }
+}
+
+/// FFT IPC channel slot guarded by a monotonic generation counter.
+pub type FftChannelSlot = VersionedSlot<Channel<Vec<u8>>>;
+
 /// Central Tauri managed state shared across commands and background bridges.
 pub struct AppState {
     pub engine: Arc<AudioEngine>,
     pub db: Arc<LibraryDb>,
     pub queue: Arc<Mutex<PlayQueue>>,
     pub watcher: Mutex<Option<LibraryWatcher>>,
-    pub fft_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>,
+    pub fft_channel: Arc<Mutex<FftChannelSlot>>,
     pub is_scanning: Arc<AtomicBool>,
     pub is_analyzing: Arc<AtomicBool>,
     pub cancel_analysis: Arc<AtomicBool>,
@@ -120,5 +157,38 @@ impl AppState {
                 .map(track_to_request)
         };
         let _ = self.engine.preload_next(next_req);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VersionedSlot;
+
+    #[test]
+    fn fft_channel_slot_ignores_stale_unsubscribe_and_subscribe() {
+        let mut slot = VersionedSlot::<&'static str>::default();
+        assert_eq!(slot.channel, None);
+
+        // New subscription (gen 2) wins even if older unsubscribe (gen 1) arrives later.
+        slot.subscribe(2, "ch2");
+        assert_eq!(slot.generation, 2);
+        assert_eq!(slot.channel, Some("ch2"));
+
+        slot.unsubscribe(1);
+        assert_eq!(slot.generation, 2);
+        assert_eq!(slot.channel, Some("ch2"));
+
+        // Stale subscribe (gen 1) must not replace gen 2.
+        slot.subscribe(1, "ch1");
+        assert_eq!(slot.channel, Some("ch2"));
+
+        // Matching unsubscribe (gen 2) cleanly clears the slot.
+        slot.unsubscribe(2);
+        assert_eq!(slot.channel, None);
+
+        // Subsequent higher generation re-subscribes cleanly.
+        slot.subscribe(3, "ch3");
+        assert_eq!(slot.generation, 3);
+        assert_eq!(slot.channel, Some("ch3"));
     }
 }

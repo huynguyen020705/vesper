@@ -16,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use ringbuf::traits::Consumer;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -72,7 +73,7 @@ pub fn run() {
 
             let engine = Arc::new(AudioEngine::new(persisted.audio));
             let queue = Arc::new(Mutex::new(PlayQueue::default()));
-            let fft_channel = Arc::new(Mutex::new(None));
+            let fft_channel = Arc::new(Mutex::new(state::FftChannelSlot::default()));
             let is_scanning = Arc::new(AtomicBool::new(false));
             let is_analyzing = Arc::new(AtomicBool::new(false));
             let cancel_analysis = Arc::new(AtomicBool::new(false));
@@ -397,7 +398,7 @@ fn spawn_progress_ticker(app: AppHandle, engine: Arc<AudioEngine>) {
 
 fn spawn_fft_streamer(
     engine: Arc<AudioEngine>,
-    channel_slot: Arc<Mutex<Option<tauri::ipc::Channel<Vec<u8>>>>>,
+    channel_slot: Arc<Mutex<state::FftChannelSlot>>,
 ) {
     let Some(mut cons) = engine.take_fft_consumer() else {
         return;
@@ -407,12 +408,14 @@ fn spawn_fft_streamer(
         .spawn(move || {
             let mut analyzer = RealtimeFftAnalyzer::new(48_000);
             let mut bars = [0u8; FFT_BANDS];
+            let mut drain = [0.0f32; 512];
             loop {
                 if !engine.is_playing() {
+                    while cons.pop_slice(&mut drain) > 0 {}
                     thread::sleep(Duration::from_millis(120));
                     continue;
                 }
-                let maybe_ch = channel_slot.lock().clone();
+                let maybe_ch = channel_slot.lock().channel.clone();
                 let Some(ch) = maybe_ch else {
                     thread::sleep(Duration::from_millis(120));
                     continue;
