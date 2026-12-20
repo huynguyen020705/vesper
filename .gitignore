@@ -5,6 +5,7 @@ dist-ssr/
 *.local
 
 # Rust & Tauri build outputs
+target/
 src-tauri/target/
 src-tauri/WixTools/
 
