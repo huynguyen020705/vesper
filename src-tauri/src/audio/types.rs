@@ -24,6 +24,10 @@ pub enum AudioError {
     #[error("DSD error: {0}")]
     Dsd(String),
 
+    /// DST-compressed SACD ISO frames are not yet supported.
+    #[error("DST-compressed SACD is not supported yet")]
+    UnsupportedDst,
+
     /// CUE sheet parsing failure.
     #[error("CUE sheet error: {0}")]
     Cue(String),

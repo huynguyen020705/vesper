@@ -210,7 +210,14 @@ export function App() {
       );
       unlisteners.push(
         await listen<string>("audio://error", (e) => {
-          toast.error(e.payload);
+          if (e.payload.includes("DST-compressed SACD")) {
+            toast.error("DST-compressed SACD is not supported yet", {
+              description:
+                "Only uncompressed SACD ISO images are supported. Convert DST tracks to DSF/DFF or uncompressed ISO to play.",
+            });
+          } else {
+            toast.error(e.payload);
+          }
         }),
       );
       unlisteners.push(

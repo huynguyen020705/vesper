@@ -55,7 +55,7 @@ Hardening, DSP accuracy, security, and CI release:
 ### Audio Engine & Local Format Support
 - **100% Native Rust Decoding** via `symphonia 0.6` and `symphonia-opus`: **FLAC, WAV, ALAC, AIFF, MP3, OGG Vorbis, and Opus**.
 - **WavPack (`.wv`)** support for PCM (`wavicle 0.2`) and **uncompressed WavPack 5 DSD (mode 0)** blocks.
-- **SACD ISO (`.iso`)**: parses `SACDMTOC` directly into playable virtual tracks for **uncompressed DSD streams** (DST-compressed frames are not supported) with stereo and **ITU-R BS.775 5.0/5.1 → 2.0** downmix support.
+- **SACD ISO (`.iso`)**: parses `SACDMTOC` directly into playable virtual tracks for **uncompressed DSD streams only** (`is_dst == false` or `DSTCoded == 0`). **DST-compressed SACD frames are not supported yet** and return `"DST-compressed SACD is not supported yet"`. Supports stereo and **ITU-R BS.775 5.0/5.1 → 2.0** downmix.
 - **DSD Playback (`.dsf` / `.dff`)**: **ASIO Native DSD64–DSD512**, **DoP v1.1** (`0x05`/`0xFA` markers), and a **3-stage cascaded polyphase / half-band DSD-to-PCM decimator** with selectable low-pass cutoff (`24 / 30 / 50 kHz`), target PCM rate (`88.2 / 176.4 / 352.8 kHz`), and gain compensation (`+0 / +6 dB`).
 - **Gapless Playback & CUE Sheets**: background pre-buffering for seamless transitions (zero-gap in-place decoder swap when formats match) plus automatic `.cue` sheet parsing into virtual tracks.
 

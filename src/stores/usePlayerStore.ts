@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { toast } from "sonner";
 import { api } from "@/lib/tauri";
 import type { PlaybackState, RepeatMode, TrackRecord } from "@/lib/types";
 import { useProgressStore } from "./useProgressStore";
@@ -59,10 +60,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     });
     useProgressStore.getState().setDurationMs(track.durationMs);
     useProgressStore.getState().setPositionMs(0);
-    await api.playQueue(
-      tracks.map((t) => t.id),
-      clamped,
-    );
+    try {
+      await api.playQueue(
+        tracks.map((t) => t.id),
+        clamped,
+      );
+    } catch (e) {
+      toast.error(String(e));
+    }
   },
 
   playNextInQueue: async (track) => {
@@ -87,11 +92,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   next: async () => {
-    await api.nextTrack();
+    try {
+      await api.nextTrack();
+    } catch (e) {
+      toast.error(String(e));
+    }
   },
 
   prev: async () => {
-    await api.prevTrack();
+    try {
+      await api.prevTrack();
+    } catch (e) {
+      toast.error(String(e));
+    }
   },
 
   toggleShuffle: async () => {
