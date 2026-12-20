@@ -13,7 +13,7 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [What's New](#whats-new-in-v041) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Download](#download--installation) · [What's New](#whats-new-in-v042) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
 
 </div>
 
@@ -27,7 +27,21 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 
 ---
 
-## What's New in v0.4.1
+## What's New in v0.4.2
+
+Precision DSP, ASIO hardening, modular engine architecture, offline fonts, and expanded verification:
+
+- **24-bit Grade Polyphase Minimum-Phase Resampler & Exact FFT Flush:** Upgrades the minimum-phase interpolator to a Kaiser (`β = 13.5`) prototype with 128-branch 4-point Lagrange cubic interpolation achieving `≤ −131.8 dB` THD+N, `≤ −133.9 dB` stopband/image rejection, `±0.0008 dB` passband ripple, `0.000` pre-ringing, and `~15× realtime` throughput at `44.1 → 384 kHz` stereo. `LinearFftBackend` now compensates `output_delay()` and flushes to exact target frame length (`LenErr = 0`).
+- **Hardened ASIO Output (`Beta`):** Adds `catch_unwind` FFI guards around all 4 `extern "C"` callbacks, fixes selector constants (`kAsioResyncRequest = 5`, `kAsioLatenciesChanged = 6`), tracks partial/full underruns + `underrun_frames` (also in WASAPI), synchronizes shutdown via `callback_in_flight` (200 ms timeout), enforces a single-stream guard, and adds a non-blocking STA message pump.
+- **Honest SACD DST Handling:** Validates the uncompressed 1-byte DST header per ISO/IEC 14496-3 Subpart 10 and surfaces a dedicated `AudioError::UnsupportedDst` toast when encountering DST-compressed SACD discs.
+- **Modular Audio Engine & Expanded Tests/CI:** Splits `audio/engine` into `mod.rs` / `orchestrator.rs` / `session.rs` with bounded backoff (`1 → 2 → 4 ms`), adds inline unit tests across DSP/CUE/M3U8, end-to-end 16/24-bit Bit-Perfect buffer verification (streaming & Memory Play), and release-mode resampler precision tests in GitHub Actions CI.
+- **100% Offline Fonts & Tightened CSP:** Bundles variable `Inter` and `JetBrains Mono` `.woff2` (`vietnamese`, `latin-ext`, `latin`, ~207 KB) locally under `src/assets/fonts/`, removes Google Fonts origins from `index.html` and the CSP, and documents CSP rationale in [`docs/SECURITY_CSP.md`](docs/SECURITY_CSP.md).
+
+---
+
+## Previous Releases
+
+### Earlier in v0.4.1
 
 Hardening, DSP accuracy, security, and CI release:
 
@@ -149,9 +163,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.1_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.1_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.1_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.2_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.2_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.2_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.
