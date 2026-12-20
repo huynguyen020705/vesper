@@ -154,7 +154,7 @@ export function PlayerBar() {
   };
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-4 z-30 flex justify-center pl-[224px] px-4">
+    <div className="pointer-events-none fixed left-[224px] right-0 bottom-4 z-30 flex justify-center px-4">
       <div
         onClick={openNowPlaying}
         role="button"
