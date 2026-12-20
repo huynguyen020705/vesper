@@ -402,9 +402,16 @@ fn resampler_linear_vs_minimum_phase_impulse_response() {
         lin_pre_neg < -0.1,
         "linear-phase reference should exhibit negative pre-ringing sidelobes, got min={lin_pre_neg:.5}"
     );
+    // Linear-phase output is now delay-compensated so its peak lands at exact `imp_idx * 4`.
+    let expected_peak = (imp_idx * 4) as i64;
     assert!(
-        min_out_peak_idx < lin_out_peak_idx,
-        "minimum-phase peak latency ({min_out_peak_idx}) must precede linear-phase ({lin_out_peak_idx})"
+        (lin_out_peak_idx as i64 - expected_peak).abs() <= 2,
+        "delay-compensated linear-phase peak ({lin_out_peak_idx}) should land at {expected_peak} (±2)"
+    );
+    // Minimum-phase has tiny causal group delay (only ~17 samples @ 176.4 kHz = < 0.1 ms).
+    assert!(
+        min_out_peak_idx >= imp_idx * 4 && min_out_peak_idx <= imp_idx * 4 + 48,
+        "minimum-phase causal peak ({min_out_peak_idx}) should sit right after {expected_peak}"
     );
 
     // Verify MinimumPhase sine-wave accuracy at 44.1 -> 384 kHz (non-integer cross-family ratio).

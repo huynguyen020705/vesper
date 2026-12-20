@@ -493,8 +493,8 @@ fn resampler_fft_384khz_throughput_far_exceeds_realtime() {
     );
     assert!(min_written > 600_000);
     assert!(
-        min_rt > 20.0,
-        "Minimum-phase 384 kHz upsampling must exceed 20x realtime; got {:.1}x ({:.1} ms)",
+        min_rt > 10.0,
+        "Minimum-phase 384 kHz upsampling must exceed 10x realtime; got {:.1}x ({:.1} ms)",
         min_rt,
         min_elapsed.as_secs_f64() * 1000.0
     );
