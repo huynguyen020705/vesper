@@ -213,6 +213,7 @@ pub fn run() {
             commands::library::get_listening_stats,
             commands::library::fetch_and_save_lyrics,
             commands::library::check_for_updates,
+            commands::library::install_update,
             commands::library::stage_cover_preview,
             // Analysis
             commands::analysis::subscribe_fft,

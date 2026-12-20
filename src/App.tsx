@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { BarChart3, DownloadCloud, UploadCloud } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import vesperLogo from "@/assets/vesper-logo.png";
 import { registerVesperShortcuts } from "@/lib/shortcuts";
 import { api } from "@/lib/tauri";
+import { runUpdateCheck } from "@/lib/updater";
 import type {
   AnalysisProgress,
   ClipTelemetry,
@@ -56,7 +56,7 @@ function AboutModal() {
           Vesper
         </h2>
         <p className="mt-1 text-xs tabular-mono text-[#8A8F98]">
-          v0.4.2 · com.vesper.audio
+          v0.4.3 · com.vesper.audio
         </p>
         <p className="mt-3 text-[12.5px] leading-relaxed text-[#8A8F98]">
           100% local audiophile music player powered by native Rust Symphonia, WavPack,
@@ -85,22 +85,7 @@ function AboutModal() {
             variant="secondary"
             size="sm"
             onClick={() => {
-              toast.info("Checking GitHub Releases...");
-              void api
-                .checkForUpdates()
-                .then((res) => {
-                  if (res.updateAvailable) {
-                    toast.success(`Vesper v${res.latestVersion} available`, {
-                      action: {
-                        label: "Open",
-                        onClick: () => void openUrl(res.releaseUrl),
-                      },
-                    });
-                  } else {
-                    toast.success(`You are up to date (v${res.currentVersion})`);
-                  }
-                })
-                .catch((e) => toast.error(String(e)));
+              void runUpdateCheck();
             }}
           >
             <DownloadCloud className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />

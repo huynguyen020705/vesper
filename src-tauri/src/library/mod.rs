@@ -264,6 +264,12 @@ pub struct UpdateCheckResult {
     pub update_available: bool,
     pub release_url: String,
     pub notes: String,
+    #[serde(default)]
+    pub installer_url: Option<String>,
+    #[serde(default)]
+    pub installer_name: Option<String>,
+    #[serde(default)]
+    pub checksums_url: Option<String>,
 }
 
 /// Node in the filesystem folder browser.

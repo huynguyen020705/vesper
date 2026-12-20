@@ -1,5 +1,4 @@
 import { Command } from "cmdk";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   AudioLines,
@@ -23,6 +22,7 @@ import {
 import { toast } from "sonner";
 import { formatKhzShort } from "@/lib/format";
 import { api } from "@/lib/tauri";
+import { runUpdateCheck } from "@/lib/updater";
 import { useAudioConfigStore } from "@/stores/useAudioConfigStore";
 import { useLibraryStore } from "@/stores/useLibraryStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
@@ -237,22 +237,7 @@ export function CommandPalette() {
 
                   <Command.Item
                     onSelect={() => {
-                      toast.info("Checking GitHub Releases...");
-                      void api
-                        .checkForUpdates()
-                        .then((res) => {
-                          if (res.updateAvailable) {
-                            toast.success(`Vesper v${res.latestVersion} available`, {
-                              action: {
-                                label: "Open",
-                                onClick: () => void openUrl(res.releaseUrl),
-                              },
-                            });
-                          } else {
-                            toast.success(`Up to date (v${res.currentVersion})`);
-                          }
-                        })
-                        .catch((e) => toast.error(String(e)));
+                      void runUpdateCheck();
                       close();
                     }}
                   >

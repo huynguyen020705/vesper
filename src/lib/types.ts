@@ -332,6 +332,9 @@ export interface UpdateCheckResult {
   updateAvailable: boolean;
   releaseUrl: string;
   notes: string;
+  installerUrl: string | null;
+  installerName: string | null;
+  checksumsUrl: string | null;
 }
 
 export interface AnalysisProgress {

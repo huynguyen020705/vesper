@@ -41,4 +41,4 @@ jobs:
 
       - name: Run heavy resampler precision tests (release)
         working-directory: src-tauri
-        run: cargo test --release -- --ignored --nocapture
+        run: cargo test --release --test resampler_precision_tests -- --ignored --nocapture

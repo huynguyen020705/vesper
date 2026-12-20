@@ -418,7 +418,7 @@ pub fn get_listening_stats(
 }
 
 #[tauri::command]
-pub fn fetch_and_save_lyrics(
+pub async fn fetch_and_save_lyrics(
     state: State<'_, AppState>,
     track_id: i64,
     save_local: bool,
@@ -428,20 +428,58 @@ pub fn fetch_and_save_lyrics(
         .get_track_by_id(track_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "track not found".to_owned())?;
-    crate::library::lyrics_fetcher::fetch_and_save_lrc(
-        Path::new(&track.path),
-        &track.title,
-        &track.artist,
-        &track.album,
-        track.duration_ms / 1000,
-        save_local,
-    )
-    .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        crate::library::lyrics_fetcher::fetch_and_save_lrc(
+            Path::new(&track.path),
+            &track.title,
+            &track.artist,
+            &track.album,
+            track.duration_ms / 1000,
+            save_local,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("lyrics fetch task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn check_for_updates() -> Result<crate::library::UpdateCheckResult, String> {
-    crate::platform::updater::check_github_update().map_err(|e| e.to_string())
+pub async fn check_for_updates() -> Result<crate::library::UpdateCheckResult, String> {
+    tokio::task::spawn_blocking(|| {
+        crate::platform::updater::check_github_update().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("update check task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    installer_url: String,
+    installer_name: String,
+    checksums_url: String,
+) -> Result<(), String> {
+    let installer_path = tokio::task::spawn_blocking(move || {
+        crate::platform::updater::download_and_verify_installer(
+            &installer_url,
+            &installer_name,
+            &checksums_url,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("update download task failed: {e}"))??;
+
+    std::process::Command::new(&installer_path)
+        .spawn()
+        .map_err(|e| format!("failed to launch installer: {e}"))?;
+
+    // Exit shortly after spawning NSIS so it can cleanly overwrite vesper.exe.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        app.exit(0);
+    });
+    Ok(())
 }
 
 #[tauri::command]

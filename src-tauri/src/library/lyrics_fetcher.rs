@@ -44,10 +44,7 @@ pub fn fetch_lyrics_lrclib(
     album: &str,
     duration_secs: u64,
 ) -> Result<(bool, String), LibraryError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
-        .into();
+    let agent = crate::platform::updater::build_https_agent(Duration::from_secs(10));
 
     let mut req = agent
         .get("https://lrclib.net/api/get")
