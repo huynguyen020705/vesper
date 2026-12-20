@@ -270,3 +270,187 @@ fn find_value_after(tokens: &[&str], key: &str) -> Option<f64> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine_wave(sr: u32, frames: usize, freq_hz: f64, amp: f64, ch: usize) -> Vec<f64> {
+        let mut out = Vec::with_capacity(frames * ch);
+        for i in 0..frames {
+            let v = amp * (2.0 * PI * freq_hz * i as f64 / sr as f64).sin();
+            for _ in 0..ch {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    fn rms(samples: &[f64]) -> f64 {
+        let sum: f64 = samples.iter().map(|s| s * s).sum();
+        (sum / samples.len().max(1) as f64).sqrt()
+    }
+
+    fn measure_gain_db(cfg: &EqConfig, sr: u32, freq_hz: f64) -> f64 {
+        let mut eq = ParametricEq::new(cfg, sr, 1);
+        let mut sig = sine_wave(sr, 8192, freq_hz, 0.25, 1);
+        let in_rms = rms(&sig[4096..]);
+        eq.process_in_place(&mut sig);
+        let out_rms = rms(&sig[4096..]);
+        20.0 * (out_rms / in_rms).log10()
+    }
+
+    #[test]
+    fn identity_and_disabled_eq_preserve_samples() {
+        let input = sine_wave(48_000, 512, 1000.0, 0.4, 2);
+        let disabled_cfg = EqConfig {
+            enabled: false,
+            preamp_db: -6.0,
+            bands: vec![EqBand {
+                enabled: true,
+                filter_type: EqFilterType::Peaking,
+                freq_hz: 1000.0,
+                gain_db: 9.0,
+                q: 1.0,
+            }],
+        };
+        let mut eq_off = ParametricEq::new(&disabled_cfg, 48_000, 2);
+        let mut buf_off = input.clone();
+        eq_off.process_in_place(&mut buf_off);
+        assert_eq!(buf_off, input);
+
+        let zero_cfg = EqConfig {
+            enabled: true,
+            preamp_db: 0.0,
+            bands: vec![EqBand {
+                enabled: true,
+                filter_type: EqFilterType::Peaking,
+                freq_hz: 1000.0,
+                gain_db: 0.0,
+                q: 1.0,
+            }],
+        };
+        let mut eq_zero = ParametricEq::new(&zero_cfg, 48_000, 2);
+        let mut buf_zero = input.clone();
+        eq_zero.process_in_place(&mut buf_zero);
+        let max_err = input
+            .iter()
+            .zip(buf_zero.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-15, "0 dB EQ should be identity, max_err={max_err}");
+    }
+
+    #[test]
+    fn peaking_low_shelf_high_shelf_and_preamp() {
+        let peak_boost = EqConfig {
+            enabled: true,
+            preamp_db: 0.0,
+            bands: vec![EqBand {
+                enabled: true,
+                filter_type: EqFilterType::Peaking,
+                freq_hz: 1000.0,
+                gain_db: 6.0,
+                q: 1.41,
+            }],
+        };
+        let db_boost = measure_gain_db(&peak_boost, 48_000, 1000.0);
+        assert!((db_boost - 6.0).abs() < 0.2, "peak +6 dB got {db_boost:+.2} dB");
+
+        let peak_cut = EqConfig {
+            enabled: true,
+            preamp_db: -3.0,
+            bands: vec![EqBand {
+                enabled: true,
+                filter_type: EqFilterType::Peaking,
+                freq_hz: 1000.0,
+                gain_db: -6.0,
+                q: 1.41,
+            }],
+        };
+        let db_cut = measure_gain_db(&peak_cut, 48_000, 1000.0);
+        assert!((db_cut - (-9.0)).abs() < 0.25, "cut -6 + preamp -3 got {db_cut:+.2} dB");
+
+        let low_shelf = EqConfig {
+            enabled: true,
+            preamp_db: 0.0,
+            bands: vec![EqBand {
+                enabled: true,
+                filter_type: EqFilterType::LowShelf,
+                freq_hz: 200.0,
+                gain_db: 6.0,
+                q: 0.707,
+            }],
+        };
+        assert!((measure_gain_db(&low_shelf, 48_000, 40.0) - 6.0).abs() < 0.4);
+        assert!(measure_gain_db(&low_shelf, 48_000, 8000.0).abs() < 0.2);
+
+        let high_shelf = EqConfig {
+            enabled: true,
+            preamp_db: 0.0,
+            bands: vec![EqBand {
+                enabled: true,
+                filter_type: EqFilterType::HighShelf,
+                freq_hz: 4000.0,
+                gain_db: -6.0,
+                q: 0.707,
+            }],
+        };
+        assert!((measure_gain_db(&high_shelf, 48_000, 16_000.0) - (-6.0)).abs() < 0.5);
+        assert!(measure_gain_db(&high_shelf, 48_000, 100.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn reset_clears_delay_state() {
+        let cfg = EqConfig {
+            enabled: true,
+            preamp_db: 0.0,
+            bands: vec![EqBand {
+                enabled: true,
+                filter_type: EqFilterType::Peaking,
+                freq_hz: 500.0,
+                gain_db: 8.0,
+                q: 3.0,
+            }],
+        };
+        let mut eq = ParametricEq::new(&cfg, 48_000, 2);
+        let mut warm = sine_wave(48_000, 256, 500.0, 0.3, 2);
+        eq.process_in_place(&mut warm);
+        eq.reset();
+
+        let mut eq_fresh = ParametricEq::new(&cfg, 48_000, 2);
+        let mut a = sine_wave(48_000, 256, 1200.0, 0.2, 2);
+        let mut b = a.clone();
+        eq.process_in_place(&mut a);
+        eq_fresh.process_in_place(&mut b);
+        assert_eq!(a, b, "reset must match freshly constructed filter state");
+    }
+
+    #[test]
+    fn autoeq_parse_export_roundtrip_and_invalid_inputs() {
+        let profile = "\
+# Comment line
+Preamp: -5.2 dB
+Filter 1: ON LSC Fc 105 Hz Gain 3.5 dB Q 0.70
+Filter 2: ON PK Fc 1000 Hz Gain -2.25 dB Q 1.41
+Filter 3: OFF HSC Fc 9500 Hz Gain 4.0 dB Q 0.71
+";
+        let parsed = parse_autoeq_txt(profile).expect("valid AutoEQ profile");
+        assert_eq!(parsed.bands.len(), 3);
+        assert!((parsed.preamp_db - (-5.2)).abs() < 1e-6);
+        assert!(parsed.bands[0].enabled);
+        assert_eq!(parsed.bands[0].filter_type, EqFilterType::LowShelf);
+        assert!(!parsed.bands[2].enabled);
+        assert_eq!(parsed.bands[2].filter_type, EqFilterType::HighShelf);
+
+        let exported = export_autoeq_txt(&parsed);
+        let reparsed = parse_autoeq_txt(&exported).expect("re-parse exported AutoEQ");
+        assert_eq!(reparsed.bands.len(), 3);
+        assert!((reparsed.preamp_db - parsed.preamp_db).abs() < 1e-2);
+        assert!((reparsed.bands[1].gain_db - (-2.25)).abs() < 1e-2);
+
+        assert!(parse_autoeq_txt("# empty\nPreamp: -2.0 dB\n").is_err());
+        assert!(parse_autoeq_txt("Preamp: bad dB\nFilter 1: ON PK Fc 100 Hz Gain 1 dB Q 1\n").is_err());
+        assert!(parse_autoeq_txt("Filter 1: ON XYZ Fc 100 Hz Gain 1 dB Q 1\n").is_err());
+    }
+}

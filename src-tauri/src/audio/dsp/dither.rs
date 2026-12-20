@@ -84,3 +84,61 @@ impl TpdfDither {
         scaled.round().clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn off_mode_returns_exact_zero() {
+        let mut dither = TpdfDither::new(DitherMode::Off);
+        assert_eq!(dither.mode(), DitherMode::Off);
+        for _ in 0..1024 {
+            assert_eq!(dither.next_tpdf_lsb(), 0.0);
+        }
+        dither.set_mode(DitherMode::Tpdf);
+        assert_eq!(dither.mode(), DitherMode::Tpdf);
+    }
+
+    #[test]
+    fn tpdf_distribution_bounds_mean_and_triangular_variance() {
+        let mut dither = TpdfDither::new(DitherMode::Tpdf);
+        let n = 100_000usize;
+        let mut sum = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        for _ in 0..n {
+            let v = dither.next_tpdf_lsb();
+            assert!((-1.0..=1.0).contains(&v), "TPDF sample out of bounds: {v}");
+            sum += v;
+            sum_sq += v * v;
+        }
+        let mean = sum / n as f64;
+        let variance = sum_sq / n as f64 - mean * mean;
+        // Sum of two independent U(-0.5, 0.5) has variance 1/12 + 1/12 = 1/6 ≈ 0.1667.
+        assert!(mean.abs() < 0.01, "TPDF mean should be near 0, got {mean}");
+        assert!(
+            (variance - (1.0 / 6.0)).abs() < 0.01,
+            "TPDF variance should be ~0.1667, got {variance}"
+        );
+    }
+
+    #[test]
+    fn quantize_clamping_and_determinism() {
+        let mut d1 = TpdfDither::new(DitherMode::Tpdf);
+        let mut d2 = TpdfDither::new(DitherMode::Tpdf);
+        for i in 0..64 {
+            let x = ((i as f64) / 32.0) - 1.0;
+            assert_eq!(d1.quantize_i16(x), d2.quantize_i16(x));
+            assert_eq!(d1.quantize_i24(x), d2.quantize_i24(x));
+            assert_eq!(d1.quantize_i32(x), d2.quantize_i32(x));
+        }
+
+        assert_eq!(d1.quantize_i16(2.0), i16::MAX);
+        assert_eq!(d1.quantize_i16(-2.0), i16::MIN);
+        assert_eq!(d1.quantize_i24(2.0), 8_388_607);
+        assert_eq!(d1.quantize_i24(-2.0), -8_388_608);
+        assert_eq!(d1.quantize_i32(2.0), i32::MAX);
+        assert_eq!(d1.quantize_i32(-2.0), i32::MIN);
+        assert_eq!(d1.quantize_i32(0.0), 0);
+    }
+}

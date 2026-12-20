@@ -10,17 +10,18 @@ use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::HeapRb;
 use vesper_lib::audio::analysis::{compute_offline_spectrogram, RealtimeFftAnalyzer, FFT_BANDS};
 use vesper_lib::audio::decoder::cue::parse_cue_str;
-use vesper_lib::audio::decoder::open_decoder;
+use vesper_lib::audio::decoder::{open_decoder, open_decoder_with_config};
 use vesper_lib::audio::dsp::dither::TpdfDither;
 use vesper_lib::audio::dsp::eq::{export_autoeq_txt, parse_autoeq_txt, ParametricEq};
 use vesper_lib::audio::dsp::resampler::{resolve_target_sample_rate, VesperResampler};
 use vesper_lib::audio::dsp::DspPipeline;
+use vesper_lib::audio::memory_play::{try_preload_track, MemoryPreloadResult};
 use vesper_lib::audio::output::wasapi_out::{list_output_devices, negotiate_format, open_device};
 use vesper_lib::audio::signal_path::{SignalPath, SignalQuality};
 use vesper_lib::audio::types::{
-    AudioConfig, AudioFormat, CodecKind, DitherMode, DsdMode, EqBand, EqConfig, EqFilterType,
-    FilterPhase, FilterRollOff, OutputMode, ReplayGainMode, StreamFormatDescriptor, TrackRequest,
-    UpsamplingMode,
+    AudioConfig, AudioFormat, CodecKind, DitherMode, DsdMode, DsdPcmConfig, EqBand, EqConfig,
+    EqFilterType, FilterPhase, FilterRollOff, OutputMode, ReplayGainMode, StreamFormatDescriptor,
+    TrackRequest, UpsamplingMode, VolumeMode,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -792,4 +793,200 @@ fn realtime_fft_and_offline_spectrogram_peak_accuracy() {
     assert!(spec.bins.iter().any(|&b| b > 180));
 
     let _ = fs::remove_file(flac_path);
+}
+
+#[test]
+fn bit_perfect_end_to_end_16_and_24_bit_streaming_and_memory_play() {
+    fn bypass_config() -> AudioConfig {
+        let mut cfg = AudioConfig {
+            output_mode: OutputMode::WasapiExclusive,
+            volume_mode: VolumeMode::FixedFullScale,
+            exclusive_volume_linear: 1.0,
+            ..Default::default()
+        };
+        cfg.dsp.hard_bypass = true;
+        cfg.dsp.upsampling = UpsamplingMode::Off;
+        cfg.dsp.replay_gain = ReplayGainMode::Off;
+        cfg.dsp.eq.enabled = false;
+        cfg.dsp.convolution.enabled = false;
+        cfg.dsp.headroom_db = 0.0;
+        cfg
+    }
+
+    fn run_wire_bytes(
+        path: &Path,
+        wire: StreamFormatDescriptor,
+        use_memory_play: bool,
+    ) -> Vec<u8> {
+        let req = TrackRequest::from_path(path);
+        let cfg = bypass_config();
+        let mut dec = open_decoder_with_config(&req, DsdMode::DoP, DsdPcmConfig::default())
+            .expect("open decoder");
+        if use_memory_play {
+            match try_preload_track(dec.as_mut(), 16 * 1024 * 1024).expect("preload track") {
+                MemoryPreloadResult::Cached { decoder, .. } => dec = decoder,
+                MemoryPreloadResult::SkippedOverBudget { .. } => {
+                    panic!("test FLAC must fit inside 16 MiB budget");
+                }
+            }
+        }
+        let mut dsp = DspPipeline::new(
+            dec.format(),
+            &req,
+            &cfg,
+            dec.format().sample_rate,
+            wire,
+            OutputMode::WasapiExclusive,
+        )
+        .expect("build bypass DSP pipeline");
+        assert!(dsp.is_bypass_active(), "Bit-Perfect bypass must stay active");
+
+        let (mut f64_buf, mut i32_buf) = (Vec::new(), Vec::new());
+        let (mut wire_chunk, mut fft_buf) = (Vec::new(), Vec::new());
+        let mut all_wire = Vec::new();
+        while dec.decode_next(&mut f64_buf, &mut i32_buf).expect("decode") > 0 {
+            dsp.process(&f64_buf, &i32_buf, &mut wire_chunk, &mut fft_buf)
+                .expect("process bypass");
+            all_wire.extend_from_slice(&wire_chunk);
+        }
+        dsp.flush(&mut wire_chunk, &mut fft_buf).expect("flush bypass");
+        assert!(wire_chunk.is_empty(), "bypass flush must emit 0 bytes");
+        all_wire
+    }
+
+    // 16-bit stereo pattern exercising min, max, ±1 LSB, alternating signs and zero.
+    let pattern16: Vec<i32> = (0..1024)
+        .flat_map(|i| {
+            let l = match i % 8 {
+                0 => 0,
+                1 => 1,
+                2 => -1,
+                3 => i16::MAX as i32,
+                4 => i16::MIN as i32,
+                5 => 0x5555,
+                6 => -0x5556,
+                _ => ((i * 73) % 65_536) - 32_768,
+            };
+            let r = -l.clamp(-32_767, 32_767);
+            [l, r]
+        })
+        .collect();
+    let p16 = temp_file("bp_e2e_16.flac");
+    write_verbatim_flac(&p16, 44_100, 16, &pattern16);
+    let wire16 = StreamFormatDescriptor {
+        sample_rate: 44_100,
+        channels: 2,
+        bits_per_sample: 16,
+        valid_bits_per_sample: 16,
+        is_float: false,
+        is_dop: false,
+        is_native_dsd: false,
+    };
+    for use_mem in [false, true] {
+        let bytes = run_wire_bytes(&p16, wire16, use_mem);
+        assert_eq!(bytes.len(), pattern16.len() * 2);
+        let unpacked: Vec<i32> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c) as i32)
+            .collect();
+        assert_eq!(
+            unpacked, pattern16,
+            "16-bit bit-perfect mismatch (memory_play={use_mem})"
+        );
+    }
+
+    // 24-bit stereo pattern exercising full 24-bit extremes and ±1 LSB precision.
+    let pattern24: Vec<i32> = (0..1024)
+        .flat_map(|i| {
+            let l = match i % 8 {
+                0 => 0,
+                1 => 1,
+                2 => -1,
+                3 => 8_388_607,
+                4 => -8_388_608,
+                5 => 0x55_AA_55,
+                6 => -0x2A_55_AA,
+                _ => ((i * 19_997) % 16_777_216) - 8_388_608,
+            };
+            let r = -l.clamp(-8_388_607, 8_388_607);
+            [l, r]
+        })
+        .collect();
+    let p24 = temp_file("bp_e2e_24.flac");
+    write_verbatim_flac(&p24, 96_000, 24, &pattern24);
+
+    let wire24_packed = StreamFormatDescriptor {
+        sample_rate: 96_000,
+        channels: 2,
+        bits_per_sample: 24,
+        valid_bits_per_sample: 24,
+        is_float: false,
+        is_dop: false,
+        is_native_dsd: false,
+    };
+    let wire24_in_32 = StreamFormatDescriptor {
+        sample_rate: 96_000,
+        channels: 2,
+        bits_per_sample: 32,
+        valid_bits_per_sample: 24,
+        is_float: false,
+        is_dop: false,
+        is_native_dsd: false,
+    };
+    let wire32 = StreamFormatDescriptor {
+        sample_rate: 96_000,
+        channels: 2,
+        bits_per_sample: 32,
+        valid_bits_per_sample: 32,
+        is_float: false,
+        is_dop: false,
+        is_native_dsd: false,
+    };
+
+    for use_mem in [false, true] {
+        // I24Packed (3 bytes/sample LE, sign-extended from 24-bit).
+        let b_packed = run_wire_bytes(&p24, wire24_packed, use_mem);
+        assert_eq!(b_packed.len(), pattern24.len() * 3);
+        let u_packed: Vec<i32> = b_packed
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8)
+            .collect();
+        assert_eq!(
+            u_packed, pattern24,
+            "24-bit packed bit-perfect mismatch (memory_play={use_mem})"
+        );
+
+        // I24In32 (4 bytes/sample LE, upper 24 bits valid, low byte strictly 0).
+        let b_in32 = run_wire_bytes(&p24, wire24_in_32, use_mem);
+        assert_eq!(b_in32.len(), pattern24.len() * 4);
+        for (idx, chunk) in b_in32.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(chunk[0], 0, "I24In32 LSB padding must remain 0 at sample {idx}");
+            assert_eq!(
+                i32::from_le_bytes(*chunk) >> 8,
+                pattern24[idx],
+                "I24In32 bit-perfect mismatch at sample {idx} (memory_play={use_mem})"
+            );
+        }
+
+        // I32 container carrying exact 24-bit left-aligned samples.
+        let b_i32 = run_wire_bytes(&p24, wire32, use_mem);
+        assert_eq!(b_i32.len(), pattern24.len() * 4);
+        let u_i32: Vec<i32> = b_i32
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c) >> 8)
+            .collect();
+        assert_eq!(
+            u_i32, pattern24,
+            "24-in-I32 bit-perfect mismatch (memory_play={use_mem})"
+        );
+    }
+
+    let _ = fs::remove_file(p16);
+    let _ = fs::remove_file(p24);
 }

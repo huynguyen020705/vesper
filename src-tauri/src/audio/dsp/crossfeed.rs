@@ -108,3 +108,103 @@ impl Bs2bCrossfeed {
         self.last_hi = [0.0; 2];
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::types::CrossfeedPreset;
+
+    fn left_only_sine(sr: u32, frames: usize, freq_hz: f64) -> Vec<f64> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let l = 0.5 * (2.0 * PI * freq_hz * i as f64 / sr as f64).sin();
+            out.push(l);
+            out.push(0.0);
+        }
+        out
+    }
+
+    fn right_rms_after(buf: &[f64], skip_frames: usize) -> f64 {
+        let mut sum = 0.0_f64;
+        let mut count = 0usize;
+        for frame in buf.as_chunks::<2>().0.iter().skip(skip_frames) {
+            sum += frame[1] * frame[1];
+            count += 1;
+        }
+        (sum / count.max(1) as f64).sqrt()
+    }
+
+    #[test]
+    fn off_and_non_stereo_are_bit_exact_noop() {
+        let original = vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
+        let mut off_cf = Bs2bCrossfeed::new(48_000, CrossfeedConfig::default());
+        assert!(!off_cf.is_enabled());
+        let mut buf = original.clone();
+        off_cf.process_in_place(&mut buf, 2);
+        assert_eq!(buf, original);
+
+        let mut on_cf = Bs2bCrossfeed::new(
+            48_000,
+            CrossfeedConfig {
+                preset: CrossfeedPreset::Default,
+                ..Default::default()
+            },
+        );
+        assert!(on_cf.is_enabled());
+        let mut mono = original.clone();
+        on_cf.process_in_place(&mut mono, 1);
+        assert_eq!(mono, original);
+        let mut quad = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let quad_orig = quad.clone();
+        on_cf.process_in_place(&mut quad, 4);
+        assert_eq!(quad, quad_orig);
+    }
+
+    #[test]
+    fn presets_bleed_low_freq_and_attenuate_high_freq() {
+        for preset in [
+            CrossfeedPreset::Default,
+            CrossfeedPreset::ChuMoy,
+            CrossfeedPreset::JanMeier,
+        ] {
+            let cfg = CrossfeedConfig {
+                preset,
+                ..Default::default()
+            };
+            let mut cf_lo = Bs2bCrossfeed::new(48_000, cfg);
+            let mut lo = left_only_sine(48_000, 4096, 100.0);
+            cf_lo.process_in_place(&mut lo, 2);
+            let r_lo = right_rms_after(&lo, 1024);
+
+            let mut cf_hi = Bs2bCrossfeed::new(48_000, cfg);
+            let mut hi = left_only_sine(48_000, 4096, 8000.0);
+            cf_hi.process_in_place(&mut hi, 2);
+            let r_hi = right_rms_after(&hi, 1024);
+
+            assert!(r_lo > 0.05, "{preset:?}: expected LF crossfeed bleed, got {r_lo}");
+            assert!(
+                r_lo > r_hi * 4.0,
+                "{preset:?}: LF bleed ({r_lo}) must greatly exceed HF bleed ({r_hi})"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_clears_filter_state() {
+        let cfg = CrossfeedConfig {
+            preset: CrossfeedPreset::Default,
+            ..Default::default()
+        };
+        let mut cf = Bs2bCrossfeed::new(48_000, cfg);
+        let mut warm = left_only_sine(48_000, 512, 200.0);
+        cf.process_in_place(&mut warm, 2);
+        cf.reset();
+
+        let mut fresh = Bs2bCrossfeed::new(48_000, cfg);
+        let mut a = left_only_sine(48_000, 256, 350.0);
+        let mut b = a.clone();
+        cf.process_in_place(&mut a, 2);
+        fresh.process_in_place(&mut b, 2);
+        assert_eq!(a, b);
+    }
+}

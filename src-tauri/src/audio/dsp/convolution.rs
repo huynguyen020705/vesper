@@ -302,3 +302,106 @@ impl PartitionedConvolver {
         self.out_read_idx = 0;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn direct_convolve(x: &[f64], h: &[f64]) -> Vec<f64> {
+        let mut y = vec![0.0_f64; x.len()];
+        for n in 0..x.len() {
+            let mut acc = 0.0_f64;
+            for (k, &hk) in h.iter().enumerate() {
+                if n >= k {
+                    acc += x[n - k] * hk;
+                }
+            }
+            y[n] = acc;
+        }
+        y
+    }
+
+    fn make_test_stereo(frames: usize) -> Vec<f64> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64;
+            out.push(0.4 * (t * 0.071).sin() + 0.15 * (t * 0.233).cos());
+            out.push(-0.35 * (t * 0.097).cos() + 0.2 * (t * 0.191).sin());
+        }
+        out
+    }
+
+    #[test]
+    fn partitioned_matches_direct_stereo_convolution() {
+        let ir_l = vec![0.5, -0.25, 0.125, 0.0625, -0.04, 0.02, 0.01];
+        let ir_r = vec![0.3, 0.2, -0.15, 0.1, -0.05, 0.03];
+        let gain = 0.8;
+        let frames = PARTITION_SIZE * 4;
+        let input = make_test_stereo(frames);
+        let in_l: Vec<f64> = input.iter().step_by(2).copied().collect();
+        let in_r: Vec<f64> = input.iter().skip(1).step_by(2).copied().collect();
+        let ref_l = direct_convolve(&in_l, &ir_l);
+        let ref_r = direct_convolve(&in_r, &ir_r);
+
+        let mut conv = PartitionedConvolver::new_from_planar(&[ir_l, ir_r], gain);
+        let mut out = input.clone();
+        conv.process_in_place(&mut out, 2);
+
+        let mut max_err = 0.0_f64;
+        let valid_frames = frames - PARTITION_SIZE;
+        for i in 0..valid_frames {
+            let out_idx = i + PARTITION_SIZE;
+            let el = (out[out_idx * 2] - ref_l[i] * gain).abs();
+            let er = (out[out_idx * 2 + 1] - ref_r[i] * gain).abs();
+            max_err = max_err.max(el).max(er);
+        }
+        assert!(max_err < 1e-12, "stereo convolution max_err={max_err:e}");
+    }
+
+    #[test]
+    fn partitioned_matches_direct_true_stereo_convolution() {
+        let ir_ll = vec![0.5, -0.1, 0.05];
+        let ir_lr = vec![0.2, 0.08, -0.03];
+        let ir_rl = vec![-0.15, 0.06, 0.02];
+        let ir_rr = vec![0.45, 0.12, -0.04];
+        let frames = PARTITION_SIZE * 3;
+        let input = make_test_stereo(frames);
+        let in_l: Vec<f64> = input.iter().step_by(2).copied().collect();
+        let in_r: Vec<f64> = input.iter().skip(1).step_by(2).copied().collect();
+
+        let ll = direct_convolve(&in_l, &ir_ll);
+        let rl = direct_convolve(&in_r, &ir_rl);
+        let rr = direct_convolve(&in_r, &ir_rr);
+        let lr = direct_convolve(&in_l, &ir_lr);
+
+        let mut conv =
+            PartitionedConvolver::new_from_planar(&[ir_ll, ir_lr, ir_rl, ir_rr], 1.0);
+        let mut out = input.clone();
+        conv.process_in_place(&mut out, 2);
+
+        let mut max_err = 0.0_f64;
+        for i in 0..(frames - PARTITION_SIZE) {
+            let out_idx = i + PARTITION_SIZE;
+            let el = (out[out_idx * 2] - (ll[i] + rl[i])).abs();
+            let er = (out[out_idx * 2 + 1] - (rr[i] + lr[i])).abs();
+            max_err = max_err.max(el).max(er);
+        }
+        assert!(max_err < 1e-12, "true-stereo convolution max_err={max_err:e}");
+    }
+
+    #[test]
+    fn reset_clears_overlap_and_fdl() {
+        let ir = vec![vec![0.7, -0.2, 0.1]];
+        let mut conv = PartitionedConvolver::new_from_planar(&ir, 1.0);
+        let mut warm = make_test_stereo(PARTITION_SIZE * 2 + 37);
+        conv.process_in_place(&mut warm, 2);
+        conv.reset();
+
+        let mut fresh = PartitionedConvolver::new_from_planar(&ir, 1.0);
+        let mut a = make_test_stereo(PARTITION_SIZE * 2);
+        let mut b = a.clone();
+        conv.process_in_place(&mut a, 2);
+        fresh.process_in_place(&mut b, 2);
+        assert_eq!(a, b);
+    }
+}

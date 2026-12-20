@@ -190,3 +190,77 @@ fn extract_quoted_or_first(s: &str) -> Option<&str> {
         trimmed.split_whitespace().next()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cue_index00_index01_end_frames_and_track_request() {
+        let cue = "\
+REM GENRE Jazz
+PERFORMER \"Bill Evans\"
+TITLE \"Sunday at the Village Vanguard\"
+FILE \"album.flac\" WAVE
+  TRACK 01 AUDIO
+    TITLE \"Gloria's Step\"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE \"My Man's Gone Now\"
+    PERFORMER \"Bill Evans Trio\"
+    INDEX 00 06:08:50
+    INDEX 01 06:10:00
+";
+        let sheet = parse_cue_str(cue, Path::new(r"C:\Music")).expect("valid CUE");
+        assert_eq!(sheet.performer.as_deref(), Some("Bill Evans"));
+        assert_eq!(sheet.title.as_deref(), Some("Sunday at the Village Vanguard"));
+        assert_eq!(sheet.tracks.len(), 2);
+
+        let t1 = &sheet.tracks[0];
+        let t2 = &sheet.tracks[1];
+        assert_eq!(t1.end_frames, Some((6 * 60 + 10) * 75));
+        assert_eq!(t2.index00_frames, Some((6 * 60 + 8) * 75 + 50));
+        assert_eq!(t2.end_frames, None);
+        assert_eq!(t2.performer.as_deref(), Some("Bill Evans Trio"));
+
+        let req = t1.to_track_request(44_100);
+        assert_eq!(req.start_frame, Some(0));
+        assert_eq!(req.end_frame, Some(370 * 44_100));
+        assert_eq!(req.path, PathBuf::from(r"C:\Music\album.flac"));
+    }
+
+    #[test]
+    fn parse_cue_file_strips_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!("vesper_cue_bom_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cue_path = dir.join("bom.cue");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(
+            b"FILE \"disc.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"B\xc3\xb6m\"\n    INDEX 01 00:02:00\n",
+        );
+        std::fs::write(&cue_path, bytes).expect("write bom cue");
+
+        let sheet = parse_cue_file(&cue_path).expect("parse BOM cue");
+        assert_eq!(sheet.tracks.len(), 1);
+        assert_eq!(sheet.tracks[0].title.as_deref(), Some("Böm"));
+        assert_eq!(sheet.tracks[0].index01_frames, 150);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_cue_rejects_invalid_inputs() {
+        let base = Path::new(".");
+        assert!(parse_cue_str("", base).is_err());
+        assert!(parse_cue_str("TRACK 01 AUDIO\nINDEX 01 00:00:00\n", base).is_err());
+        assert!(
+            parse_cue_str("FILE \"a.flac\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:65:00\n", base).is_err()
+        );
+        assert!(
+            parse_cue_str("FILE \"a.flac\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:75\n", base).is_err()
+        );
+        assert!(
+            parse_cue_str("FILE \"a.flac\" WAVE\nTRACK XX AUDIO\nINDEX 01 00:00:00\n", base).is_err()
+        );
+    }
+}

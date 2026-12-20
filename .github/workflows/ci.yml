@@ -38,3 +38,7 @@ jobs:
       - name: Run Rust test suite
         working-directory: src-tauri
         run: cargo test -- --nocapture
+
+      - name: Run heavy resampler precision tests (release)
+        working-directory: src-tauri
+        run: cargo test --release -- --ignored --nocapture
