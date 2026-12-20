@@ -602,12 +602,48 @@ fn run_decoder_orchestrator(
             .is_some_and(JoinHandle::is_finished);
         if render_finished && let Some(mut finished) = session.take() {
             let reason = finished.render_join.take().and_then(|j| j.join().ok());
-            if let Some(StreamExitReason::DeviceLost { device_id, reason }) = reason {
-                set_state(&telemetry, &event_tx, PlaybackState::Paused);
-                let _ = event_tx.try_send(AudioEngineEvent::DeviceLost { device_id, reason });
-            } else if let Some(StreamExitReason::Error(msg)) = reason {
-                set_state(&telemetry, &event_tx, PlaybackState::Stopped);
-                let _ = event_tx.try_send(AudioEngineEvent::Error { message: msg });
+            match reason {
+                Some(StreamExitReason::Reconfigure) => {
+                    let req = finished.req.clone();
+                    let cur_ms = {
+                        let sr = telemetry
+                            .active_sample_rate
+                            .load(Ordering::Relaxed)
+                            .max(1) as u64;
+                        let off_ms = telemetry.position_offset_ms.load(Ordering::Relaxed);
+                        let played = telemetry.rt.played_frames.load(Ordering::Relaxed);
+                        off_ms.saturating_add((played * 1000) / sr)
+                    };
+                    telemetry.position_offset_ms.store(cur_ms, Ordering::Relaxed);
+                    let mut dec = finished.decoder;
+                    let target_frame = (cur_ms * dec.format().sample_rate as u64) / 1000;
+                    let _ = dec.seek(target_frame);
+                    match open_session(
+                        req,
+                        Some(dec),
+                        finished.ram_cached_bytes,
+                        &config,
+                        &telemetry,
+                        &event_tx,
+                    ) {
+                        Ok(s) => session = Some(s),
+                        Err(e) => {
+                            set_state(&telemetry, &event_tx, PlaybackState::Stopped);
+                            let _ = event_tx.try_send(AudioEngineEvent::Error {
+                                message: e.to_string(),
+                            });
+                        }
+                    }
+                }
+                Some(StreamExitReason::DeviceLost { device_id, reason }) => {
+                    set_state(&telemetry, &event_tx, PlaybackState::Paused);
+                    let _ = event_tx.try_send(AudioEngineEvent::DeviceLost { device_id, reason });
+                }
+                Some(StreamExitReason::Error(msg)) => {
+                    set_state(&telemetry, &event_tx, PlaybackState::Stopped);
+                    let _ = event_tx.try_send(AudioEngineEvent::Error { message: msg });
+                }
+                _ => {}
             }
             continue;
         }

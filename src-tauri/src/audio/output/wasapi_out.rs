@@ -75,6 +75,8 @@ pub struct RtControl {
     pub played_frames: AtomicU64,
     /// Number of buffer underrun events detected during playback.
     pub underrun_count: AtomicU64,
+    /// Total silent frames inserted due to buffer underruns (excluding drain-at-EOF).
+    pub underrun_frames: AtomicU64,
 }
 
 impl Default for RtControl {
@@ -87,6 +89,7 @@ impl Default for RtControl {
             shared_volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             played_frames: AtomicU64::new(0),
             underrun_count: AtomicU64::new(0),
+            underrun_frames: AtomicU64::new(0),
         }
     }
 }
@@ -519,8 +522,10 @@ pub fn run_wasapi_render_loop(
                 rt.played_frames.fetch_add(real_frames, Ordering::Relaxed);
                 break StreamExitReason::Stopped;
             }
-            if read_bytes > 0 {
+            let missing_frames = ((bytes_needed - read_bytes) / block_align.max(1)) as u64;
+            if missing_frames > 0 {
                 rt.underrun_count.fetch_add(1, Ordering::Relaxed);
+                rt.underrun_frames.fetch_add(missing_frames, Ordering::Relaxed);
             }
         }
 
