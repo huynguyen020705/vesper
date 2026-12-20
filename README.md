@@ -13,7 +13,7 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [What's New](#whats-new-in-v046) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Download](#download--installation) · [What's New](#whats-new-in-v047) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
 
 </div>
 
@@ -27,7 +27,18 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 
 ---
 
-## What's New in v0.4.6
+## What's New in v0.4.7
+
+Critical startup hotfix:
+
+- **Fixed Startup Flash / Black Screen (`v0.4.6` Regression):** Moves `useLayoutEffect` above the `EmptyState` early return in `MainView.tsx` so React's Rules of Hooks are never violated when library hydration finishes.
+- **Top-Level Error Boundary:** Wraps `<App />` in a styled React `ErrorBoundary` with a Reload button so any unexpected UI render exception surfaces cleanly instead of blanking the screen.
+
+---
+
+## Previous Releases
+
+### Earlier in v0.4.6
 
 Library browsing polish and smart album grouping:
 
@@ -35,8 +46,6 @@ Library browsing polish and smart album grouping:
 - **Unified Split-Album Grouping:** Groups tracks sharing the same Unicode-normalized album title via Union-Find across featured/collaborating artist tokens (e.g., `Wren Evans` + `Wren Evans; itsnk`), shared content-hashed cover art, or dedicated album subfolders — merging split albums immediately on existing SQLite libraries without rescanning while keeping unrelated same-title albums and `Unknown Album` separate.
 
 ---
-
-## Previous Releases
 
 ### Earlier in v0.4.5
 
@@ -199,9 +208,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.6_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.6_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.6_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.7_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.7_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.7_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.

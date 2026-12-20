@@ -209,6 +209,32 @@ export function MainView() {
     );
   }, [selectedArtist, tracks]);
 
+  const showBack =
+    selectedAlbum !== null ||
+    selectedArtist !== null ||
+    selectedFolder !== null ||
+    selectedPlaylistId !== null ||
+    selectedSmartPlaylistId !== null;
+
+  useLayoutEffect(() => {
+    if (showBack || (watchedFolders.length === 0 && tracks.length === 0)) return;
+    if (activeNav === "folders" && foldersScrollRef.current) {
+      foldersScrollRef.current.scrollTop = getSavedScroll("folders");
+    } else if (activeNav === "playlists" && playlistsScrollRef.current) {
+      playlistsScrollRef.current.scrollTop = getSavedScroll("playlists");
+    } else if (activeNav === "history" && historyScrollRef.current) {
+      historyScrollRef.current.scrollTop = getSavedScroll("history");
+    }
+  }, [
+    showBack,
+    activeNav,
+    watchedFolders.length,
+    tracks.length,
+    folderTree.length,
+    playlists.length,
+    historyEntries.length,
+  ]);
+
   if (watchedFolders.length === 0 && tracks.length === 0) {
     return (
       <main className="flex-1 bg-[#0A0B0D] overflow-hidden">
@@ -241,24 +267,6 @@ export function MainView() {
                       : activeNav === "history"
                         ? "History & Stats"
                         : "All Tracks";
-
-  const showBack =
-    selectedAlbum !== null ||
-    selectedArtist !== null ||
-    selectedFolder !== null ||
-    selectedPlaylistId !== null ||
-    selectedSmartPlaylistId !== null;
-
-  useLayoutEffect(() => {
-    if (showBack) return;
-    if (activeNav === "folders" && foldersScrollRef.current) {
-      foldersScrollRef.current.scrollTop = getSavedScroll("folders");
-    } else if (activeNav === "playlists" && playlistsScrollRef.current) {
-      playlistsScrollRef.current.scrollTop = getSavedScroll("playlists");
-    } else if (activeNav === "history" && historyScrollRef.current) {
-      historyScrollRef.current.scrollTop = getSavedScroll("history");
-    }
-  }, [showBack, activeNav, folderTree.length, playlists.length, historyEntries.length]);
 
   const handleBack = () => {
     goBack();
