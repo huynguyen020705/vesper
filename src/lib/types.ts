@@ -230,13 +230,65 @@ export interface ScanProgress {
   currentFile: string;
 }
 
+export type QueueOrigin = "user" | "autoDj";
+
+export interface QueueEntry {
+  track: TrackRecord;
+  origin: QueueOrigin;
+}
+
+export interface QueueSnapshot {
+  entries: QueueEntry[];
+  currentIndex: number | null;
+  autoDjEnabled: boolean;
+  shuffle: boolean;
+}
+
+export type AutoDjSource =
+  | { kind: "allLibrary" }
+  | { kind: "smartPlaylist"; id: number }
+  | { kind: "playlist"; id: number }
+  | { kind: "folder"; path: string }
+  | { kind: "favorites" };
+
+export type AutoDjSelectionMode =
+  | "balanced"
+  | "preferFavorites"
+  | "rediscover"
+  | "recentlyAdded"
+  | "highDynamicRange";
+
+export type AutoDjUnit = "track" | "album";
+
+export interface AutoDjConfig {
+  enabled: boolean;
+  source: AutoDjSource;
+  customFilter: FocusFilter | null;
+  selectionMode: AutoDjSelectionMode;
+  unit: AutoDjUnit;
+  initialSize: number;
+  maintainUpcoming: number;
+  retainHistory: number;
+  minArtistGap: number;
+  minAlbumGap: number;
+  noRepeatTrackHours: number;
+  similarityEnabled: boolean;
+  sameGenreWeight: number;
+  eraProximityWeight: number;
+  drProximityWeight: number;
+  sameSampleRateFamily: boolean;
+  artistBias: number;
+}
+
 export interface PlayerSnapshot {
   state: PlaybackState;
   currentTrack: TrackRecord | null;
   queue: TrackRecord[];
+  queueEntries: QueueEntry[];
   currentIndex: number | null;
   shuffle: boolean;
   repeat: RepeatMode;
+  autoDjEnabled: boolean;
   positionMs: number;
 }
 
@@ -354,5 +406,5 @@ export type NavView =
   | "history";
 
 export type DrawerKind = "output" | "signal" | "eq" | "lyrics-queue" | null;
-export type LyricsQueueTab = "lyrics" | "queue";
+export type LyricsQueueTab = "lyrics" | "queue" | "auto-dj";
 export type TrackSortField = "title" | "artist" | "album";

@@ -19,8 +19,10 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Sparkles,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { subscribeFftFrames } from "@/lib/fftHub";
@@ -220,18 +222,22 @@ export function NowPlayingView() {
   const setOpen = useUiStore((s) => s.setNowPlayingOpen);
   const activeDrawer = useUiStore((s) => s.activeDrawer);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
+  const openLyricsQueueTab = useUiStore((s) => s.openLyricsQueueTab);
 
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const state = usePlayerStore((s) => s.state);
   const queue = usePlayerStore((s) => s.queue);
+  const queueEntries = usePlayerStore((s) => s.queueEntries);
   const currentIndex = usePlayerStore((s) => s.currentIndex);
   const shuffle = usePlayerStore((s) => s.shuffle);
+  const autoDjEnabled = usePlayerStore((s) => s.autoDjEnabled);
   const repeat = usePlayerStore((s) => s.repeat);
   const playTracks = usePlayerStore((s) => s.playTracks);
+  const removeFromQueue = usePlayerStore((s) => s.removeFromQueue);
   const togglePlay = usePlayerStore((s) => s.togglePlay);
   const next = usePlayerStore((s) => s.next);
   const prev = usePlayerStore((s) => s.prev);
-  const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
+  const cycleShuffleMode = usePlayerStore((s) => s.cycleShuffleMode);
   const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
 
   const config = useAudioConfigStore((s) => s.config);
@@ -738,36 +744,61 @@ export function NowPlayingView() {
 
             {panelTab === "queue" && (
               <div className="h-full overflow-y-auto py-2 divide-y divide-white/[0.04]">
-                {queue.length === 0 ? (
+                {queueEntries.length === 0 ? (
                   <div className="flex h-full items-center justify-center text-sm text-[#5B6069]">
                     Queue is empty
                   </div>
                 ) : (
-                  queue.map((t, i) => (
-                    <button
-                      key={`${t.id}-${i}`}
-                      type="button"
-                      onClick={() => void playTracks(queue, i)}
-                      className={cn(
-                        "flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-white/[0.04]",
-                        i === currentIndex
-                          ? "bg-[#818CF8]/12 text-[#C7D2FE]"
-                          : "text-[#D1D5DB]",
-                      )}
-                    >
-                      <div className="min-w-0 pr-3">
-                        <div className="truncate text-[13.5px] font-medium">
-                          {t.title}
-                        </div>
-                        <div className="truncate text-[12px] text-[#8A8F98]">
-                          {t.artist} · {t.album}
+                  queueEntries.map((entry, i) => {
+                    const t = entry.track;
+                    const isCurrent = i === currentIndex;
+                    return (
+                      <div
+                        key={`${t.id}-${i}`}
+                        className={cn(
+                          "group flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition-colors hover:bg-white/[0.04]",
+                          isCurrent
+                            ? "bg-[#818CF8]/12 text-[#C7D2FE]"
+                            : "text-[#D1D5DB]",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void playTracks(queue, i)}
+                          className="min-w-0 flex-1 pr-3 text-left"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[13.5px] font-medium">
+                              {t.title}
+                            </span>
+                            {entry.origin === "autoDj" && (
+                              <span className="shrink-0 rounded border border-[#818CF8]/35 bg-[#818CF8]/12 px-1 py-[1px] text-[9px] font-semibold tracking-[0.04em] text-[#A5B4FC]">
+                                AUTO
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate text-[12px] text-[#8A8F98]">
+                            {t.artist} · {t.album}
+                          </div>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span className="text-[11px] tabular-mono text-[#8A8F98]">
+                            {formatDurationMs(t.durationMs)}
+                          </span>
+                          {!isCurrent && (
+                            <button
+                              type="button"
+                              onClick={() => void removeFromQueue(i)}
+                              className="rounded p-0.5 text-[#5B6069] opacity-0 transition-opacity hover:bg-white/[0.08] hover:text-[#F3F4F6] group-hover:opacity-100"
+                              title="Remove from queue"
+                            >
+                              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            </button>
+                          )}
                         </div>
                       </div>
-                      <span className="shrink-0 text-[11px] tabular-mono text-[#8A8F98]">
-                        {formatDurationMs(t.durationMs)}
-                      </span>
-                    </button>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -852,11 +883,31 @@ export function NowPlayingView() {
             <Button
               variant="ghost"
               size="icon"
-              onClick={() => void toggleShuffle()}
-              className={shuffle ? "text-[#818CF8]" : undefined}
-              title="Shuffle"
+              onClick={() => void cycleShuffleMode()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                openLyricsQueueTab("auto-dj");
+              }}
+              className={cn(
+                "relative",
+                autoDjEnabled || shuffle ? "text-[#818CF8]" : undefined,
+              )}
+              title={
+                autoDjEnabled
+                  ? "Auto-DJ active — click to turn off, right-click for settings (Ctrl+B)"
+                  : shuffle
+                    ? "Shuffle active — click for Auto-DJ, right-click for Auto-DJ settings"
+                    : "Off — click for Shuffle, right-click for Auto-DJ settings"
+              }
             >
-              <Shuffle className="h-4 w-4" strokeWidth={1.5} />
+              {autoDjEnabled ? (
+                <>
+                  <Sparkles className="h-4 w-4" strokeWidth={1.5} />
+                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[#34D399]" />
+                </>
+              ) : (
+                <Shuffle className="h-4 w-4" strokeWidth={1.5} />
+              )}
             </Button>
             <Button
               variant="ghost"

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use windows::core::HSTRING;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
@@ -23,7 +23,7 @@ use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
 
 use crate::audio::PlaybackState;
 use crate::library::TrackRecord;
-use crate::state::{track_to_request, AppState};
+use crate::state::AppState;
 
 /// Thread-safe handle wrapping Windows SMTC for the main application window.
 #[derive(Clone, Default)]
@@ -163,43 +163,10 @@ fn dispatch_smtc_button(app: &AppHandle, button: SystemMediaTransportControlsBut
         SystemMediaTransportControlsButton::Pause => state.engine.pause(),
         SystemMediaTransportControlsButton::Stop => state.engine.stop(),
         SystemMediaTransportControlsButton::Next => {
-            let next = {
-                let mut q = state.queue.lock();
-                let Some(idx) = q.next_index() else {
-                    return;
-                };
-                q.current_index = Some(idx);
-                q.tracks.get(idx).cloned()
-            };
-            if let Some(track) = next {
-                let _ = state.engine.play_track(track_to_request(&track));
-                state.engine.resume();
-                state.sync_gapless_preload();
-                let _ = app.emit("player://progress", 0_u64);
-                let _ = app.emit("player://track-changed", &track);
-            }
+            let _ = state.advance_next_track(app);
         }
         SystemMediaTransportControlsButton::Previous => {
-            if state.engine.position_ms() > 3000 {
-                state.engine.seek(0);
-                let _ = app.emit("player://progress", 0_u64);
-                return;
-            }
-            let prev = {
-                let mut q = state.queue.lock();
-                let Some(idx) = q.prev_index() else {
-                    return;
-                };
-                q.current_index = Some(idx);
-                q.tracks.get(idx).cloned()
-            };
-            if let Some(track) = prev {
-                let _ = state.engine.play_track(track_to_request(&track));
-                state.engine.resume();
-                state.sync_gapless_preload();
-                let _ = app.emit("player://progress", 0_u64);
-                let _ = app.emit("player://track-changed", &track);
-            }
+            let _ = state.go_prev_track(app);
         }
         _ => {}
     }

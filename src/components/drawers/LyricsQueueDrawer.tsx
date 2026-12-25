@@ -1,14 +1,37 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Drawer } from "vaul";
-import { ListMusic, X } from "lucide-react";
+import { ListMusic, RefreshCw, Sparkles, X } from "lucide-react";
 import { api } from "@/lib/tauri";
 import { formatDurationMs } from "@/lib/format";
-import type { LyricLine, LyricsPayload, LyricsQueueTab } from "@/lib/types";
+import type {
+  AutoDjConfig,
+  AutoDjSelectionMode,
+  AutoDjSource,
+  AutoDjUnit,
+  FocusFilter,
+  FolderNode,
+  LyricLine,
+  LyricsPayload,
+  LyricsQueueTab,
+  QueueEntry,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useLibraryStore } from "@/stores/useLibraryStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
 import { useProgressStore } from "@/stores/useProgressStore";
 import { useUiStore } from "@/stores/useUiStore";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 interface WordWindow {
@@ -367,6 +390,571 @@ export function SyncedLyricsPanel({
   );
 }
 
+const DEFAULT_FOCUS_FILTER: FocusFilter = {
+  codecs: [],
+  genres: [],
+  onlyFavorites: false,
+  onlyHires: false,
+  onlyDsd: false,
+  minDr: null,
+};
+
+function flattenFolders(nodes: FolderNode[]): Array<{ path: string; label: string }> {
+  const out: Array<{ path: string; label: string }> = [];
+  for (const root of nodes) {
+    out.push({ path: root.path, label: root.name });
+    for (const child of root.children) {
+      out.push({ path: child.path, label: `${root.name} / ${child.name}` });
+    }
+  }
+  return out;
+}
+
+function QueueRow({
+  entry,
+  index,
+  isCurrent,
+  onPlay,
+  onRemove,
+}: {
+  entry: QueueEntry;
+  index: number;
+  isCurrent: boolean;
+  onPlay: (index: number) => void;
+  onRemove?: (index: number) => void;
+}) {
+  const t = entry.track;
+  return (
+    <div
+      className={cn(
+        "group flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-white/[0.04]",
+        isCurrent ? "bg-[#818CF8]/12 text-[#C7D2FE]" : "text-[#D1D5DB]",
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => onPlay(index)}
+        className="min-w-0 flex-1 pr-3 text-left"
+      >
+        <div className="flex items-center gap-1.5">
+          <span className="truncate font-medium">{t.title}</span>
+          {entry.origin === "autoDj" && (
+            <span className="shrink-0 rounded border border-[#818CF8]/35 bg-[#818CF8]/12 px-1 py-[1px] text-[9px] font-semibold tracking-[0.04em] text-[#A5B4FC]">
+              AUTO
+            </span>
+          )}
+        </div>
+        <div className="truncate text-[11.5px] text-[#8A8F98]">
+          {t.artist} · {t.album}
+        </div>
+      </button>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <span className="text-[11px] tabular-mono text-[#8A8F98]">
+          {formatDurationMs(t.durationMs)}
+        </span>
+        {onRemove && !isCurrent && (
+          <button
+            type="button"
+            onClick={() => onRemove(index)}
+            className="rounded p-0.5 text-[#5B6069] opacity-0 transition-opacity hover:bg-white/[0.08] hover:text-[#F3F4F6] group-hover:opacity-100"
+            title="Remove from queue"
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AutoDjSettingsPanel() {
+  const autoDjConfig = usePlayerStore((s) => s.autoDjConfig);
+  const autoDjEnabled = usePlayerStore((s) => s.autoDjEnabled);
+  const toggleAutoDj = usePlayerStore((s) => s.toggleAutoDj);
+  const updateAutoDjConfig = usePlayerStore((s) => s.updateAutoDjConfig);
+  const regenerateAutoDjUpcoming = usePlayerStore((s) => s.regenerateAutoDjUpcoming);
+
+  const playlists = useLibraryStore((s) => s.playlists);
+  const smartPlaylists = useLibraryStore((s) => s.smartPlaylists);
+  const folderTree = useLibraryStore((s) => s.folderTree);
+
+  const flatFolders = useMemo(() => flattenFolders(folderTree), [folderTree]);
+
+  if (!autoDjConfig) {
+    return (
+      <div className="py-12 text-center text-[13px] text-[#5B6069]">
+        Loading Auto-DJ configuration...
+      </div>
+    );
+  }
+
+  const patch = (partial: Partial<AutoDjConfig>) => {
+    void updateAutoDjConfig({ ...autoDjConfig, ...partial });
+  };
+
+  const patchFilter = (partial: Partial<FocusFilter>) => {
+    const next: FocusFilter = {
+      ...DEFAULT_FOCUS_FILTER,
+      ...(autoDjConfig.customFilter ?? {}),
+      ...partial,
+    };
+    const isEmpty =
+      next.codecs.length === 0 &&
+      next.genres.length === 0 &&
+      !next.onlyFavorites &&
+      !next.onlyHires &&
+      !next.onlyDsd &&
+      (next.minDr === null || next.minDr === undefined);
+    patch({ customFilter: isEmpty ? null : next });
+  };
+
+  const handleSourceKindChange = (kind: AutoDjSource["kind"]) => {
+    let source: AutoDjSource = { kind: "allLibrary" };
+    if (kind === "favorites") {
+      source = { kind: "favorites" };
+    } else if (kind === "playlist") {
+      source = { kind: "playlist", id: playlists[0]?.id ?? 0 };
+    } else if (kind === "smartPlaylist") {
+      source = { kind: "smartPlaylist", id: smartPlaylists[0]?.id ?? 0 };
+    } else if (kind === "folder") {
+      source = { kind: "folder", path: flatFolders[0]?.path ?? "" };
+    }
+    patch({ source });
+  };
+
+  const filter = autoDjConfig.customFilter ?? DEFAULT_FOCUS_FILTER;
+
+  return (
+    <div className="max-h-[54vh] space-y-5 overflow-y-auto pr-1 pt-2 pb-2 text-[12.5px]">
+      {/* Master Enable + Regenerate */}
+      <div className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-[#0A0B0D]/60 px-4 py-3">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2">
+            <Sparkles
+              className={cn(
+                "h-3.5 w-3.5",
+                autoDjEnabled ? "text-[#34D399]" : "text-[#8A8F98]",
+              )}
+              strokeWidth={1.5}
+            />
+            <span className="font-medium text-[#F3F4F6]">Local Auto-DJ</span>
+            {autoDjEnabled && <Badge variant="bitperfect">ACTIVE</Badge>}
+          </div>
+          <p className="text-[11.5px] text-[#8A8F98]">
+            100% offline queue curation using SQLite metadata & gapless preload.
+          </p>
+        </div>
+        <div className="flex items-center gap-2.5">
+          {autoDjEnabled && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void regenerateAutoDjUpcoming()}
+              title="Regenerate upcoming Auto-DJ tracks (keeps your manual queue)"
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+              <span>Regenerate</span>
+            </Button>
+          )}
+          <Switch
+            checked={autoDjEnabled}
+            onCheckedChange={(checked) => void toggleAutoDj(checked)}
+          />
+        </div>
+      </div>
+
+      {/* Source & Selection Strategy */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="space-y-1.5">
+          <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Source Pool
+          </label>
+          <Select
+            value={autoDjConfig.source.kind}
+            onValueChange={(v) => handleSourceKindChange(v as AutoDjSource["kind"])}
+          >
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="allLibrary">All Library</SelectItem>
+              <SelectItem value="favorites">Favorites</SelectItem>
+              <SelectItem value="smartPlaylist" disabled={smartPlaylists.length === 0}>
+                Smart Playlist
+              </SelectItem>
+              <SelectItem value="playlist" disabled={playlists.length === 0}>
+                Playlist
+              </SelectItem>
+              <SelectItem value="folder" disabled={flatFolders.length === 0}>
+                Folder
+              </SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="space-y-1.5">
+          <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Selection Mode
+          </label>
+          <Select
+            value={autoDjConfig.selectionMode}
+            onValueChange={(v) =>
+              patch({ selectionMode: v as AutoDjSelectionMode })
+            }
+          >
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="balanced">Balanced</SelectItem>
+              <SelectItem value="preferFavorites">Prefer Favorites</SelectItem>
+              <SelectItem value="rediscover">Rediscover (Low Plays)</SelectItem>
+              <SelectItem value="recentlyAdded">Recently Added</SelectItem>
+              <SelectItem value="highDynamicRange">High Dynamic Range (DR ≥ 10)</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      {/* Conditional Secondary Source Picker */}
+      {autoDjConfig.source.kind === "playlist" && playlists.length > 0 && (
+        <div className="space-y-1.5">
+          <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Playlist
+          </label>
+          <Select
+            value={String(autoDjConfig.source.id)}
+            onValueChange={(v) => patch({ source: { kind: "playlist", id: Number(v) } })}
+          >
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {playlists.map((pl) => (
+                <SelectItem key={pl.id} value={String(pl.id)}>
+                  {pl.name} ({pl.trackCount})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+
+      {autoDjConfig.source.kind === "smartPlaylist" && smartPlaylists.length > 0 && (
+        <div className="space-y-1.5">
+          <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Smart Playlist
+          </label>
+          <Select
+            value={String(autoDjConfig.source.id)}
+            onValueChange={(v) =>
+              patch({ source: { kind: "smartPlaylist", id: Number(v) } })
+            }
+          >
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {smartPlaylists.map((sp) => (
+                <SelectItem key={sp.id} value={String(sp.id)}>
+                  {sp.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+
+      {autoDjConfig.source.kind === "folder" && flatFolders.length > 0 && (
+        <div className="space-y-1.5">
+          <label className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Folder
+          </label>
+          <Select
+            value={autoDjConfig.source.path}
+            onValueChange={(v) => patch({ source: { kind: "folder", path: v } })}
+          >
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {flatFolders.map((f) => (
+                <SelectItem key={f.path} value={f.path}>
+                  {f.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+
+      {/* Unit & Quick Custom Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5">
+          <span className="mr-1 text-[11px] uppercase tracking-[0.06em] text-[#8A8F98]">
+            Unit
+          </span>
+          {(["track", "album"] as AutoDjUnit[]).map((u) => (
+            <button
+              key={u}
+              type="button"
+              onClick={() => patch({ unit: u })}
+              className={cn(
+                "rounded-md border px-2.5 py-1 text-[11.5px] font-medium capitalize transition-colors",
+                autoDjConfig.unit === u
+                  ? "border-[#818CF8]/50 bg-[#818CF8]/15 text-[#C7D2FE]"
+                  : "border-white/[0.08] bg-white/[0.02] text-[#8A8F98] hover:text-[#F3F4F6]",
+              )}
+            >
+              {u}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => patchFilter({ onlyHires: !filter.onlyHires })}
+            className={cn(
+              "rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+              filter.onlyHires
+                ? "border-[#60A5FA]/45 bg-[#60A5FA]/15 text-[#60A5FA]"
+                : "border-white/[0.08] text-[#8A8F98] hover:text-[#F3F4F6]",
+            )}
+          >
+            Hi-Res
+          </button>
+          <button
+            type="button"
+            onClick={() => patchFilter({ onlyDsd: !filter.onlyDsd })}
+            className={cn(
+              "rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+              filter.onlyDsd
+                ? "border-[#818CF8]/45 bg-[#818CF8]/15 text-[#C7D2FE]"
+                : "border-white/[0.08] text-[#8A8F98] hover:text-[#F3F4F6]",
+            )}
+          >
+            DSD
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              patchFilter({ minDr: filter.minDr && filter.minDr >= 10 ? null : 10 })
+            }
+            className={cn(
+              "rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+              filter.minDr && filter.minDr >= 10
+                ? "border-[#34D399]/45 bg-[#34D399]/15 text-[#34D399]"
+                : "border-white/[0.08] text-[#8A8F98] hover:text-[#F3F4F6]",
+            )}
+          >
+            DR ≥ 10
+          </button>
+        </div>
+      </div>
+
+      <Separator />
+
+      {/* Rolling Buffer & Anti-Repeat */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="space-y-3">
+          <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Rolling Queue Buffer
+          </div>
+          <SettingSlider
+            label="Initial Size"
+            value={autoDjConfig.initialSize}
+            min={1}
+            max={40}
+            step={1}
+            display={`${autoDjConfig.initialSize}`}
+            onCommit={(v) => patch({ initialSize: v })}
+          />
+          <SettingSlider
+            label="Maintain Upcoming"
+            value={autoDjConfig.maintainUpcoming}
+            min={1}
+            max={20}
+            step={1}
+            display={`${autoDjConfig.maintainUpcoming}`}
+            onCommit={(v) => patch({ maintainUpcoming: v })}
+          />
+          <SettingSlider
+            label="Retain History"
+            value={autoDjConfig.retainHistory}
+            min={0}
+            max={60}
+            step={1}
+            display={`${autoDjConfig.retainHistory}`}
+            onCommit={(v) => patch({ retainHistory: v })}
+          />
+        </div>
+
+        <div className="space-y-3">
+          <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Anti-Repeat Rules
+          </div>
+          <SettingSlider
+            label="Min Artist Gap"
+            value={autoDjConfig.minArtistGap}
+            min={0}
+            max={15}
+            step={1}
+            display={`${autoDjConfig.minArtistGap} tracks`}
+            onCommit={(v) => patch({ minArtistGap: v })}
+          />
+          <SettingSlider
+            label="Min Album Gap"
+            value={autoDjConfig.minAlbumGap}
+            min={0}
+            max={20}
+            step={1}
+            display={`${autoDjConfig.minAlbumGap} tracks`}
+            onCommit={(v) => patch({ minAlbumGap: v })}
+          />
+          <SettingSlider
+            label="No Repeat Window"
+            value={autoDjConfig.noRepeatTrackHours}
+            min={0}
+            max={168}
+            step={1}
+            display={`${autoDjConfig.noRepeatTrackHours} h`}
+            onCommit={(v) => patch({ noRepeatTrackHours: v })}
+          />
+        </div>
+      </div>
+
+      <Separator />
+
+      {/* Local Similarity & DAC Sample Rate Family */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+              Local Similarity Scoring
+            </div>
+            <div className="text-[11px] text-[#5B6069]">
+              Matches genre tags, release era, and Dynamic Range locally.
+            </div>
+          </div>
+          <Switch
+            checked={autoDjConfig.similarityEnabled}
+            onCheckedChange={(checked) => patch({ similarityEnabled: checked })}
+          />
+        </div>
+
+        <div
+          className={cn(
+            "grid grid-cols-1 gap-3 sm:grid-cols-2 transition-opacity",
+            !autoDjConfig.similarityEnabled && "opacity-45 pointer-events-none",
+          )}
+        >
+          <SettingSlider
+            label="Genre Weight"
+            value={Math.round(autoDjConfig.sameGenreWeight * 100)}
+            min={0}
+            max={100}
+            step={5}
+            display={`${Math.round(autoDjConfig.sameGenreWeight * 100)}%`}
+            onCommit={(v) => patch({ sameGenreWeight: v / 100 })}
+          />
+          <SettingSlider
+            label="Era Proximity"
+            value={Math.round(autoDjConfig.eraProximityWeight * 100)}
+            min={0}
+            max={100}
+            step={5}
+            display={`${Math.round(autoDjConfig.eraProximityWeight * 100)}%`}
+            onCommit={(v) => patch({ eraProximityWeight: v / 100 })}
+          />
+          <SettingSlider
+            label="DR Proximity"
+            value={Math.round(autoDjConfig.drProximityWeight * 100)}
+            min={0}
+            max={100}
+            step={5}
+            display={`${Math.round(autoDjConfig.drProximityWeight * 100)}%`}
+            onCommit={(v) => patch({ drProximityWeight: v / 100 })}
+          />
+          <SettingSlider
+            label="Artist Bias"
+            value={Math.round(autoDjConfig.artistBias * 100)}
+            min={-100}
+            max={100}
+            step={5}
+            display={`${autoDjConfig.artistBias >= 0 ? "+" : ""}${Math.round(autoDjConfig.artistBias * 100)}%`}
+            onCommit={(v) => patch({ artistBias: v / 100 })}
+          />
+        </div>
+
+        <div className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-[#0A0B0D]/50 px-3.5 py-2.5">
+          <div>
+            <div className="text-[12.5px] font-medium text-[#F3F4F6]">
+              Same Sample Rate Family (44.1k / 48k)
+            </div>
+            <div className="text-[11px] text-[#8A8F98]">
+              Prefers matching clock families to minimize DAC relay clicks in Exclusive / ASIO.
+            </div>
+          </div>
+          <Switch
+            checked={autoDjConfig.sameSampleRateFamily}
+            onCheckedChange={(checked) => patch({ sameSampleRateFamily: checked })}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SettingSlider({
+  label,
+  value,
+  min,
+  max,
+  step,
+  display,
+  onCommit,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  display: string;
+  onCommit: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<number | null>(null);
+  const shown = draft ?? value;
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11.5px]">
+        <span className="text-[#D1D5DB]">{label}</span>
+        <span className="tabular-mono text-[#8A8F98]">
+          {draft !== null ? String(draft) : display}
+        </span>
+      </div>
+      <Slider
+        value={[shown]}
+        min={min}
+        max={max}
+        step={step}
+        onValueChange={(v) => {
+          if (typeof v[0] === "number") setDraft(v[0]);
+        }}
+        onValueCommit={(v) => {
+          if (typeof v[0] === "number") {
+            const next = v[0];
+            setDraft(null);
+            onCommit(next);
+          }
+        }}
+        rangeClassName="bg-[#818CF8]"
+      />
+    </div>
+  );
+}
+
 export function LyricsQueueDrawer() {
   const isOpen = useUiStore((s) => s.activeDrawer === "lyrics-queue");
   const openDrawer = useUiStore((s) => s.openDrawer);
@@ -375,8 +963,47 @@ export function LyricsQueueDrawer() {
 
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const queue = usePlayerStore((s) => s.queue);
+  const queueEntries = usePlayerStore((s) => s.queueEntries);
   const currentIndex = usePlayerStore((s) => s.currentIndex);
+  const autoDjEnabled = usePlayerStore((s) => s.autoDjEnabled);
   const playTracks = usePlayerStore((s) => s.playTracks);
+  const removeFromQueue = usePlayerStore((s) => s.removeFromQueue);
+  const regenerateAutoDjUpcoming = usePlayerStore((s) => s.regenerateAutoDjUpcoming);
+
+  const { historyItems, currentEntry, upNextUser, upNextAuto } = useMemo(() => {
+    const history: Array<{ entry: QueueEntry; index: number }> = [];
+    const user: Array<{ entry: QueueEntry; index: number }> = [];
+    const auto: Array<{ entry: QueueEntry; index: number }> = [];
+    let current: { entry: QueueEntry; index: number } | null = null;
+
+    for (let i = 0; i < queueEntries.length; i++) {
+      const entry = queueEntries[i];
+      if (currentIndex !== null && i < currentIndex) {
+        history.push({ entry, index: i });
+      } else if (currentIndex !== null && i === currentIndex) {
+        current = { entry, index: i };
+      } else if (entry.origin === "autoDj") {
+        auto.push({ entry, index: i });
+      } else {
+        user.push({ entry, index: i });
+      }
+    }
+
+    return {
+      historyItems: history,
+      currentEntry: current,
+      upNextUser: user,
+      upNextAuto: auto,
+    };
+  }, [queueEntries, currentIndex]);
+
+  const handlePlay = (idx: number) => {
+    void playTracks(queue, idx);
+  };
+
+  const handleRemove = (idx: number) => {
+    void removeFromQueue(idx);
+  };
 
   return (
     <Drawer.Root
@@ -392,7 +1019,7 @@ export function LyricsQueueDrawer() {
             <div className="flex items-center gap-2.5">
               <ListMusic className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
               <Drawer.Title className="text-[15px] font-semibold">
-                Lyrics & Queue
+                Lyrics, Queue & Auto-DJ
               </Drawer.Title>
             </div>
             <Button
@@ -411,7 +1038,14 @@ export function LyricsQueueDrawer() {
             >
               <TabsList>
                 <TabsTrigger value="lyrics">Synced Lyrics</TabsTrigger>
-                <TabsTrigger value="queue">Queue ({queue.length})</TabsTrigger>
+                <TabsTrigger value="queue">Queue ({queueEntries.length})</TabsTrigger>
+                <TabsTrigger value="auto-dj" className="flex items-center gap-1.5">
+                  <Sparkles className="h-3 w-3 text-[#818CF8]" strokeWidth={1.5} />
+                  <span>Auto-DJ</span>
+                  {autoDjEnabled && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#34D399]" />
+                  )}
+                </TabsTrigger>
               </TabsList>
 
               <TabsContent value="lyrics">
@@ -419,37 +1053,120 @@ export function LyricsQueueDrawer() {
               </TabsContent>
 
               <TabsContent value="queue">
-                <div className="max-h-[54vh] overflow-y-auto divide-y divide-white/[0.04]">
-                  {queue.length === 0 ? (
+                <div className="max-h-[54vh] space-y-4 overflow-y-auto pt-2 pr-1">
+                  {queueEntries.length === 0 ? (
                     <div className="py-12 text-center text-[13px] text-[#5B6069]">
                       Queue is empty
                     </div>
                   ) : (
-                    queue.map((t, i) => (
-                      <button
-                        key={`${t.id}-${i}`}
-                        type="button"
-                        onClick={() => void playTracks(queue, i)}
-                        className={cn(
-                          "flex w-full items-center justify-between px-3 py-2 text-left text-[13px] hover:bg-white/[0.04]",
-                          i === currentIndex
-                            ? "bg-[#818CF8]/10 text-[#C7D2FE]"
-                            : "text-[#D1D5DB]",
-                        )}
-                      >
-                        <div className="min-w-0 pr-3">
-                          <div className="truncate font-medium">{t.title}</div>
-                          <div className="truncate text-[11.5px] text-[#8A8F98]">
-                            {t.artist} · {t.album}
+                    <>
+                      {currentEntry && (
+                        <div className="space-y-1">
+                          <div className="px-3 text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+                            Now Playing
+                          </div>
+                          <QueueRow
+                            entry={currentEntry.entry}
+                            index={currentEntry.index}
+                            isCurrent
+                            onPlay={handlePlay}
+                          />
+                        </div>
+                      )}
+
+                      {upNextUser.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between px-3">
+                            <span className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+                              Up Next ({upNextUser.length})
+                            </span>
+                          </div>
+                          <div className="divide-y divide-white/[0.04]">
+                            {upNextUser.map(({ entry, index }) => (
+                              <QueueRow
+                                key={`${entry.track.id}-${index}`}
+                                entry={entry}
+                                index={index}
+                                isCurrent={false}
+                                onPlay={handlePlay}
+                                onRemove={handleRemove}
+                              />
+                            ))}
                           </div>
                         </div>
-                        <span className="shrink-0 text-[11px] tabular-mono text-[#8A8F98]">
-                          {formatDurationMs(t.durationMs)}
-                        </span>
-                      </button>
-                    ))
+                      )}
+
+                      {(upNextAuto.length > 0 || autoDjEnabled) && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between px-3">
+                            <div className="flex items-center gap-1.5">
+                              <Sparkles
+                                className="h-3 w-3 text-[#818CF8]"
+                                strokeWidth={1.5}
+                              />
+                              <span className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+                                Auto-DJ ({upNextAuto.length})
+                              </span>
+                            </div>
+                            {autoDjEnabled && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-6 px-2 text-[11px] text-[#8A8F98] hover:text-[#F3F4F6]"
+                                onClick={() => void regenerateAutoDjUpcoming()}
+                              >
+                                <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
+                                <span>Regenerate</span>
+                              </Button>
+                            )}
+                          </div>
+                          {upNextAuto.length === 0 ? (
+                            <div className="px-3 py-3 text-[12px] text-[#5B6069]">
+                              Auto-DJ will replenish tracks automatically.
+                            </div>
+                          ) : (
+                            <div className="divide-y divide-white/[0.04]">
+                              {upNextAuto.map(({ entry, index }) => (
+                                <QueueRow
+                                  key={`${entry.track.id}-${index}`}
+                                  entry={entry}
+                                  index={index}
+                                  isCurrent={false}
+                                  onPlay={handlePlay}
+                                  onRemove={handleRemove}
+                                />
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {historyItems.length > 0 && (
+                        <div className="space-y-1 opacity-70">
+                          <div className="px-3 text-[10.5px] font-medium uppercase tracking-[0.06em] text-[#5B6069]">
+                            Recently Played ({historyItems.length})
+                          </div>
+                          <div className="divide-y divide-white/[0.03]">
+                            {historyItems.map(({ entry, index }) => (
+                              <QueueRow
+                                key={`${entry.track.id}-${index}`}
+                                entry={entry}
+                                index={index}
+                                isCurrent={false}
+                                onPlay={handlePlay}
+                                onRemove={handleRemove}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
+              </TabsContent>
+
+              <TabsContent value="auto-dj">
+                <AutoDjSettingsPanel />
               </TabsContent>
             </Tabs>
           </div>

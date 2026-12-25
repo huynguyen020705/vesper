@@ -6,11 +6,13 @@ import {
   BarChart3,
   FolderOpen,
   Heart,
+  ListEnd,
   ListPlus,
   Pause,
   Pencil,
   Play,
   Plus,
+  Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
 import { getSavedScroll, saveScroll } from "@/lib/scrollMemory";
@@ -56,6 +58,8 @@ export const TrackListVirtual = memo(function TrackListVirtual({
   const playbackState = usePlayerStore((s) => s.state);
   const playTracks = usePlayerStore((s) => s.playTracks);
   const playNextInQueue = usePlayerStore((s) => s.playNextInQueue);
+  const queueLastInQueue = usePlayerStore((s) => s.queueLastInQueue);
+  const seedAutoDjFromTrack = usePlayerStore((s) => s.seedAutoDjFromTrack);
   const togglePlay = usePlayerStore((s) => s.togglePlay);
   const toggleFavorite = useLibraryStore((s) => s.toggleFavorite);
   const playlists = useLibraryStore((s) => s.playlists);
@@ -286,6 +290,23 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                   >
                     <ListPlus className="h-3.5 w-3.5" strokeWidth={1.5} />
                     <span>Play Next</span>
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    onSelect={() => {
+                      void queueLastInQueue(track);
+                      toast.success(`Queued last: ${track.title}`);
+                    }}
+                  >
+                    <ListEnd className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Queue Last</span>
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    onSelect={() => {
+                      void seedAutoDjFromTrack(track);
+                    }}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+                    <span>Start Auto-DJ from this track</span>
                   </ContextMenuItem>
                   <ContextMenuItem onSelect={() => void toggleFavorite(track.id)}>
                     <Heart className="h-3.5 w-3.5" strokeWidth={1.5} />

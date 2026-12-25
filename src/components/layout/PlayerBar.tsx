@@ -14,6 +14,7 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Sparkles,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -85,15 +86,17 @@ export function PlayerBar() {
   const setNowPlayingOpen = useUiStore((s) => s.setNowPlayingOpen);
   const activeDrawer = useUiStore((s) => s.activeDrawer);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
+  const openLyricsQueueTab = useUiStore((s) => s.openLyricsQueueTab);
 
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const state = usePlayerStore((s) => s.state);
   const shuffle = usePlayerStore((s) => s.shuffle);
+  const autoDjEnabled = usePlayerStore((s) => s.autoDjEnabled);
   const repeat = usePlayerStore((s) => s.repeat);
   const togglePlay = usePlayerStore((s) => s.togglePlay);
   const next = usePlayerStore((s) => s.next);
   const prev = usePlayerStore((s) => s.prev);
-  const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
+  const cycleShuffleMode = usePlayerStore((s) => s.cycleShuffleMode);
   const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
 
   const config = useAudioConfigStore((s) => s.config);
@@ -220,11 +223,31 @@ export function PlayerBar() {
             <Button
               variant="ghost"
               size="icon-sm"
-              onClick={() => void toggleShuffle()}
-              className={shuffle ? "text-[#818CF8]" : undefined}
-              title="Shuffle"
+              onClick={() => void cycleShuffleMode()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                openLyricsQueueTab("auto-dj");
+              }}
+              className={cn(
+                "relative",
+                autoDjEnabled || shuffle ? "text-[#818CF8]" : undefined,
+              )}
+              title={
+                autoDjEnabled
+                  ? "Auto-DJ active — click to turn off, right-click for settings (Ctrl+B)"
+                  : shuffle
+                    ? "Shuffle active — click for Auto-DJ, right-click for Auto-DJ settings"
+                    : "Off — click for Shuffle, right-click for Auto-DJ settings"
+              }
             >
-              <Shuffle className="h-3.5 w-3.5" strokeWidth={1.5} />
+              {autoDjEnabled ? (
+                <>
+                  <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[#34D399]" />
+                </>
+              ) : (
+                <Shuffle className="h-3.5 w-3.5" strokeWidth={1.5} />
+              )}
             </Button>
             <Button
               variant="ghost"

@@ -2,6 +2,7 @@
 //! tag editing, M3U8 playlists, on-demand `.lrc` saving, and file watching.
 
 pub mod analysis_worker;
+pub mod auto_dj;
 pub mod db;
 pub mod lyrics;
 pub mod lyrics_fetcher;

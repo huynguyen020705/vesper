@@ -126,17 +126,15 @@ pub fn handle_external_paths(app: &AppHandle, raw_paths: &[String]) -> Result<us
         }
 
         if let Some(first) = tracks.first().cloned() {
-            {
-                let mut q = state.queue.lock();
-                q.tracks = tracks;
-                q.current_index = Some(0);
-            }
+            state.queue.lock().set_user_queue(tracks, 0);
             let _ = state.engine.play_track(track_to_request(&first));
             state.engine.resume();
+            let _ = state.maintain_auto_dj_queue(None);
             state.sync_gapless_preload();
+            state.smtc.set_track(&first);
             let _ = app.emit("player://progress", 0_u64);
             let _ = app.emit("player://track-changed", &first);
-            let _ = app.emit("player://queue-changed", 0usize);
+            state.emit_queue_updated(app);
             handled += files.len();
         }
     }

@@ -25,9 +25,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::audio::analysis::{RealtimeFftAnalyzer, FFT_BANDS};
 use crate::audio::{AudioEngine, AudioEngineEvent, PlaybackState};
 use crate::config::PersistedConfig;
+use crate::library::auto_dj::SplitMix64;
 use crate::library::db::LibraryDb;
 use crate::library::watcher::LibraryWatcher;
-use crate::state::{track_to_request, AppState, PlayQueue};
+use crate::state::{AppState, PlayQueue};
 
 /// Launches the Vesper Tauri v2 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -61,6 +62,8 @@ pub fn run() {
             let covers_dir = cache_dir.join("covers");
 
             let persisted = PersistedConfig::load(&config_path);
+            let auto_dj = Mutex::new(persisted.auto_dj.sanitized());
+            let auto_dj_rng = Mutex::new(SplitMix64::from_entropy());
             let db = Arc::new(
                 LibraryDb::open(&db_path)
                     .map_err(|e| format!("failed to open library database: {e}"))?,
@@ -98,6 +101,8 @@ pub fn run() {
                 engine: Arc::clone(&engine),
                 db: Arc::clone(&db),
                 queue: Arc::clone(&queue),
+                auto_dj,
+                auto_dj_rng,
                 watcher: Mutex::new(watcher),
                 fft_channel: Arc::clone(&fft_channel),
                 is_scanning,
@@ -114,13 +119,7 @@ pub fn run() {
             setup_tray(&app_handle)?;
 
             // Spawn background bridge threads.
-            spawn_event_bridge(
-                app_handle.clone(),
-                Arc::clone(&engine),
-                Arc::clone(&queue),
-                Arc::clone(&db),
-                smtc,
-            );
+            spawn_event_bridge(app_handle.clone(), Arc::clone(&engine), smtc);
             spawn_progress_ticker(app_handle.clone(), Arc::clone(&engine));
             spawn_fft_streamer(Arc::clone(&engine), fft_channel);
 
@@ -137,10 +136,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            // Playback
+            // Playback & Auto-DJ
             commands::playback::get_player_snapshot,
             commands::playback::play_queue,
             commands::playback::play_next_in_queue,
+            commands::playback::queue_last_in_queue,
+            commands::playback::remove_from_queue,
             commands::playback::toggle_play,
             commands::playback::seek_track,
             commands::playback::next_track,
@@ -148,6 +149,11 @@ pub fn run() {
             commands::playback::set_shared_volume,
             commands::playback::set_shuffle,
             commands::playback::set_repeat,
+            commands::playback::get_auto_dj_config,
+            commands::playback::update_auto_dj_config,
+            commands::playback::toggle_auto_dj,
+            commands::playback::regenerate_auto_dj_upcoming,
+            commands::playback::seed_auto_dj_from_track,
             // Audio Settings
             commands::audio_settings::list_audio_devices,
             commands::audio_settings::get_audio_config,
@@ -253,20 +259,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     PlaybackState::Stopped => {}
                 },
                 "next" => {
-                    let next = {
-                        let mut q = state.queue.lock();
-                        let Some(idx) = q.next_index() else {
-                            return;
-                        };
-                        q.current_index = Some(idx);
-                        q.tracks.get(idx).cloned()
-                    };
-                    if let Some(track) = next {
-                        let _ = state.engine.play_track(track_to_request(&track));
-                        state.sync_gapless_preload();
-                        let _ = app.emit("player://progress", 0_u64);
-                        let _ = app.emit("player://track-changed", &track);
-                    }
+                    let _ = state.advance_next_track(app);
                 }
                 "quit" => app.exit(0),
                 _ => {}
@@ -291,8 +284,6 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 fn spawn_event_bridge(
     app: AppHandle,
     engine: Arc<AudioEngine>,
-    queue: Arc<Mutex<PlayQueue>>,
-    db: Arc<LibraryDb>,
     smtc: platform::smtc::SmtcController,
 ) {
     let rx = engine.subscribe_events();
@@ -330,32 +321,7 @@ fn spawn_event_bridge(
                         let _ = app.emit("audio://error", message);
                     }
                     AudioEngineEvent::TrackFinished { .. } => {
-                        // Record 100% local play history & advance queue metadata on gapless transition.
-                        let finished_track = queue.lock().current().cloned();
-                        if let Some(ft) = finished_track {
-                            let _ = db.record_play_history(ft.id, ft.duration_ms);
-                        }
-                        let next_track = {
-                            let mut q = queue.lock();
-                            if let Some(idx) = q.next_index() {
-                                q.current_index = Some(idx);
-                                q.tracks.get(idx).cloned()
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(track) = next_track {
-                            smtc.set_track(&track);
-                            let _ = app.emit("player://progress", 0_u64);
-                            let _ = app.emit("player://track-changed", &track);
-                            let preload = {
-                                let q = queue.lock();
-                                q.next_index()
-                                    .and_then(|i| q.tracks.get(i))
-                                    .map(track_to_request)
-                            };
-                            let _ = engine.preload_next(preload);
-                        }
+                        app.state::<AppState>().advance_on_track_finished(&app);
                     }
                     AudioEngineEvent::TrackStarted { .. } => {}
                 }

@@ -4,6 +4,7 @@ import type {
   ArtistSummary,
   AudioConfig,
   AudioDeviceInfo,
+  AutoDjConfig,
   ClipTelemetry,
   CrossfeedConfig,
   DitherMode,
@@ -24,6 +25,7 @@ import type {
   PlayHistoryEntry,
   PlayerSnapshot,
   PlaylistSummary,
+  QueueSnapshot,
   RepeatMode,
   ReplayGainMode,
   SignalPath,
@@ -46,12 +48,16 @@ export function coverUrl(path: string | null): string | null {
 }
 
 export const api = {
-  // Playback
+  // Playback & Auto-DJ
   getPlayerSnapshot: () => invoke<PlayerSnapshot>("get_player_snapshot"),
   playQueue: (trackIds: number[], startIndex: number) =>
     invoke<void>("play_queue", { trackIds, startIndex }),
   playNextInQueue: (trackId: number) =>
     invoke<void>("play_next_in_queue", { trackId }),
+  queueLastInQueue: (trackId: number) =>
+    invoke<void>("queue_last_in_queue", { trackId }),
+  removeFromQueue: (index: number) =>
+    invoke<QueueSnapshot>("remove_from_queue", { index }),
   togglePlay: () => invoke<void>("toggle_play"),
   seekTrack: (positionMs: number) =>
     invoke<void>("seek_track", { positionMs: Math.max(0, Math.round(positionMs)) }),
@@ -61,6 +67,15 @@ export const api = {
     invoke<void>("set_shared_volume", { linear }),
   setShuffle: (shuffle: boolean) => invoke<void>("set_shuffle", { shuffle }),
   setRepeat: (mode: RepeatMode) => invoke<void>("set_repeat", { mode }),
+  getAutoDjConfig: () => invoke<AutoDjConfig>("get_auto_dj_config"),
+  updateAutoDjConfig: (config: AutoDjConfig) =>
+    invoke<AutoDjConfig>("update_auto_dj_config", { config }),
+  toggleAutoDj: (enabled: boolean) =>
+    invoke<AutoDjConfig>("toggle_auto_dj", { enabled }),
+  regenerateAutoDjUpcoming: () =>
+    invoke<QueueSnapshot>("regenerate_auto_dj_upcoming"),
+  seedAutoDjFromTrack: (trackId: number) =>
+    invoke<QueueSnapshot>("seed_auto_dj_from_track", { trackId }),
 
   // Audio Settings
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),

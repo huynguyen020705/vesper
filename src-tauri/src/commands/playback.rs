@@ -1,11 +1,12 @@
-//! Playback and queue IPC commands.
+//! Playback, queue, and local Auto-DJ IPC commands.
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::audio::PlaybackState;
+use crate::library::auto_dj::AutoDjConfig;
 use crate::library::TrackRecord;
-use crate::state::{track_to_request, AppState, RepeatMode};
+use crate::state::{track_to_request, AppState, QueueEntry, QueueSnapshot, RepeatMode};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,22 +14,27 @@ pub struct PlayerSnapshot {
     pub state: PlaybackState,
     pub current_track: Option<TrackRecord>,
     pub queue: Vec<TrackRecord>,
+    pub queue_entries: Vec<QueueEntry>,
     pub current_index: Option<usize>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
+    pub auto_dj_enabled: bool,
     pub position_ms: u64,
 }
 
 #[tauri::command]
 pub fn get_player_snapshot(state: State<'_, AppState>) -> PlayerSnapshot {
+    let auto_dj_enabled = state.auto_dj.lock().enabled;
     let q = state.queue.lock();
     PlayerSnapshot {
         state: state.engine.state(),
         current_track: q.current().cloned(),
-        queue: q.tracks.clone(),
+        queue: q.tracks(),
+        queue_entries: q.entries.clone(),
         current_index: q.current_index,
         shuffle: q.shuffle,
         repeat: q.repeat,
+        auto_dj_enabled,
         position_ms: state.engine.position_ms(),
     }
 }
@@ -40,38 +46,57 @@ pub fn play_queue(
     track_ids: Vec<i64>,
     start_index: usize,
 ) -> Result<(), String> {
-    let mut tracks = Vec::with_capacity(track_ids.len());
-    for id in track_ids {
-        if let Ok(Some(t)) = state.db.get_track_by_id(id) {
-            tracks.push(t);
-        }
-    }
-    if tracks.is_empty() {
+    if track_ids.is_empty() {
         return Err("no valid tracks to play".to_owned());
     }
-    let idx = start_index.min(tracks.len() - 1);
-    let active = tracks[idx].clone();
-    {
+
+    let preserved = {
         let mut q = state.queue.lock();
-        q.tracks = tracks;
-        q.current_index = Some(idx);
-    }
+        if q.matches_track_ids(&track_ids) {
+            let idx = start_index.min(q.entries.len() - 1);
+            q.current_index = Some(idx);
+            q.invalidate_shuffle_next();
+            q.entries.get(idx).map(|e| e.track.clone())
+        } else {
+            None
+        }
+    };
+
+    let active = if let Some(track) = preserved {
+        track
+    } else {
+        let mut tracks = Vec::with_capacity(track_ids.len());
+        for id in track_ids {
+            if let Ok(Some(t)) = state.db.get_track_by_id(id) {
+                tracks.push(t);
+            }
+        }
+        if tracks.is_empty() {
+            return Err("no valid tracks to play".to_owned());
+        }
+        let idx = start_index.min(tracks.len() - 1);
+        let active = tracks[idx].clone();
+        state.queue.lock().set_user_queue(tracks, idx);
+        active
+    };
 
     state
         .engine
         .play_track(track_to_request(&active))
         .map_err(|e| e.to_string())?;
     state.engine.resume();
+    let _ = state.maintain_auto_dj_queue(None);
     state.sync_gapless_preload();
     state.smtc.set_track(&active);
     let _ = app.emit("player://progress", 0_u64);
     let _ = app.emit("player://track-changed", &active);
-    let _ = app.emit("player://queue-changed", idx);
+    state.emit_queue_updated(&app);
     Ok(())
 }
 
 #[tauri::command]
 pub fn play_next_in_queue(
+    app: AppHandle,
     state: State<'_, AppState>,
     track_id: i64,
 ) -> Result<(), String> {
@@ -80,15 +105,48 @@ pub fn play_next_in_queue(
         .get_track_by_id(track_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "track not found".to_owned())?;
+    state.queue.lock().insert_next_user(track);
+    state.sync_gapless_preload();
+    state.emit_queue_updated(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn queue_last_in_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track_id: i64,
+) -> Result<(), String> {
+    let track = state
+        .db
+        .get_track_by_id(track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "track not found".to_owned())?;
+    state.queue.lock().insert_last_user(track);
+    state.sync_gapless_preload();
+    state.emit_queue_updated(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn remove_from_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    index: usize,
+) -> Result<QueueSnapshot, String> {
     {
         let mut q = state.queue.lock();
-        match q.current_index {
-            Some(idx) if idx < q.tracks.len() => q.tracks.insert(idx + 1, track),
-            _ => q.tracks.push(track),
+        if q.current_index == Some(index) {
+            return Err("cannot remove the currently playing track".to_owned());
+        }
+        if q.remove_entry(index).is_none() {
+            return Err("queue index out of range".to_owned());
         }
     }
     state.sync_gapless_preload();
-    Ok(())
+    let snap = state.queue_snapshot();
+    let _ = app.emit("player://queue-updated", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -116,54 +174,13 @@ pub fn seek_track(state: State<'_, AppState>, position_ms: u64) {
 
 #[tauri::command]
 pub fn next_track(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let next = {
-        let mut q = state.queue.lock();
-        let Some(idx) = q.next_index() else {
-            return Ok(());
-        };
-        q.current_index = Some(idx);
-        q.tracks.get(idx).cloned()
-    };
-    if let Some(track) = next {
-        state
-            .engine
-            .play_track(track_to_request(&track))
-            .map_err(|e| e.to_string())?;
-        state.engine.resume();
-        state.sync_gapless_preload();
-        state.smtc.set_track(&track);
-        let _ = app.emit("player://progress", 0_u64);
-        let _ = app.emit("player://track-changed", &track);
-    }
+    let _ = state.advance_next_track(&app)?;
     Ok(())
 }
 
 #[tauri::command]
 pub fn prev_track(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if state.engine.position_ms() > 3000 {
-        state.engine.seek(0);
-        let _ = app.emit("player://progress", 0_u64);
-        return Ok(());
-    }
-    let prev = {
-        let mut q = state.queue.lock();
-        let Some(idx) = q.prev_index() else {
-            return Ok(());
-        };
-        q.current_index = Some(idx);
-        q.tracks.get(idx).cloned()
-    };
-    if let Some(track) = prev {
-        state
-            .engine
-            .play_track(track_to_request(&track))
-            .map_err(|e| e.to_string())?;
-        state.engine.resume();
-        state.sync_gapless_preload();
-        state.smtc.set_track(&track);
-        let _ = app.emit("player://progress", 0_u64);
-        let _ = app.emit("player://track-changed", &track);
-    }
+    let _ = state.go_prev_track(&app)?;
     Ok(())
 }
 
@@ -177,12 +194,166 @@ pub fn set_shared_volume(state: State<'_, AppState>, linear: f32) -> Result<(), 
 }
 
 #[tauri::command]
-pub fn set_shuffle(state: State<'_, AppState>, shuffle: bool) {
-    state.queue.lock().shuffle = shuffle;
+pub fn set_shuffle(app: AppHandle, state: State<'_, AppState>, shuffle: bool) {
+    let mut disabled_auto_dj = false;
+    if shuffle {
+        let mut adj = state.auto_dj.lock();
+        if adj.enabled {
+            adj.enabled = false;
+            disabled_auto_dj = true;
+        }
+    }
+    {
+        let mut q = state.queue.lock();
+        q.shuffle = shuffle;
+        q.invalidate_shuffle_next();
+    }
+    if disabled_auto_dj {
+        state.save_config();
+    }
+    state.sync_gapless_preload();
+    state.emit_queue_updated(&app);
 }
 
 #[tauri::command]
 pub fn set_repeat(state: State<'_, AppState>, mode: RepeatMode) {
-    state.queue.lock().repeat = mode;
+    let mut q = state.queue.lock();
+    q.repeat = mode;
+    q.invalidate_shuffle_next();
+    drop(q);
     state.sync_gapless_preload();
+}
+
+#[tauri::command]
+pub fn get_auto_dj_config(state: State<'_, AppState>) -> AutoDjConfig {
+    state.auto_dj.lock().clone()
+}
+
+#[tauri::command]
+pub fn update_auto_dj_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: AutoDjConfig,
+) -> Result<AutoDjConfig, String> {
+    let sanitized = config.sanitized();
+    let enabled = sanitized.enabled;
+    *state.auto_dj.lock() = sanitized.clone();
+    if enabled {
+        let mut q = state.queue.lock();
+        q.shuffle = false;
+        q.invalidate_shuffle_next();
+    }
+    state.save_config();
+
+    if enabled {
+        let _ = state.maintain_auto_dj_queue(Some(sanitized.initial_size));
+    }
+    state.sync_gapless_preload();
+    state.emit_queue_updated(&app);
+    Ok(sanitized)
+}
+
+#[tauri::command]
+pub fn toggle_auto_dj(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AutoDjConfig, String> {
+    let cfg = {
+        let mut adj = state.auto_dj.lock();
+        adj.enabled = enabled;
+        adj.clone()
+    };
+
+    if enabled {
+        let queue_was_empty = {
+            let mut q = state.queue.lock();
+            q.shuffle = false;
+            q.invalidate_shuffle_next();
+            q.entries.is_empty()
+        };
+        state.save_config();
+        let added = state.maintain_auto_dj_queue(Some(cfg.initial_size))?;
+        if queue_was_empty && added > 0 {
+            let first = {
+                let mut q = state.queue.lock();
+                q.current_index = Some(0);
+                q.entries.first().map(|e| e.track.clone())
+            };
+            if let Some(track) = first {
+                state
+                    .engine
+                    .play_track(track_to_request(&track))
+                    .map_err(|e| e.to_string())?;
+                state.engine.resume();
+                state.smtc.set_track(&track);
+                let _ = app.emit("player://progress", 0_u64);
+                let _ = app.emit("player://track-changed", &track);
+            }
+        }
+    } else {
+        state.save_config();
+        state.queue.lock().clear_upcoming_auto_dj();
+    }
+
+    state.sync_gapless_preload();
+    state.emit_queue_updated(&app);
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn regenerate_auto_dj_upcoming(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<QueueSnapshot, String> {
+    let cfg = state.auto_dj.lock().clone();
+    if !cfg.enabled {
+        return Err("Auto-DJ is not enabled".to_owned());
+    }
+    state.queue.lock().clear_upcoming_auto_dj();
+    let target = cfg.initial_size.max(cfg.maintain_upcoming);
+    state.maintain_auto_dj_queue(Some(target))?;
+    state.sync_gapless_preload();
+    let snap = state.queue_snapshot();
+    let _ = app.emit("player://queue-updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn seed_auto_dj_from_track(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track_id: i64,
+) -> Result<QueueSnapshot, String> {
+    let track = state
+        .db
+        .get_track_by_id(track_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "track not found".to_owned())?;
+
+    let initial_size = {
+        let mut adj = state.auto_dj.lock();
+        adj.enabled = true;
+        adj.initial_size
+    };
+    {
+        let mut q = state.queue.lock();
+        q.shuffle = false;
+        q.set_user_queue(vec![track.clone()], 0);
+    }
+    state.save_config();
+
+    state
+        .engine
+        .play_track(track_to_request(&track))
+        .map_err(|e| e.to_string())?;
+    state.engine.resume();
+    let _ = state.maintain_auto_dj_queue(Some(initial_size));
+    state.sync_gapless_preload();
+    state.smtc.set_track(&track);
+    let _ = app.emit("player://progress", 0_u64);
+    let _ = app.emit("player://track-changed", &track);
+    let snap = state.queue_snapshot();
+    let _ = app.emit("player://queue-updated", &snap);
+    Ok(snap)
 }

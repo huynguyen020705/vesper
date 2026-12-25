@@ -19,6 +19,13 @@ export function registerVesperShortcuts(): () => void {
       return;
     }
 
+    // Ctrl+B toggles Local Auto-DJ from anywhere.
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      void usePlayerStore.getState().toggleAutoDj();
+      return;
+    }
+
     if (isInput) return;
 
     const player = usePlayerStore.getState();

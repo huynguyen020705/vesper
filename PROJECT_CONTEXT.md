@@ -1,6 +1,6 @@
 # Vesper — Project Context
 
-> AI-optimized architectural reference for **Vesper `v0.4.7`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
+> AI-optimized architectural reference for **Vesper `v0.4.8`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
 
 ---
 
@@ -45,7 +45,7 @@ d:\Vesper\
 ├── .github/workflows/ci.yml              # Windows CI: npm build, clippy, cargo test, release ignored resampler suite
 ├── components.json                       # shadcn/ui (new-york, zinc base, CSS vars, @/ aliases)
 ├── index.html                            # SPA HTML shell mounting #root
-├── package.json                          # Frontend deps & scripts (v0.4.7)
+├── package.json                          # Frontend deps & scripts (v0.4.8)
 ├── tsconfig.json                         # TS strict config (noUnusedLocals, noUnusedParameters, @/* -> ./src/*)
 ├── vite.config.ts                        # Vite 7 + React + Tailwind v4, port 1420, optional TAURI_DEV_HOST
 ├── docs/
@@ -66,7 +66,7 @@ d:\Vesper\
 │   ├── stores/
 │   │   ├── useAudioConfigStore.ts        # AudioConfig, devices, signalPath, clipTelemetry
 │   │   ├── useLibraryStore.ts            # Folders, albums, artists, tracks, favorites, playlists, scan/DR progress
-│   │   ├── usePlayerStore.ts             # PlaybackState, currentTrack, queue, shuffle, repeat
+│   │   ├── usePlayerStore.ts             # PlaybackState, currentTrack, queue/queueEntries, shuffle, repeat, autoDj
 │   │   ├── useProgressStore.ts           # Isolated 10 Hz positionMs/durationMs store (Seekbar & Lyrics only)
 │   │   └── useUiStore.ts                 # NavView, drill-downs, activeDrawer, NowPlaying/Fullscreen, TagEditor target
 │   ├── lib/
@@ -84,7 +84,7 @@ d:\Vesper\
 │       ├── drawers/
 │       │   ├── AudioOutputDrawer.tsx     # vaul drawer: Output/ASIO(Beta)/Volume/Memory Play + Upscaling & DSD
 │       │   ├── EqDrawer.tsx              # vaul drawer: Hard bypass, Headroom, ReplayGain, 10-band EQ, IR Conv, BS2B
-│       │   ├── LyricsQueueDrawer.tsx     # vaul drawer + exported `SyncedLyricsPanel` & `WordSweepLine`
+│       │   ├── LyricsQueueDrawer.tsx     # vaul drawer: Synced Lyrics, split Up Next/Auto-DJ Queue, Auto-DJ tab
 │       │   ├── SignalPathSpectrogramDrawer.tsx # Signal path node graph + offline spectrogram inspector
 │       │   └── TagEditorDrawer.tsx       # Metadata & embedded front cover editor (`lofty` backend)
 │       ├── layout/
@@ -104,15 +104,15 @@ d:\Vesper\
 │       └── ui/                           # 10 shadcn/ui primitives (badge, button, context-menu, scroll-area, select, separator, slider, switch, tabs, tooltip)
 └── src-tauri/
     ├── build.rs                          # `tauri_build::build()`
-    ├── Cargo.toml                        # Rust manifest (v0.4.7, edition 2024, MSRV 1.89)
+    ├── Cargo.toml                        # Rust manifest (v0.4.8, edition 2024, MSRV 1.89)
     ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 12 file associations, icons
     ├── capabilities/default.json         # Tauri v2 ACL capabilities
     ├── icons/                            # Generated icons + `tray-mono.png`
     ├── src/
     │   ├── main.rs                       # Windows GUI entry (`vesper_lib::run()`)
-    │   ├── lib.rs                        # App setup, 78 IPC registrations, tray, event/progress/FFT bridge threads
-    │   ├── config.rs                     # `PersistedConfig` atomic JSON load/save
-    │   ├── state.rs                      # `AppState`, `PlayQueue`, `VersionedSlot` (`FftChannelSlot`), `track_to_request`
+    │   ├── lib.rs                        # App setup, 85 IPC registrations, tray, event/progress/FFT bridge threads
+    │   ├── config.rs                     # `PersistedConfig` atomic JSON load/save (audio, watchedFolders, autoDj)
+    │   ├── state.rs                      # `AppState`, `PlayQueue`/`QueueEntry`, Auto-DJ maintenance, `VersionedSlot`, `track_to_request`
     │   ├── audio/
     │   │   ├── mod.rs                    # Public audio module exports
     │   │   ├── types.rs                  # `AudioError`, `AudioConfig`, `DspConfig`, `TrackRequest`, `AudioEngineEvent`
@@ -153,15 +153,16 @@ d:\Vesper\
     │   │   └── analysis/
     │   │       ├── mod.rs                # Public analysis exports
     │   │       └── fft.rs                # `RealtimeFftAnalyzer` (64-band log FFT) & `compute_offline_spectrogram`
-    │   ├── commands/                     # Thin Tauri IPC handlers (5 files, 78 commands total)
+    │   ├── commands/                     # Thin Tauri IPC handlers (5 files, 85 commands total)
     │   │   ├── mod.rs
-    │   │   ├── playback.rs               # 10 playback/queue commands
+    │   │   ├── playback.rs               # 17 playback, queue & local Auto-DJ commands
     │   │   ├── audio_settings.rs         # 15 device/mode/volume/memory/clip/external commands
     │   │   ├── dsp.rs                    # 12 bypass/EQ/headroom/RG/DSD/conv/crossfeed commands
     │   │   ├── library.rs                # 38 library/playlist/lyrics/DR/tags/smart/m3u/stats/update commands
     │   │   └── analysis.rs               # 3 FFT Channel & spectrogram commands
     │   ├── library/
     │   │   ├── mod.rs                    # Library DTOs (`TrackRecord`, `AlbumSummary`, `FocusFilter`, etc.)
+    │   │   ├── auto_dj.rs                # 100% local Auto-DJ engine (`SplitMix64`, 4-tier anti-repeat, similarity, unit Album)
     │   │   ├── db.rs                     # `LibraryDb` (SQLite v3, Union-Find albums, migrations, smart playlists)
     │   │   ├── scanner.rs                # `scan_folders`, `inspect_audio_file`, `canonical_album_key`, cover caching
     │   │   ├── watcher.rs                # `LibraryWatcher` (`notify 9.0`, 1.2s debounce)
@@ -239,7 +240,7 @@ Tauri Commands (src-tauri/src/commands/*)
 
 - **5 Zustand Stores (`src/stores/`):**
   - `useProgressStore`: Isolated high-frequency (~10 Hz) `positionMs`/`durationMs`. Only Seekbar and Lyrics subscribe so virtualized lists never re-render.
-  - `usePlayerStore`: `PlaybackState`, `currentTrack`, `queue`, `currentIndex`, `shuffle`, `repeat`.
+  - `usePlayerStore`: `PlaybackState`, `currentTrack`, `queue`, `queueEntries`, `currentIndex`, `shuffle`, `repeat`, `autoDjEnabled`, `autoDjConfig` (synced via `player://queue-updated`).
   - `useAudioConfigStore`: `AudioConfig`, `AudioDeviceInfo[]`, `SignalPath`, `ClipTelemetry`.
   - `useLibraryStore`: `watchedFolders`, `albums`, `artists`, `tracks`, `favorites`, `folderTree`, `playlists`, `smartPlaylists`, `scanProgress`, `analysisProgress`.
   - `useUiStore`: `NavView`, active drill-down (album/artist/folder/playlist), `activeDrawer` (`"output" | "signal" | "eq" | "lyrics-queue" | null`), Now Playing & Fullscreen flags, `tagEditorTrack`.
@@ -342,26 +343,33 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | Naming Convention | Structs (`src-tauri/src/` ↔ `src/lib/types.ts`) |
 | :--- | :--- |
 | **`snake_case`** (no `rename_all`) | `AudioConfig`, `DspConfig`, `EqConfig`, `EqBand`, `MemoryPlayConfig`, `DsdPcmConfig`, `PcmToDsdConfig`, `ConvolutionConfig`, `CrossfeedConfig` |
-| **`camelCase`** (`#[serde(rename_all = "camelCase")]`) | `TrackRecord`, `AlbumSummary`, `ArtistSummary`, `PlaylistSummary`, `FolderNode`, `LyricsPayload`, `SmartPlaylist`, `FocusFilter`, `PlayHistoryEntry`, `ListeningStats`, `TagEditPayload`, `M3uImportResult`, `FetchedLyricsResult`, `UpdateCheckResult`, `AnalysisProgress`, `AudioDeviceInfo`, `SignalPath`, `SignalNode`, `ClipTelemetry`, `PlayerSnapshot`, `SpectrogramData`, `PersistedConfig` |
+| **`camelCase`** (`#[serde(rename_all = "camelCase")]`) | `TrackRecord`, `AlbumSummary`, `ArtistSummary`, `PlaylistSummary`, `FolderNode`, `LyricsPayload`, `SmartPlaylist`, `FocusFilter`, `PlayHistoryEntry`, `ListeningStats`, `TagEditPayload`, `M3uImportResult`, `FetchedLyricsResult`, `UpdateCheckResult`, `AnalysisProgress`, `AudioDeviceInfo`, `SignalPath`, `SignalNode`, `ClipTelemetry`, `PlayerSnapshot`, `QueueEntry`, `QueueOrigin`, `QueueSnapshot`, `AutoDjConfig`, `AutoDjSource`, `AutoDjSelectionMode`, `AutoDjUnit`, `SpectrogramData`, `PersistedConfig` |
 | **Lowercase strings / Tagged enums** | `RepeatMode` (`"off"\|"all"\|"one"`), `NodeStatus` (`"bitperfect"\|"enhanced"\|"shared"\|"bypassed"`), `AudioEngineEvent` (`tag = "type"`), `UpsamplingMode` (`"Off" \| "Integer2x" \| "Integer4x" \| { FixedRate: number }`) |
 
-### 5.3 Tauri IPC Command Contract (78 Commands in `src-tauri/src/lib.rs`)
+### 5.3 Tauri IPC Command Contract (85 Commands in `src-tauri/src/lib.rs`)
 
 *(All commands are local-only; no authentication tokens. Errors return `Result<T, String>` via `.map_err(|e| e.to_string())`.)*
 
-#### Playback (`commands/playback.rs` — 10)
+#### Playback & Auto-DJ (`commands/playback.rs` — 17)
 | Command | Args | Returns | Purpose |
 | :--- | :--- | :--- | :--- |
-| `get_player_snapshot` | — | `PlayerSnapshot` | Hydrate playback state, queue, shuffle, repeat, position |
-| `play_queue` | `trackIds: number[]`, `startIndex: number` | `void` | Replace queue, play track, sync gapless & SMTC |
-| `play_next_in_queue` | `trackId: number` | `void` | Insert track immediately after active index |
+| `get_player_snapshot` | — | `PlayerSnapshot` | Hydrate playback state, `queueEntries`, `autoDjEnabled`, shuffle, repeat, position |
+| `play_queue` | `trackIds: number[]`, `startIndex: number` | `void` | Replace queue (or preserve origins if IDs match), maintain Auto-DJ, play & sync gapless/SMTC |
+| `play_next_in_queue` | `trackId: number` | `void` | Insert `User` track immediately after active index |
+| `queue_last_in_queue` | `trackId: number` | `void` | Insert `User` track at end of upcoming `User` block (before `AutoDj` entries) |
+| `remove_from_queue` | `index: number` | `QueueSnapshot` | Remove non-current entry, shift `currentIndex`, emit `player://queue-updated` |
 | `toggle_play` | — | `void` | Play/pause toggle (starts current queue item if stopped) |
 | `seek_track` | `positionMs: number` | `void` | Seek active track & update SMTC timeline |
-| `next_track` | — | `void` | Advance queue & play next track |
-| `prev_track` | — | `void` | Restart if `> 3000 ms`, else jump to previous track |
+| `next_track` | — | `void` | Centralized `AppState::advance_next_track`: advance, maintain Auto-DJ, play & emit |
+| `prev_track` | — | `void` | Centralized `AppState::go_prev_track`: restart if `> 3000 ms`, else jump back & emit |
 | `set_shared_volume` | `linear: number` | `void` | Set Shared mode software volume & save config |
-| `set_shuffle` | `shuffle: boolean` | `void` | Toggle shuffle flag on `PlayQueue` |
-| `set_repeat` | `mode: RepeatMode` | `void` | Set repeat mode & re-sync gapless preload |
+| `set_shuffle` | `shuffle: boolean` | `void` | Toggle shuffle (disables Auto-DJ when enabling), re-sync gapless & emit `player://queue-updated` |
+| `set_repeat` | `mode: RepeatMode` | `void` | Set repeat mode, clear cached shuffle pick & re-sync gapless preload |
+| `get_auto_dj_config` | — | `AutoDjConfig` | Return current local Auto-DJ settings |
+| `update_auto_dj_config` | `config: AutoDjConfig` | `AutoDjConfig` | Sanitize, save, replenish queue if enabled & emit `player://queue-updated` |
+| `toggle_auto_dj` | `enabled: boolean` | `AutoDjConfig` | Enable (clears shuffle, fills `initialSize`) or disable (clears upcoming `AutoDj` entries) |
+| `regenerate_auto_dj_upcoming` | — | `QueueSnapshot` | Clear upcoming `AutoDj` entries (keeps `User` tracks) and refill from SQLite |
+| `seed_auto_dj_from_track` | `trackId: number` | `QueueSnapshot` | Start fresh queue seeded from `trackId` with Auto-DJ enabled |
 
 #### Audio Settings (`commands/audio_settings.rs` — 15)
 | Command | Args | Returns | Purpose |
@@ -424,7 +432,7 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | :--- | :--- | :--- |
 | `player://state-changed` | `PlaybackState` | `vesper-event-bridge` |
 | `player://track-changed` | `TrackRecord` | `playback.rs`, `vesper-event-bridge`, tray, `smtc.rs`, `open_paths.rs` |
-| `player://queue-changed` | `number` (`currentIndex`) | `play_queue`, `open_paths.rs` |
+| `player://queue-updated` | `QueueSnapshot` | `AppState::emit_queue_updated` (all queue/Auto-DJ mutations, transitions, `open_paths.rs`) |
 | `player://progress` | `number` (`positionMs`) | `vesper-progress-tick` (100 ms), track transitions |
 | `audio://signal-path` | `SignalPath` | `vesper-event-bridge` |
 | `audio://clip-telemetry` | `ClipTelemetry` | `vesper-progress-tick` (300 ms), `vesper-event-bridge`, `reset_clip_counter` |
@@ -444,7 +452,7 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 ### Environment Variables & Runtime Files
 
 - **`TAURI_DEV_HOST`** *(optional)*: Read by `vite.config.ts` to bind Vite HMR host for remote/network debugging. No API keys or secrets exist anywhere in the repo.
-- **`<app_config_dir>/config.json`**: `PersistedConfig` (`audio` + `watchedFolders`), written atomically via `config.json.tmp` + rename (`src-tauri/src/config.rs`).
+- **`<app_config_dir>/config.json`**: `PersistedConfig` (`audio` + `watchedFolders` + `#[serde(default)] autoDj`), written atomically via `config.json.tmp` + rename (`src-tauri/src/config.rs`).
 - **`<app_config_dir>/library.sqlite`**: SQLite v3 music library (`.bak-v0` created automatically if migrating from v0).
 - **`<app_cache_dir>/covers/<fnv1a64>.<ext>`**: Cached cover art permitted by `assetProtocol.scope`.
 
@@ -517,6 +525,5 @@ npm run tauri build
     - Unindexed audio files launched via Explorer / drag-drop (`platform/open_paths.rs`) receive negative temp IDs (`-1, -2, ...`), so DB-backed actions (favorites, lyrics, tag editing) cannot match them in SQLite.
 12. **Minor Rough Edges Observed:**
     - `src-tauri/src/audio/engine/session.rs` (lines 55, 65, 165) and `orchestrator.rs` (line 56) contain UTF-8 mojibake em-dashes (`â€”`) in user-facing notice strings.
-    - `src-tauri/src/platform/smtc.rs -> dispatch_smtc_button()` emits `player://track-changed` on hardware Next/Prev without calling `SmtcController::set_track()`, leaving Windows media flyout metadata slightly behind until the next UI/event update.
     - `style-src 'unsafe-inline'` in `src-tauri/tauri.conf.json` is retained solely because `@tanstack/react-virtual` and karaoke sweep gradients emit runtime inline `style` attributes (see `docs/SECURITY_CSP.md`).
     - `src/components/drawers/TagEditorDrawer.tsx` cannot pre-populate existing embedded lyrics on open (initializes `lyrics` state to `""`).

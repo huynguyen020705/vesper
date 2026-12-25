@@ -11,6 +11,7 @@ import type {
   AnalysisProgress,
   ClipTelemetry,
   PlaybackState,
+  QueueSnapshot,
   ScanProgress,
   SignalPath,
   TrackRecord,
@@ -56,7 +57,7 @@ function AboutModal() {
           Vesper
         </h2>
         <p className="mt-1 text-xs tabular-mono text-[#8A8F98]">
-          v0.4.7 · com.vesper.audio
+          v0.4.8 · com.vesper.audio
         </p>
         <p className="mt-3 text-[12.5px] leading-relaxed text-[#8A8F98]">
           100% local audiophile music player powered by native Rust Symphonia, WavPack,
@@ -156,6 +157,11 @@ export function App() {
       unlisteners.push(
         await listen<TrackRecord>("player://track-changed", (e) => {
           usePlayerStore.getState().setCurrentTrack(e.payload);
+        }),
+      );
+      unlisteners.push(
+        await listen<QueueSnapshot>("player://queue-updated", (e) => {
+          usePlayerStore.getState().applyQueueSnapshot(e.payload);
         }),
       );
       unlisteners.push(

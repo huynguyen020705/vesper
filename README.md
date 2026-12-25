@@ -13,7 +13,7 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [What's New](#whats-new-in-v047) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Download](#download--installation) · [What's New](#whats-new-in-v048) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
 
 </div>
 
@@ -27,7 +27,22 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 
 ---
 
-## What's New in v0.4.7
+## What's New in v0.4.8
+
+100% local, offline-first **Auto-DJ** release:
+
+- **Local Auto-DJ Engine (`src-tauri/src/library/auto_dj.rs`):** Curates an endless listening queue strictly on local SQLite metadata using a lightweight `SplitMix64` PRNG — zero network calls and zero extra Cargo dependencies.
+- **Sources, Modes & Album Unit:** Choose from `All Library`, `Favorites`, `Smart Playlist`, `Playlist`, or `Folder` plus quick `Hi-Res` / `DSD` / `DR ≥ 10` filters; select `Balanced`, `Prefer Favorites`, `Rediscover`, `Recently Added`, or `High Dynamic Range`; queue individual tracks or complete albums in `(disc_number, track_number)` order.
+- **4-Tier Anti-Repeat & Local Similarity:** Enforces `minArtistGap`, `minAlbumGap`, and `noRepeatTrackHours` with graceful relaxation on small pools, combined with genre Jaccard overlap, release era proximity, DR proximity, `artistBias`, and an optional **Same Sample Rate Family (`44.1k / 48k`)** toggle to minimize DAC relay switching in Exclusive / ASIO mode.
+- **Manual Priority Queue & Shuffle Fix:** Tracks carry `User` vs `AutoDj` origin; *Play Next* inserts right after the current track, *Queue Last* stays strictly before upcoming `Auto-DJ` entries, history trims cleanly with `retainHistory`, and standard `Shuffle` now caches its next pick so `sync_gapless_preload()` stays deterministic.
+- **New UI Controls & Shortcuts:** 3-state Shuffle button (**Off → Shuffle → Auto-DJ**, right-click for settings), split **Up Next / Auto-DJ** Queue view with `AUTO` badge, **Regenerate** button, and per-row remove, a dedicated **Auto-DJ** drawer tab, track context menu items (*Queue Last* / *Start Auto-DJ from this track*), Command Palette entries, and `Ctrl+B` quick toggle.
+- **SMTC Sync & Authoritative Queue Events:** Centralizes queue advancement on `AppState` across `TrackFinished`, IPC, tray, and SMTC hardware media keys, keeping Windows media flyout metadata in sync and broadcasting `player://queue-updated`.
+
+---
+
+## Previous Releases
+
+### Earlier in v0.4.7
 
 Critical startup hotfix:
 
@@ -35,8 +50,6 @@ Critical startup hotfix:
 - **Top-Level Error Boundary:** Wraps `<App />` in a styled React `ErrorBoundary` with a Reload button so any unexpected UI render exception surfaces cleanly instead of blanking the screen.
 
 ---
-
-## Previous Releases
 
 ### Earlier in v0.4.6
 
@@ -208,9 +221,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.7_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.7_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.7_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.8_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.8_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.8_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.
@@ -225,6 +238,7 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 | `←` / `→` | Seek −5s / +5s |
 | `Shift + ←` / `Shift + →` | Previous / Next track |
 | `Ctrl + K` | Open Command Palette |
+| `Ctrl + B` | Toggle Local Auto-DJ |
 | `N` | Toggle Now Playing view |
 | `F` | Toggle Fullscreen *(inside Now Playing)* |
 | `E` | Toggle WASAPI Exclusive / Shared mode |

@@ -41,6 +41,11 @@ export function CommandPalette() {
   const albums = useLibraryStore((s) => s.albums);
   const rescan = useLibraryStore((s) => s.rescan);
   const playTracks = usePlayerStore((s) => s.playTracks);
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const autoDjEnabled = usePlayerStore((s) => s.autoDjEnabled);
+  const toggleAutoDj = usePlayerStore((s) => s.toggleAutoDj);
+  const regenerateAutoDjUpcoming = usePlayerStore((s) => s.regenerateAutoDjUpcoming);
+  const seedAutoDjFromTrack = usePlayerStore((s) => s.seedAutoDjFromTrack);
 
   const config = useAudioConfigStore((s) => s.config);
   const devices = useAudioConfigStore((s) => s.devices);
@@ -370,6 +375,50 @@ export function CommandPalette() {
                 <ListMusic className="h-4 w-4" strokeWidth={1.5} />
                 <span>Open Play Queue (Q)</span>
               </Command.Item>
+              <Command.Item
+                onSelect={() => {
+                  void toggleAutoDj();
+                  close();
+                }}
+              >
+                <Sparkles className="h-4 w-4 text-[#34D399]" strokeWidth={1.5} />
+                <span>
+                  {autoDjEnabled
+                    ? "Disable Local Auto-DJ (Ctrl+B)"
+                    : "Enable Local Auto-DJ (Ctrl+B)"}
+                </span>
+              </Command.Item>
+              <Command.Item
+                onSelect={() => {
+                  openLyricsQueueTab("auto-dj");
+                  close();
+                }}
+              >
+                <Sparkles className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
+                <span>Open Auto-DJ Settings</span>
+              </Command.Item>
+              {autoDjEnabled && (
+                <Command.Item
+                  onSelect={() => {
+                    void regenerateAutoDjUpcoming();
+                    close();
+                  }}
+                >
+                  <RefreshCw className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
+                  <span>Regenerate Auto-DJ Upcoming Queue</span>
+                </Command.Item>
+              )}
+              {currentTrack && (
+                <Command.Item
+                  onSelect={() => {
+                    void seedAutoDjFromTrack(currentTrack);
+                    close();
+                  }}
+                >
+                  <Sparkles className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
+                  <span>Start Auto-DJ from Current Track</span>
+                </Command.Item>
+              )}
               <Command.Item
                 onSelect={() => {
                   void rescan();
