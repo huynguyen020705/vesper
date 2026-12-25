@@ -51,7 +51,8 @@ d:\Vesper\
 ├── docs/
 │   ├── IMPLEMENTATION_PLAN.md            # Historical v0.1 architecture plan
 │   ├── UPGRADE_PLAN_V2.md                # Historical v0.2–v0.4 upgrade plan
-│   └── SECURITY_CSP.md                   # CSP rationale & local font bundling notes
+│   ├── SECURITY_CSP.md                   # CSP rationale & local font bundling notes
+│   └── media/vesper-trailer-preview.webp # Animated 6-act README trailer preview (~1.5 MB)
 ├── assets/vesper-logo-square.png         # Source square branding asset
 ├── logo/vesper-logo.png                  # Source logo image
 ├── src/                                  # React 19 + TypeScript frontend

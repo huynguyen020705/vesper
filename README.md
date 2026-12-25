@@ -13,178 +13,82 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [What's New](#whats-new-in-v049) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Trailer](#trailer) · [Download](#download--installation) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Releases](#release-highlights) · [Build](#building-from-source)
 
 </div>
 
 ---
 
+## Trailer
+
+<div align="center">
+
+<a href="https://github.com/huynguyen020705/vesper/releases/download/v0.4.9/vesper-demo-engsub-16x9.mp4">
+  <img src="docs/media/vesper-trailer-preview.webp" width="860" alt="Vesper v0.4.9 Official Feature Demo Trailer — Click to watch full 1080p MP4 with English narration & subtitles" />
+</a>
+
+**▶ [Watch Full 1080p Feature Demo (English Narration + Engsub · 1:55 · MP4)](https://github.com/huynguyen020705/vesper/releases/download/v0.4.9/vesper-demo-engsub-16x9.mp4)** · [Download English Subtitles (`.srt`)](https://github.com/huynguyen020705/vesper/releases/download/v0.4.9/vesper-demo-engsub-16x9.srt)
+
+</div>
+
+| Time | Chapter | What's Shown |
+| :---: | :--- | :--- |
+| `0:00` | **Native Rust Core** | Signal Path Inspector, WASAPI Exclusive / ASIO, 768 kHz, DSD512, WavPack, SACD ISO & RAM Memory Play |
+| `0:21` | **Studio DSP & Spectrogram** | 10-band Parametric EQ (AutoEQ), Headroom, FFT Convolution, BS2B, Polyphase Min-Phase, 64-band FFT & Hard Bypass |
+| `0:45` | **Library & Local Auto-DJ** | 60 fps SQLite Albums, EBU R128 / DR Meter, Focus Filters, `USER`/`AUTO` queue priority & Sample-Rate Family lock |
+| `1:07` | **Fullscreen Lyrics & `Ctrl+K`** | Word-by-word Enhanced LRC karaoke sweep, wide live spectrum & keyboard Command Palette |
+| `1:22` | **Close-to-Tray & Taskbar Island** | TranslucentTB-safe Win11 Taskbar Dynamic Island, horizontal drag, synced lyrics, Mini FFT & Hover Expand |
+| `1:41` | **100% Local & Open Source** | Zero subscriptions, zero telemetry — free & open source for Windows x64 |
+
+---
+
 ## Overview
 
-**Vesper** is a 100% local, minimalist audiophile music player for Windows designed around two non-negotiable goals: **reference-grade audio fidelity** and a **distraction-free listening experience**.
+**Vesper** is a **100% local, minimalist audiophile music player for Windows** built around two non-negotiable goals: **bit-perfect audio fidelity** and a **distraction-free listening experience**.
 
-Unlike Electron or browser-based players that route audio through Web Audio API or HTML5 `<audio>`, **100% of Vesper's decoding, resampling, convolution, DSP, spectral analysis, and hardware output runs natively in Rust**. Vesper stays **offline by default**—no streaming services, no UPnP/DLNA, no telemetry—with only two strictly opt-in user-triggered actions: saving a local `.lrc` sidecar from LRCLIB and checking GitHub Releases for updates.
-
----
-
-## What's New in v0.4.9
-
-Close-to-Tray & **Windows 11 Taskbar Dynamic Island** mini-player release:
-
-- **Close-to-Tray & Island Policies:** Configurable close button (`X`) behavior (`When Playing` / `Always Hide to Tray` / `Exit Vesper`) and Island visibility (`When Minimized to Tray` / `Always Visible` / `Off`), clean Tray / single-instance restore, and `tauri-plugin-window-state` denylist for `"taskbar-island"`.
-- **TranslucentTB-Safe Win32 Overlay (`src-tauri/src/platform/taskbar_island.rs`):** Dedicated transparent Tauri overlay window (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) positioned over `Shell_TrayWnd` (no `SetParent`) across 100%/125%/150% DPI, horizontal drag-and-drop with persisted `offsetXPx` + **Reset Position**, and an idle-sleeping `vesper-island-watcher` keeping `HWND_TOPMOST` above the Taskbar while auto-hiding during Fullscreen or auto-hidden Taskbar states.
-- **Compact Pill & Hover Expand Dynamic Island (`TaskbarIslandView.tsx`):** 38px compact pill (cover art + Bit-Perfect/Enhanced dot, Synced Lyrics with auto-fallback to Track Info + marquee, 10-bar Mini FFT, `Prev/Play-Pause/Next`, and 2px bottom progress bar) expanding upward to a bottom-anchored 116px deck (seekbar, quality badge, Lyrics/Track toggle, Shuffle/Auto-DJ cycle, Settings & Restore buttons) plus native Win32 right-click menu.
-- **Per-Window FFT Fan-Out & Settings Integration:** Splits FFT subscriptions per window label so `main` unsubscribes immediately when hidden to Tray; adds the **Tray & Island** tab in `AudioOutputDrawer` and quick actions in the Command Palette (`Ctrl+K`).
-
----
-
-## Previous Releases
-
-### Earlier in v0.4.8
-
-100% local, offline-first **Auto-DJ** release:
-
-- **Local Auto-DJ Engine (`src-tauri/src/library/auto_dj.rs`):** Curates an endless listening queue strictly on local SQLite metadata using a lightweight `SplitMix64` PRNG — zero network calls and zero extra Cargo dependencies.
-- **Sources, Modes & Album Unit:** Choose from `All Library`, `Favorites`, `Smart Playlist`, `Playlist`, or `Folder` plus quick `Hi-Res` / `DSD` / `DR ≥ 10` filters; select `Balanced`, `Prefer Favorites`, `Rediscover`, `Recently Added`, or `High Dynamic Range`; queue individual tracks or complete albums in `(disc_number, track_number)` order.
-- **4-Tier Anti-Repeat & Local Similarity:** Enforces `minArtistGap`, `minAlbumGap`, and `noRepeatTrackHours` with graceful relaxation on small pools, combined with genre Jaccard overlap, release era proximity, DR proximity, `artistBias`, and an optional **Same Sample Rate Family (`44.1k / 48k`)** toggle to minimize DAC relay switching in Exclusive / ASIO mode.
-- **Manual Priority Queue & Shuffle Fix:** Tracks carry `User` vs `AutoDj` origin; *Play Next* inserts right after the current track, *Queue Last* stays strictly before upcoming `Auto-DJ` entries, history trims cleanly with `retainHistory`, and standard `Shuffle` now caches its next pick so `sync_gapless_preload()` stays deterministic.
-- **New UI Controls & Shortcuts:** 3-state Shuffle button (**Off → Shuffle → Auto-DJ**, right-click for settings), split **Up Next / Auto-DJ** Queue view with `AUTO` badge, **Regenerate** button, and per-row remove, a dedicated **Auto-DJ** drawer tab, track context menu items (*Queue Last* / *Start Auto-DJ from this track*), Command Palette entries, and `Ctrl+B` quick toggle.
-- **SMTC Sync & Authoritative Queue Events:** Centralizes queue advancement on `AppState` across `TrackFinished`, IPC, tray, and SMTC hardware media keys, keeping Windows media flyout metadata in sync and broadcasting `player://queue-updated`.
-
----
-
-### Earlier in v0.4.7
-
-Critical startup hotfix:
-
-- **Fixed Startup Flash / Black Screen (`v0.4.6` Regression):** Moves `useLayoutEffect` above the `EmptyState` early return in `MainView.tsx` so React's Rules of Hooks are never violated when library hydration finishes.
-- **Top-Level Error Boundary:** Wraps `<App />` in a styled React `ErrorBoundary` with a Reload button so any unexpected UI render exception surfaces cleanly instead of blanking the screen.
-
----
-
-### Earlier in v0.4.6
-
-Library browsing polish and smart album grouping:
-
-- **Menu Persistence & Scroll Position Restoration:** Remembers the active sidebar menu and track sort across restarts, restores exact scroll offsets before paint (`useLayoutEffect`) when returning from Album, Artist, Folder, or Playlist detail views (zero React re-renders while scrolling), and supports `Esc` + Mouse Back button navigation.
-- **Unified Split-Album Grouping:** Groups tracks sharing the same Unicode-normalized album title via Union-Find across featured/collaborating artist tokens (e.g., `Wren Evans` + `Wren Evans; itsnk`), shared content-hashed cover art, or dedicated album subfolders — merging split albums immediately on existing SQLite libraries without rescanning while keeping unrelated same-title albums and `Unknown Album` separate.
-
----
-
-### Earlier in v0.4.5
-
-Layout polish release:
-
-- **Symmetric Floating Player Bar Margins:** Positions the floating `PlayerBar` wrapper across `left-[224px] right-0 px-4` (instead of `inset-x-0 pl-[224px] px-4`, where `px-4` overrode `pl-[224px]`), giving equal `16 px` left and right margins from the sidebar and window edge across all viewport widths.
-
----
-
-### Earlier in v0.4.4
-
-Visualizer stability fix for track switching and Now Playing transitions:
-
-- **Fixed Real-Time FFT Spectrum Freeze:** Prevents a late `unsubscribe_fft` IPC call from wiping out a newer `subscribe_fft` channel when `PlayerBar` (`MiniSpectrumCanvas`) unmounts and `NowPlayingView` (`WideSpectrumCanvas`) mounts in the same render commit, using a monotonic generation-guarded `FftChannelSlot` in Rust and a 200 ms unsubscribe debounce in `fftHub.ts`.
-- **Stale Buffer Drain & Smooth Idle Decay:** Drains buffered FFT ringbuf samples when playback stops/pauses and smoothly decays spectrum bars to idle if no fresh frame arrives within 450 ms (instead of freezing mid-air), while unifying DPR canvas transform scaling (`ctx.setTransform`).
-
----
-
-### Earlier in v0.4.3
-
-Critical updater hotfix and verified one-click installer updates:
-
-- **Fixed Crash on Check Updates & Fetch `.lrc` (`0xc0000409`):** Explicitly configures `ureq 3.6` with `TlsProvider::NativeTls` + `RootCerts::PlatformVerifier` (Windows Schannel) instead of leaving `ureq`'s default `Rustls` provider active when only `native-tls` is compiled.
-- **Off-UI-Thread Async Network Commands:** Moves `check_for_updates` and `fetch_and_save_lyrics` onto `tokio::task::spawn_blocking` so HTTPS requests never block the WebView2 UI thread.
-- **One-Click SHA-256-Verified In-App Update:** When a newer release is found, clicking **Update Now** downloads the official `Vesper_*_x64-setup.exe` installer from GitHub Releases, verifies its SHA-256 hash against `SHA256SUMS.txt` (rejecting untrusted URLs, unsafe filenames, or mismatches), launches the installer, and cleanly exits Vesper to apply the upgrade.
-
----
-
-### Earlier in v0.4.2
-
-Precision DSP, ASIO hardening, modular engine architecture, offline fonts, and expanded verification:
-
-- **24-bit Grade Polyphase Minimum-Phase Resampler & Exact FFT Flush:** Upgrades the minimum-phase interpolator to a Kaiser (`β = 13.5`) prototype with 128-branch 4-point Lagrange cubic interpolation achieving `≤ −131.8 dB` THD+N, `≤ −133.9 dB` stopband/image rejection, `±0.0008 dB` passband ripple, `0.000` pre-ringing, and `~15× realtime` throughput at `44.1 → 384 kHz` stereo. `LinearFftBackend` now compensates `output_delay()` and flushes to exact target frame length (`LenErr = 0`).
-- **Hardened ASIO Output (`Beta`):** Adds `catch_unwind` FFI guards around all 4 `extern "C"` callbacks, fixes selector constants (`kAsioResyncRequest = 5`, `kAsioLatenciesChanged = 6`), tracks partial/full underruns + `underrun_frames` (also in WASAPI), synchronizes shutdown via `callback_in_flight` (200 ms timeout), enforces a single-stream guard, and adds a non-blocking STA message pump.
-- **Honest SACD DST Handling:** Validates the uncompressed 1-byte DST header per ISO/IEC 14496-3 Subpart 10 and surfaces a dedicated `AudioError::UnsupportedDst` toast when encountering DST-compressed SACD discs.
-- **Modular Audio Engine & Expanded Tests/CI:** Splits `audio/engine` into `mod.rs` / `orchestrator.rs` / `session.rs` with bounded backoff (`1 → 2 → 4 ms`), adds inline unit tests across DSP/CUE/M3U8, end-to-end 16/24-bit Bit-Perfect buffer verification (streaming & Memory Play), and release-mode resampler precision tests in GitHub Actions CI.
-- **100% Offline Fonts & Tightened CSP:** Bundles variable `Inter` and `JetBrains Mono` `.woff2` (`vietnamese`, `latin-ext`, `latin`, ~207 KB) locally under `src/assets/fonts/`, removes Google Fonts origins from `index.html` and the CSP, and documents CSP rationale in [`docs/SECURITY_CSP.md`](docs/SECURITY_CSP.md).
-
----
-
-### Earlier in v0.4.1
-
-Hardening, DSP accuracy, security, and CI release:
-
-- **Compact Memory Play (3×–6× less RAM):** Stores a single native compact buffer per track (`i16` for ≤16-bit PCM, `i32` for 24/32-bit PCM & DoP, `u8` for Native DSD) instead of dual `f64 + i32` arrays, converting to `f64` per chunk while preserving bit-exact bypass output.
-- **True Polyphase Minimum-Phase Resampling:** Replaces the `rubato::Fft` + 65-tap post-filter chain with a real causal 256-branch polyphase minimum-phase FIR interpolator derived via real-cepstrum Hilbert reconstruction — genuinely eliminating pre-ringing while keeping throughput far above real-time at 384 kHz.
-- **Hardened WASAPI Output:** Adds integer PCM (`16 / 24 / 32-bit`) shared-mode volume scaling and inspects raw Windows `HRESULT` codes directly for `AUDCLNT_E_DEVICE_INVALIDATED` and `AUDCLNT_E_DEVICE_IN_USE` retries.
-- **Signal Path Transparency & Security:** Clarifies `DAC Hardware Vol` bit-exactness dependence, marks **ASIO Direct (Beta)**, documents uncompressed DSD limits for SACD `.iso` / WavPack DSD, narrows `assetProtocol.scope` to `["$APPCACHE/covers/**"]` with automatic cover caching, updates MSRV to **Rust 1.89+**, and adds **GitHub Actions CI**.
-
----
-
-## Previous Major Release (v0.4.0 — Vesper Next)
-
-**Vesper Next** brings three major milestones into a unified flagship release:
-
-- **ASIO Output, Native DSD & 768 kHz:** Pure-Rust Windows COM `IASIO` bridge with Native DSD64–DSD512, vendor Control Panel launcher, and WASAPI Exclusive probing expanded to `705.6 / 768 kHz`.
-- **Memory Play & Exclusive Volume Control:** Pre-decode full tracks into RAM (`512 MB / 1 GB / 2 GB` budget) with gapless preloading; choose `Fixed 0 dB`, `Hardware Endpoint (UAC2)`, or `64-bit Float Dithered Software Volume`.
-- **Studio DSP & Local Formats:** 3-stage cascaded DSD-to-PCM decimator, PCM → DSD Sigma-Delta modulator (`DSD64/128/256`), Partitioned FFT Overlap-Save Convolution (`.wav` IR, mono/stereo/true-stereo), BS2B headphone crossfeed, Headroom & live Clip/Peak detector, **WavPack (`.wv` PCM & DSD)**, and **SACD ISO (`.iso`)**.
-- **Audiophile Library Tools:** Background **EBU R128 / True Peak / Dynamic Range (`DR`)** scanner, built-in **Tag & Cover Art Editor**, **Multi-Version Album Grouping**, **Focus Filters & Smart Playlists**, **PDF Booklet** launcher, **`.m3u` / `.m3u8` Import & Export**, local **Play History & Listening Stats**, and manual **`.lrc` Saver**.
-- **Windows Integration & Lyrics Polish:** **Windows SMTC** media controls, 12 File Associations + Single-Instance Open With + Drag-and-Drop, **luminous leading-edge word-sweep lyrics** (zero bleed onto upcoming words), and generation-guarded atomic progress reset on mid-track switching.
+Unlike Electron or browser-based players that route audio through Web Audio API or HTML5 `<audio>`, **100% of Vesper's decoding, resampling, convolution, DSP, spectral analysis, and hardware output executes natively in Rust**. Vesper stays **offline by default**—no streaming services, no UPnP/DLNA, no cloud accounts, and zero telemetry. Only two strictly opt-in, user-triggered HTTPS actions exist: saving a local `.lrc` sidecar from LRCLIB and checking GitHub Releases for SHA-256-verified updates.
 
 ---
 
 ## Key Features
 
-### Audio Engine & Local Format Support
-- **100% Native Rust Decoding** via `symphonia 0.6` and `symphonia-opus`: **FLAC, WAV, ALAC, AIFF, MP3, OGG Vorbis, and Opus**.
-- **WavPack (`.wv`)** support for PCM (`wavicle 0.2`) and **uncompressed WavPack 5 DSD (mode 0)** blocks.
-- **SACD ISO (`.iso`)**: parses `SACDMTOC` directly into playable virtual tracks for **uncompressed DSD streams only** (`is_dst == false` or `DSTCoded == 0`). **DST-compressed SACD frames are not supported yet** and return `"DST-compressed SACD is not supported yet"`. Supports stereo and **ITU-R BS.775 5.0/5.1 → 2.0** downmix.
-- **DSD Playback (`.dsf` / `.dff`)**: **ASIO Native DSD64–DSD512**, **DoP v1.1** (`0x05`/`0xFA` markers), and a **3-stage cascaded polyphase / half-band DSD-to-PCM decimator** with selectable low-pass cutoff (`24 / 30 / 50 kHz`), target PCM rate (`88.2 / 176.4 / 352.8 kHz`), and gain compensation (`+0 / +6 dB`).
-- **Gapless Playback & CUE Sheets**: background pre-buffering for seamless transitions (zero-gap in-place decoder swap when formats match) plus automatic `.cue` sheet parsing into virtual tracks.
+### Pure Rust Bit-Perfect Audio Engine & Local Formats
+- **Native Rust Decoding** (`symphonia 0.6` + `symphonia-opus`): **FLAC, WAV, ALAC, AIFF, MP3, OGG Vorbis, and Opus**.
+- **WavPack (`.wv`)**: lossless PCM (`wavicle 0.2`) and **uncompressed WavPack 5 DSD (mode 0)**.
+- **SACD ISO (`.iso`)**: parses `SACDMTOC` directly into playable virtual tracks for **uncompressed DSD streams only** (`is_dst == false` or `DSTCoded == 0`). DST-compressed frames are not supported yet and report a clear `AudioError::UnsupportedDst` toast. Supports stereo and **ITU-R BS.775 5.0/5.1 → 2.0** downmix.
+- **DSD Playback (`.dsf` / `.dff`)**: **ASIO Native DSD64–DSD512**, **DoP v1.1** (`0x05`/`0xFA` markers), and a **3-stage cascaded polyphase / half-band DSD-to-PCM decimator** with selectable low-pass cutoff (`24 / 30 / 50 kHz`), PCM target (`88.2 / 176.4 / 352.8 kHz`), and gain compensation (`+0 / +6 dB`).
+- **WASAPI Exclusive (Event-Driven)** up to **`705.6 / 768 kHz`** + safe **WASAPI Shared** fallback + **hot-unplug USB DAC recovery**.
+- **ASIO Output Backend (Beta)** (pure-Rust x64 COM `IASIO` bridge): driver enumeration, vendor Control Panel launcher, `Int16/24/32/Float32/Float64` up to `768 kHz`, and **Native DSD64–DSD512**. *Marked Beta — prefer WASAPI Exclusive unless verified with your DAC driver.*
+- **Compact Memory Play (RAM Preloading)**: caches active + gapless next track in a single compact buffer (`i16` / `i32` / `u8`) under a `512 MB / 1 GB / 2 GB` budget to eliminate disk I/O jitter (3×–6× less RAM than dual float/int buffers).
+- **Exclusive / ASIO Volume Control**: `Fixed 0 dB` (bit-perfect), `Hardware Endpoint` (`IAudioEndpointVolume` / UAC2 — bit-exactness depends on your DAC circuit), or `64-bit Float Dithered Software Volume` (transparently marked `Enhanced` below `0 dB`).
+- **Gapless Playback & CUE Sheets**: lock-free SPSC ring buffer (`600 ms`) running under Windows MMCSS `"Pro Audio"` with zero heap allocation or blocking mutexes inside render callbacks.
 
-### Windows Audio Output & Hardware Engine
-- **WASAPI Exclusive Mode (Event-Driven)** via `wasapi 0.28` with automatic sample-rate and bit-depth matching up to **`705.6 / 768 kHz`**.
-- **ASIO Output Backend (Beta)** (pure-Rust x64 COM `IASIO` bridge on `windows 0.62`): enumerates installed drivers, launches the native ASIO Control Panel, supports `Int16/24/32/Float32/Float64` PCM up to `768 kHz` and **Native DSD64–DSD512** (`DSDInt8MSB1/LSB1/NER8`). *ASIO is currently in Beta — prefer **WASAPI Exclusive** unless verified with your DAC driver.*
-- **Hot-Switch & Safe Fallback**: switch seamlessly between `WASAPI Exclusive`, `ASIO (Beta)`, and `WASAPI Shared`, with automatic fallback to Shared mode when needed and graceful **hot-unplug USB DAC recovery**.
-- **Memory Play (RAM Preloading)**: decodes the active track (and gapless next track) into a single compact RAM buffer (`i16` / `i32` / `u8`) under a configurable budget (`512 MB / 1 GB / 2 GB`) to eliminate disk I/O jitter; falls back automatically to streaming for oversized files.
-- **Exclusive / ASIO Volume Control**:
-  - **Fixed 0 dB** (full bit-perfect output for external DAC/amp volume control)
-  - **Hardware Endpoint Volume** (`IAudioEndpointVolume` / UAC2 — bit-exactness depends on your DAC's hardware volume circuit)
-  - **64-bit Float Dithered Software Volume** (smooth de-zippered attenuation; Signal Path transparently switches from `Bit-Perfect` to `Enhanced (64-bit Volume)` below `0 dB`).
-- **Zero-Allocation Real-Time Thread**: scheduled under Windows MMCSS `"Pro Audio"` with lock-free SPSC ring buffers and zero heap allocation or mutex locks inside audio callbacks.
-
-### Studio DSP Suite *(Hard Bit-Perfect Bypass)*
-- **Audio Upscaling Engine**: **Linear Phase** uses synchronous FFT windowed-sinc resampling (`rubato::Fft<f64>`), while **Minimum Phase** uses a true causal **256-branch polyphase minimum-phase FIR interpolator** (real-cepstrum Hilbert phase reconstruction, zero pre-ringing). Supports **Off (Bit-Perfect)**, **Integer Multiple (2× / 4×)**, or **Fixed Target Rate** (clamped automatically to your DAC's supported rates), with selectable **Steep (Blackman-Harris)** / **Gentle (Hann)** roll-off.
+### Studio DSP Suite & Signal Verification
+- **Hard Bit-Perfect Bypass**: one switch guarantees an unmodified Bit-Perfect path when DSP is off or idle.
+- **Audio Upscaling Engine**:
+  - **Linear Phase**: synchronous `rubato::Fft<f64>` windowed-sinc with `output_delay()` compensation and exact-length flushing.
+  - **Minimum Phase**: true causal **128-branch 4-point Lagrange cubic polyphase minimum-phase FIR interpolator** (Kaiser `β = 13.5` steep / `β = 9.0` gentle, real-cepstrum Hilbert phase reconstruction) delivering `≤ −131.8 dB` THD+N, `≤ −133.9 dB` stopband/image rejection, `±0.0008 dB` passband ripple, and zero pre-ringing.
 - **PCM → DSD Sigma-Delta Modulator**: 5th/7th-order CRFB `f64` modulator outputting `DSD64 / DSD128 / DSD256` (Native DSD on ASIO or DoP v1.1).
-- **Convolution Engine**: uniformly partitioned FFT Overlap-Save (`f64`, `rustfft 6.4`, `hound 3.5`) supporting mono, stereo, and 4-channel true-stereo `.wav` Impulse Responses (REW, Acourate, AutoEQ) with automatic IR resampling.
-- **BS2B Headphone Crossfeed**: pure-Rust `f64` Bauer Stereophonic-to-Binaural filter with `Off`, `Default (700 Hz / 4.5 dB)`, `Chu Moy (700 Hz / 6.0 dB)`, `Jan Meier (650 Hz / 9.5 dB)`, and `Custom` modes.
-- **10-Band Parametric EQ** (`f64` biquad filters) with Preamp gain and **AutoEQ `.txt` import/export**.
-- **Headroom & Real-Time Clipping Detector**: configurable headroom (`0` to `-6 dB`) to prevent inter-sample peaks (ISP), paired with lock-free peak dBFS metering and a resettable Clip Warning indicator.
-- **ReplayGain & TPDF Dithering**: Track / Album / Off loudness scaling and zero-allocation ±1 LSB TPDF dither when reducing bit depth.
-- **Hard Bypass Switch**: guarantees an unmodified Bit-Perfect path whenever DSP is bypassed.
+- **Partitioned FFT Convolution**: overlap-save `f64` (`rustfft 6.4`, `hound 3.5`) supporting mono, stereo, and 4-channel true-stereo `.wav` IRs with automatic IR resampling.
+- **BS2B Headphone Crossfeed**: `Off`, `Default (700 Hz / 4.5 dB)`, `Chu Moy (700 Hz / 6.0 dB)`, `Jan Meier (650 Hz / 9.5 dB)`, and `Custom`.
+- **10-Band Parametric EQ** (`f64` biquad) with Preamp gain and **AutoEQ `.txt` import/export**.
+- **Headroom (`0` to `-6 dB`) & Real-Time Clip Detector**, **ReplayGain** (`Track / Album / Off`), and **TPDF Dither** (`±1 LSB`).
+- **Signal Path Inspector, 64-Band Live FFT (~45 fps) & Offline Spectrogram**: trace every live stage (`Bit-Perfect` `#34D399`, `Enhanced` `#60A5FA`, `Shared`) and verify true frequency ceilings of lossless tracks.
 
-### Signal Path & Spectral Analysis
-- **Real-Time Signal Path Inspector**: traces every live stage from source file to DAC hardware with clear **Bit-Perfect** (`#34D399`), **Enhanced** (`#60A5FA`), or **Shared** status plus active badges (`RAM Cached`, `64-bit Volume`, `Headroom`, `Convolution`, `BS2B`, `ASIO`).
-- **Live FFT Spectrum Analyzer**: 64 log-spaced frequency bands computed with `rustfft 6.4` and streamed over a binary Tauri IPC channel (~45 fps).
-- **Offline Spectrogram Inspector**: inspect the true frequency ceiling of any track to spot fake or transcoded "lossless" files.
+### Audiophile Library & Local Auto-DJ
+- **Fast SQLite v3 Indexing**: WAL mode with automatic migrations and `.bak-v<N>` backup, `lofty 0.26` metadata/artwork caching (strictly scoped to `$APPCACHE/covers/**`), and `notify 9.0` live folder watching.
+- **60 fps Virtualized Library & Smart Grouping**: `@tanstack/react-virtual` lists/grids, **Vietnamese-diacritic-aware Alphabet Rail**, **Union-Find split-album consolidation**, persistent active menu & sort, and zero-re-render **scroll position restoration** on Back (`Esc` / Mouse Back button).
+- **EBU R128 Loudness, True Peak & DR Meter**: cancellable background worker computing ReplayGain 2.0, precision `dBTP`, and `DR` badges.
+- **Tag & Cover Art Editor**, **Multi-Version Album Editions**, **Focus Filters & Smart Playlists**, **PDF Booklet** launcher, **`.m3u` / `.m3u8` Import & Export**, and local **Play History & Listening Stats**.
+- **100% Offline Local Auto-DJ**: lightweight `SplitMix64` PRNG directly on SQLite with 5 sources (`All Library`, `Favorites`, `Smart Playlist`, `Playlist`, `Folder`) + quick `Hi-Res / DSD / DR ≥ 10` filters, 5 selection modes (`Balanced`, `Prefer Favorites`, `Rediscover`, `Recently Added`, `High Dynamic Range`), `Track` / `Album` units, 4-tier anti-repeat relaxation, Local Similarity scoring, **Same Sample Rate Family (`44.1k / 48k`)** DAC relay guard, manual `USER` / `AUTO` queue priority, and deterministic `Shuffle` caching for gapless preload.
 
-### Audiophile Library & Listening Experience
-- **Fast SQLite v3 Indexing**: `rusqlite 0.44` (WAL mode) with automatic schema migration and `.bak-v<N>` backup, `lofty 0.26` metadata/artwork extraction, and `notify 9.0` live folder watching.
-- **Background Loudness & DR Scanner**: computes EBU R128 LUFS / ReplayGain 2.0, precision **True Peak (`dBTP`)** via `ebur128`, and **Dynamic Range (`DR`)** scores in a cancellable background worker, displaying subtle `DR` badges alongside format metadata.
-- **Built-in Tag & Cover Art Editor**: edit tags (`Title`, `Artist`, `Album Artist`, `Album`, `Composer`, `Year`, `Genre`, `Track/Disc #`, `Embedded Lyrics`) and embed album artwork via `lofty`, with read-only protection for virtual `.cue`/`.iso` tracks.
-- **Multi-Version Album Grouping**: groups multiple editions of the same album (e.g., `16/44 CD`, `24/96 Remaster`, `DSD64`) with a quick edition switcher inside the Album view.
-- **Focus Filters & Smart Playlists**: combine Codec, Bit Depth, Sample Rate, DR range, Year, Genre, Favorites, and Play Count filters and save them as auto-updating Smart Playlists.
-- **PDF Booklet Viewer**: automatically detects `.pdf` booklets in album folders (`Booklet/`, `Scans/`) for one-click viewing via the system reader.
-- **`.m3u` / `.m3u8` Playlists**: full UTF-8 import and export with relative and absolute path resolution.
-- **Local Play History & Listening Stats**: tracks plays and listening totals locally inside SQLite (never sent anywhere).
-- **Virtualized 60 fps Lists & Alphabet Rail**: `@tanstack/react-virtual` paired with an auto-hiding Alphabet Rail supporting Vietnamese diacritic normalization.
-- **Immersive Now Playing & Fullscreen Lyrics**: blurred cover-art backdrop, wide live spectrum, auto-dimming chrome in OS Fullscreen, centered artwork when no lyrics exist, scrollbar-free synced `.lrc` / word-by-word **Enhanced LRC** (`<mm:ss.xx>`) with **luminous leading-edge sweep glow**, and an opt-in manual **Fetch `.lrc`** button that saves sidecars locally beside the audio file.
-- **Minimalist Linear-Inspired UI**: matte obsidian palette (`#0A0B0D` / `#111317` / `#818CF8`), `cmdk` Command Palette (`Ctrl+K`), separated `vaul` drawers (Audio Output & DSD, DSP Studio, Signal Path & Spectrogram, Lyrics & Queue, Tag Editor), `sonner` status toasts, and consistent `lucide-react` (`strokeWidth={1.5}`) icons.
-
-### Windows System Integration
-- **Windows SMTC (`SystemMediaTransportControls`)**: syncs track title, artist, album, artwork, and timeline with hardware media keys, Bluetooth headsets, and the Windows 11 media flyout.
-- **File Associations, Open With & Drag-and-Drop**: registers `.flac`, `.wav`, `.alac`/`.m4a`, `.aiff`/`.aif`, `.dsf`, `.dff`, `.wv`, `.iso`, `.mp3`, `.ogg`, `.opus`, and `.cue`; integrates `tauri-plugin-single-instance` so double-clicking in Explorer or dropping files/folders into Vesper plays or scans immediately.
-- **System Tray & Opt-In Update Checker**: monochrome HiDPI tray menu plus a manual **Check Updates** button against GitHub Releases (`huynguyen020705/vesper`).
+### Listening UX & Windows 11 Integration
+- **Immersive Now Playing & Fullscreen Karaoke Lyrics**: blurred cover-art backdrop, wide live spectrum, auto-dimming chrome, scrollbar-free `.lrc` & word-by-word **Enhanced LRC** (`<mm:ss.xx>`) with **luminous leading-edge sweep glow**, plus optional manual **Fetch `.lrc`** sidecar saver.
+- **Close-to-Tray & Win11 Taskbar Dynamic Island**:
+  - Configurable close (`X`) behavior (`When Playing` / `Always Hide to Tray` / `Exit Vesper`) and Island visibility (`When Minimized to Tray` / `Always Visible` / `Off`).
+  - Dedicated transparent Win32 overlay (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) positioned over `Shell_TrayWnd` (no `SetParent`) — **TranslucentTB-safe**, DPI-aware (`100% / 125% / 150%`), horizontally draggable with persisted `offsetXPx` + **Reset Position**, idle-sleeping Z-order watcher, and auto-hide on Fullscreen / auto-hidden Taskbar.
+  - **38px Compact Pill** (cover art + status dot, Synced Lyrics w/ Track Info fallback & marquee, 10-bar Mini FFT, `Prev / Play-Pause / Next`, 2px progress bar) that **expands upward to 116px on hover** (bottom-anchored) with seekbar, quality badge, Lyrics/Track toggle, Shuffle/Auto-DJ cycle, Settings & Restore buttons, plus native Win32 right-click menu.
+- **Command Palette (`Ctrl+K`)**, **Windows SMTC** media flyout & hardware keys, **12 File Associations** + Single-Instance Open With + Drag-and-Drop, **System Tray**, **100% offline bundled fonts** (`Inter` & `JetBrains Mono`), and **one-click SHA-256-verified updater**.
 
 ---
 
@@ -203,15 +107,15 @@ Hardening, DSP accuracy, security, and CI release:
   ┌─────────────────────────────────┐     Hard bypass when Bit-Perfect
   │ Headroom · ReplayGain · 10B EQ  │     (0 dB / DSP off)
   │ Convolution IR · BS2B Crossfeed │
-  │ Rubato FFT · PCM→DSD · TPDF     │
+  │ Polyphase / FFT · PCM→DSD · TPDF│
   │ 64-bit Float Dithered Volume    │
   └───────┬─────────────────┬───────┘
           │                 │
           │                 └──────────►  rustfft 64-band + Peak/Clip
-          ▼                               (binary Tauri IPC · ~45 fps)
+          ▼                               (per-window IPC · ~45 fps)
   ┌─────────────────────────────────┐                 │
   │ Lock-Free SPSC RingBuf (600 ms) │                 ▼
-  └────────────────┬────────────────┘     React Canvas Visualizers
+  └────────────────┬────────────────┘     Main App / Taskbar Island FFT
                    ▼
   ┌─────────────────────────────────┐     Real-Time Audio Thread
   │ WASAPI Exclusive (up to 768kHz) │     (MMCSS "Pro Audio",
@@ -254,12 +158,38 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 | `F` | Toggle Fullscreen *(inside Now Playing)* |
 | `E` | Toggle WASAPI Exclusive / Shared mode |
 | `M` | Mute / Unmute *(Shared mode)* |
-| `O` | Open Audio Output, Memory Play & DSD drawer |
+| `O` | Open Audio Output, Memory Play, DSD & **Tray & Island** drawer |
 | `S` | Open Signal Path & Spectrogram drawer |
 | `G` | Open DSP Studio drawer (EQ / Headroom / Convolution / BS2B) |
 | `L` | Open Synced Lyrics drawer |
-| `Q` | Open Queue drawer |
-| `Esc` | Close Palette / Drawer / Exit Fullscreen / Close Now Playing |
+| `Q` | Open Queue / Auto-DJ drawer |
+| `Esc` / Mouse Back | Close Palette / Drawer / Exit Fullscreen / Navigate Back |
+
+---
+
+## Release Highlights
+
+### v0.4.9 — Close-to-Tray & Taskbar Dynamic Island
+- Added configurable Close-to-Tray (`When Playing` / `Always` / `Exit`) and Island visibility (`When Minimized to Tray` / `Always` / `Off`) with `tauri-plugin-window-state` denylist for `"taskbar-island"`.
+- Added TranslucentTB-safe Win32 overlay (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) anchored to `Shell_TrayWnd` across DPI scales, horizontal drag persistence + **Reset Position**, hover click-through handling, fullscreen/auto-hide suppression, native right-click menu, per-window FFT fan-out, **Tray & Island** settings tab, and Command Palette actions.
+
+### v0.4.8 — 100% Local Offline Auto-DJ
+- Added `library/auto_dj.rs` (`SplitMix64` PRNG, 5 sources, 5 selection modes, `Track` / `Album` units, 4-tier anti-repeat relaxation, Local Similarity scoring, **Same Sample Rate Family `44.1k/48k`** guard).
+- Upgraded `PlayQueue` with `User` / `AutoDj` origins, *Queue Last*, `retainHistory` trimming, deterministic `Shuffle` caching, centralized `AppState` advancement (keeping SMTC metadata synced), 3-state Shuffle button, split Queue view, `Auto-DJ` drawer tab, context menu entries, and `Ctrl+B`.
+
+<details>
+<summary><b>Earlier Releases (v0.4.0 – v0.4.7)</b></summary>
+
+- **v0.4.7:** Fixed startup blank-screen hook order regression in `MainView.tsx` and added top-level React `ErrorBoundary`.
+- **v0.4.6:** Added persistent sidebar menu/sort, zero-re-render scroll restoration on Back (`Esc` / Mouse Back), and Union-Find split-album consolidation.
+- **v0.4.5:** Fixed symmetric `16 px` left/right margins on the floating `PlayerBar`.
+- **v0.4.4:** Fixed live FFT spectrum freeze on `PlayerBar` ↔ `NowPlayingView` transitions via monotonic `FftChannelSlot` and 200 ms debounce.
+- **v0.4.3:** Fixed `ureq 3.6` Windows Schannel TLS panic (`0xc0000409`), moved HTTPS calls off UI thread, and added one-click SHA-256-verified installer updates.
+- **v0.4.2:** Upgraded polyphase minimum-phase resampler (`≤ −131.8 dB` THD+N, `±0.0008 dB` ripple, `~15× RT` @ 384 kHz), hardened ASIO callbacks (`catch_unwind`, underrun accounting, 200 ms shutdown sync), honest SACD DST error handling, modular `audio/engine`, local `.woff2` fonts & tightened CSP.
+- **v0.4.1:** Compact single-format Memory Play (3×–6× less RAM), true polyphase minimum-phase FIR, WASAPI integer shared volume + `HRESULT` retry matching, strict `$APPCACHE/covers/**` scope, MSRV Rust 1.89+, and GitHub Actions CI.
+- **v0.4.0 (Vesper Next):** Pure-Rust COM ASIO (Beta) + Native DSD512 + 768 kHz WASAPI, Memory Play, 64-bit Volume, 3-stage DSD-to-PCM, PCM→DSD, Partitioned FFT Convolution, BS2B Crossfeed, Headroom/Clip detector, WavPack, SACD ISO, EBU R128/DR Scanner, Tag Editor, Focus Filters & Smart Playlists, `.m3u8`, PDF Booklet, Play History, Windows SMTC, File Associations & Drag-and-Drop, Enhanced LRC leading-edge glow.
+
+</details>
 
 ---
 
@@ -280,7 +210,7 @@ npm install
 # Run in development mode (audio DSP/resampling deps compile at opt-level = 3)
 npm run tauri dev
 
-# Run Rust audio, DSP, format & library test suite (all tests pass on CI too)
+# Run Rust audio, DSP, format, library & platform test suite
 cd src-tauri
 cargo test
 
@@ -302,7 +232,7 @@ Built artifacts appear in:
 ## Tech Stack
 
 - **Shell:** Tauri v2 (`2.13`)
-- **Backend / Audio:** Rust 2024 · `symphonia 0.6` · `symphonia-opus 0.1` · `wasapi 0.28` · `windows 0.62` (COM `IASIO` + WinRT SMTC) · `rubato 5.1` · `ringbuf 0.6` · `rustfft 6.4` · `hound 3.5` · `wavicle 0.2` · `ebur128 0.1` · `lofty 0.26` · `rusqlite 0.44` · `notify 9.0` · `ureq 3.6`
+- **Backend / Audio:** Rust 2024 · `symphonia 0.6` · `symphonia-opus 0.1` · `wasapi 0.28` · `windows 0.62` (COM `IASIO`, WinRT SMTC, Win32 Shell/HiDPI/Gdi) · `rubato 5.1` · `ringbuf 0.6` · `rustfft 6.4` · `hound 3.5` · `wavicle 0.2` · `ebur128 0.1` · `lofty 0.26` · `rusqlite 0.44` · `notify 9.0` · `ureq 3.6`
 - **Frontend:** React 19 · TypeScript · Vite 7 · Tailwind CSS v4 · Zustand · `@tanstack/react-virtual`
 - **UI System:** `shadcn/ui` (Radix Primitives) · `lucide-react` · `cmdk` · `sonner` · `vaul`
 
