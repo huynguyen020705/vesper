@@ -31,15 +31,6 @@
 
 </div>
 
-| Time | Chapter | What's Shown |
-| :---: | :--- | :--- |
-| `0:00` | **Native Rust Core** | Signal Path Inspector, WASAPI Exclusive / ASIO, 768 kHz, DSD512, WavPack, SACD ISO & RAM Memory Play |
-| `0:21` | **Studio DSP & Spectrogram** | 10-band Parametric EQ (AutoEQ), Headroom, FFT Convolution, BS2B, Polyphase Min-Phase, 64-band FFT & Hard Bypass |
-| `0:45` | **Library & Local Auto-DJ** | 60 fps SQLite Albums, EBU R128 / DR Meter, Focus Filters, `USER`/`AUTO` queue priority & Sample-Rate Family lock |
-| `1:07` | **Fullscreen Lyrics & `Ctrl+K`** | Word-by-word Enhanced LRC karaoke sweep, wide live spectrum & keyboard Command Palette |
-| `1:22` | **Close-to-Tray & Taskbar Island** | TranslucentTB-safe Win11 Taskbar Dynamic Island, horizontal drag, synced lyrics, Mini FFT & Hover Expand |
-| `1:41` | **100% Local & Open Source** | Zero subscriptions, zero telemetry — free & open source for Windows x64 |
-
 ---
 
 ## Overview
