@@ -1,0 +1,11 @@
+{
+  "project-context-sync": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File ./check-project-context.ps1",
+        "timeout": 10
+      }
+    ]
+  }
+}
