@@ -1,6 +1,6 @@
 # Vesper — Project Context
 
-> AI-optimized architectural reference for **Vesper `v0.4.8`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
+> AI-optimized architectural reference for **Vesper `v0.4.9`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
 
 ---
 
@@ -45,7 +45,7 @@ d:\Vesper\
 ├── .github/workflows/ci.yml              # Windows CI: npm build, clippy, cargo test, release ignored resampler suite
 ├── components.json                       # shadcn/ui (new-york, zinc base, CSS vars, @/ aliases)
 ├── index.html                            # SPA HTML shell mounting #root
-├── package.json                          # Frontend deps & scripts (v0.4.8)
+├── package.json                          # Frontend deps & scripts (v0.4.9)
 ├── tsconfig.json                         # TS strict config (noUnusedLocals, noUnusedParameters, @/* -> ./src/*)
 ├── vite.config.ts                        # Vite 7 + React + Tailwind v4, port 1420, optional TAURI_DEV_HOST
 ├── docs/
@@ -55,7 +55,7 @@ d:\Vesper\
 ├── assets/vesper-logo-square.png         # Source square branding asset
 ├── logo/vesper-logo.png                  # Source logo image
 ├── src/                                  # React 19 + TypeScript frontend
-│   ├── main.tsx                          # Entry point with top-level React ErrorBoundary
+│   ├── main.tsx                          # Entry point (`?view=island` -> TaskbarIslandView; else ErrorBoundary + App)
 │   ├── App.tsx                           # Root shell, Tauri event listeners, drag-drop, About/Updater modal
 │   ├── vite-env.d.ts                     # Vite type declarations
 │   ├── styles/globals.css                # Local @font-face (Inter/JetBrains Mono), obsidian tokens, .tabular-mono
@@ -82,11 +82,13 @@ d:\Vesper\
 │   └── components/
 │       ├── command/CommandPalette.tsx    # cmdk Ctrl+K palette (search, DAC, output mode, upsampling, EQ)
 │       ├── drawers/
-│       │   ├── AudioOutputDrawer.tsx     # vaul drawer: Output/ASIO(Beta)/Volume/Memory Play + Upscaling & DSD
+│       │   ├── AudioOutputDrawer.tsx     # vaul drawer: Output/ASIO(Beta)/Volume/Memory Play, Upscaling/DSD, Tray & Island
 │       │   ├── EqDrawer.tsx              # vaul drawer: Hard bypass, Headroom, ReplayGain, 10-band EQ, IR Conv, BS2B
 │       │   ├── LyricsQueueDrawer.tsx     # vaul drawer: Synced Lyrics, split Up Next/Auto-DJ Queue, Auto-DJ tab
 │       │   ├── SignalPathSpectrogramDrawer.tsx # Signal path node graph + offline spectrogram inspector
 │       │   └── TagEditorDrawer.tsx       # Metadata & embedded front cover editor (`lofty` backend)
+│       ├── island/
+│       │   └── TaskbarIslandView.tsx     # Win11 Taskbar Dynamic Island overlay (Compact + Hover Expand, lyrics, FFT)
 │       ├── layout/
 │       │   ├── EmptyState.tsx            # First-run screen before watched folders exist
 │       │   ├── MainView.tsx              # Primary router between library views & Album/Artist/Folder drill-downs
@@ -104,15 +106,17 @@ d:\Vesper\
 │       └── ui/                           # 10 shadcn/ui primitives (badge, button, context-menu, scroll-area, select, separator, slider, switch, tabs, tooltip)
 └── src-tauri/
     ├── build.rs                          # `tauri_build::build()`
-    ├── Cargo.toml                        # Rust manifest (v0.4.8, edition 2024, MSRV 1.89)
+    ├── Cargo.toml                        # Rust manifest (v0.4.9, edition 2024, MSRV 1.89)
     ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 12 file associations, icons
-    ├── capabilities/default.json         # Tauri v2 ACL capabilities
+    ├── capabilities/
+    │   ├── default.json                  # Tauri v2 ACL capabilities (`main`)
+    │   └── taskbar-island.json           # Least-privilege capability strictly for `taskbar-island`
     ├── icons/                            # Generated icons + `tray-mono.png`
     ├── src/
     │   ├── main.rs                       # Windows GUI entry (`vesper_lib::run()`)
-    │   ├── lib.rs                        # App setup, 85 IPC registrations, tray, event/progress/FFT bridge threads
-    │   ├── config.rs                     # `PersistedConfig` atomic JSON load/save (audio, watchedFolders, autoDj)
-    │   ├── state.rs                      # `AppState`, `PlayQueue`/`QueueEntry`, Auto-DJ maintenance, `VersionedSlot`, `track_to_request`
+    │   ├── lib.rs                        # App setup, 92 IPC registrations, close-to-tray, tray, event/progress/FFT bridges
+    │   ├── config.rs                     # `PersistedConfig` atomic JSON load/save (audio, watchedFolders, autoDj, taskbarIsland)
+    │   ├── state.rs                      # `AppState`, `PlayQueue`/`QueueEntry`, Auto-DJ, per-window `fft_channels`, Island state
     │   ├── audio/
     │   │   ├── mod.rs                    # Public audio module exports
     │   │   ├── types.rs                  # `AudioError`, `AudioConfig`, `DspConfig`, `TrackRequest`, `AudioEngineEvent`
@@ -153,10 +157,10 @@ d:\Vesper\
     │   │   └── analysis/
     │   │       ├── mod.rs                # Public analysis exports
     │   │       └── fft.rs                # `RealtimeFftAnalyzer` (64-band log FFT) & `compute_offline_spectrogram`
-    │   ├── commands/                     # Thin Tauri IPC handlers (5 files, 85 commands total)
+    │   ├── commands/                     # Thin Tauri IPC handlers (5 files, 92 commands total)
     │   │   ├── mod.rs
     │   │   ├── playback.rs               # 17 playback, queue & local Auto-DJ commands
-    │   │   ├── audio_settings.rs         # 15 device/mode/volume/memory/clip/external commands
+    │   │   ├── audio_settings.rs         # 22 device/mode/volume/memory/clip/external/island commands
     │   │   ├── dsp.rs                    # 12 bypass/EQ/headroom/RG/DSD/conv/crossfeed commands
     │   │   ├── library.rs                # 38 library/playlist/lyrics/DR/tags/smart/m3u/stats/update commands
     │   │   └── analysis.rs               # 3 FFT Channel & spectrogram commands
@@ -174,6 +178,7 @@ d:\Vesper\
     │   └── platform/
     │       ├── mod.rs
     │       ├── smtc.rs                   # WinRT `SmtcController` (media keys & Windows 11 media flyout)
+    │       ├── taskbar_island.rs         # Win32 `taskbar-island` overlay (TranslucentTB-safe, Z-order, fullscreen hide, drag)
     │       ├── open_paths.rs             # File Association / Single-Instance / drag-drop path routing
     │       └── updater.rs                # `build_https_agent`, GitHub Release semver check, SHA-256 download
     └── tests/                            # 7 integration test suites
@@ -231,7 +236,8 @@ Tauri Commands (src-tauri/src/commands/*)
 | `vesper-device-mon` | `audio/output/device_monitor.rs` | COM MTA watcher emitting `DeviceNotification` on USB DAC connect/disconnect |
 | `vesper-event-bridge` | `src-tauri/src/lib.rs` | Maps `AudioEngineEvent` → Tauri events, updates `SmtcController`, advances queue & records `play_history` on `TrackFinished` |
 | `vesper-progress-tick` | `src-tauri/src/lib.rs` | Emits `player://progress` every `100 ms` and `audio://clip-telemetry` every `300 ms` (only when changed while playing) |
-| `vesper-fft-stream` | `src-tauri/src/lib.rs` | Drains FFT ringbuf every `22 ms` (~45 fps) while playing and sends `Vec<u8>` over active `FftChannelSlot` |
+| `vesper-fft-stream` | `src-tauri/src/lib.rs` | Drains FFT ringbuf every `22 ms` (~45 fps) while playing and fans out `Vec<u8>` to all subscribed window slots in `fft_channels` (`main` / `taskbar-island`) |
+| `vesper-island-watcher` | `platform/taskbar_island.rs` | Parks completely while hidden; wakes every `250 ms` when visible to enforce `HWND_TOPMOST` above `Shell_TrayWnd` and auto-hide on fullscreen or auto-hidden taskbar |
 | `vesper-fs-watcher` | `library/watcher.rs` | `notify 9.0` recursive folder watch debounced at `1200 ms` (`300 ms` poll timeout) |
 | `vesper-scanner` | `commands/library.rs` | Background incremental scan emitting `library://scan-progress` (throttled every 20 files) & `library://updated` |
 | `vesper-r128-dr` | `library/analysis_worker.rs` | Cancellable EBU R128 + TT DR scanner updating SQLite & emitting `library://analysis-progress` |
@@ -343,10 +349,10 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | Naming Convention | Structs (`src-tauri/src/` ↔ `src/lib/types.ts`) |
 | :--- | :--- |
 | **`snake_case`** (no `rename_all`) | `AudioConfig`, `DspConfig`, `EqConfig`, `EqBand`, `MemoryPlayConfig`, `DsdPcmConfig`, `PcmToDsdConfig`, `ConvolutionConfig`, `CrossfeedConfig` |
-| **`camelCase`** (`#[serde(rename_all = "camelCase")]`) | `TrackRecord`, `AlbumSummary`, `ArtistSummary`, `PlaylistSummary`, `FolderNode`, `LyricsPayload`, `SmartPlaylist`, `FocusFilter`, `PlayHistoryEntry`, `ListeningStats`, `TagEditPayload`, `M3uImportResult`, `FetchedLyricsResult`, `UpdateCheckResult`, `AnalysisProgress`, `AudioDeviceInfo`, `SignalPath`, `SignalNode`, `ClipTelemetry`, `PlayerSnapshot`, `QueueEntry`, `QueueOrigin`, `QueueSnapshot`, `AutoDjConfig`, `AutoDjSource`, `AutoDjSelectionMode`, `AutoDjUnit`, `SpectrogramData`, `PersistedConfig` |
+| **`camelCase`** (`#[serde(rename_all = "camelCase")]`) | `TrackRecord`, `AlbumSummary`, `ArtistSummary`, `PlaylistSummary`, `FolderNode`, `LyricsPayload`, `SmartPlaylist`, `FocusFilter`, `PlayHistoryEntry`, `ListeningStats`, `TagEditPayload`, `M3uImportResult`, `FetchedLyricsResult`, `UpdateCheckResult`, `AnalysisProgress`, `AudioDeviceInfo`, `SignalPath`, `SignalNode`, `ClipTelemetry`, `PlayerSnapshot`, `QueueEntry`, `QueueOrigin`, `QueueSnapshot`, `AutoDjConfig`, `AutoDjSource`, `AutoDjSelectionMode`, `AutoDjUnit`, `TaskbarIslandConfig`, `CloseBehavior`, `IslandVisibilityMode`, `IslandDisplayMode`, `SpectrogramData`, `PersistedConfig` |
 | **Lowercase strings / Tagged enums** | `RepeatMode` (`"off"\|"all"\|"one"`), `NodeStatus` (`"bitperfect"\|"enhanced"\|"shared"\|"bypassed"`), `AudioEngineEvent` (`tag = "type"`), `UpsamplingMode` (`"Off" \| "Integer2x" \| "Integer4x" \| { FixedRate: number }`) |
 
-### 5.3 Tauri IPC Command Contract (85 Commands in `src-tauri/src/lib.rs`)
+### 5.3 Tauri IPC Command Contract (92 Commands in `src-tauri/src/lib.rs`)
 
 *(All commands are local-only; no authentication tokens. Errors return `Result<T, String>` via `.map_err(|e| e.to_string())`.)*
 
@@ -371,7 +377,7 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | `regenerate_auto_dj_upcoming` | — | `QueueSnapshot` | Clear upcoming `AutoDj` entries (keeps `User` tracks) and refill from SQLite |
 | `seed_auto_dj_from_track` | `trackId: number` | `QueueSnapshot` | Start fresh queue seeded from `trackId` with Auto-DJ enabled |
 
-#### Audio Settings (`commands/audio_settings.rs` — 15)
+#### Audio Settings (`commands/audio_settings.rs` — 22)
 | Command | Args | Returns | Purpose |
 | :--- | :--- | :--- | :--- |
 | `list_audio_devices` | — | `AudioDeviceInfo[]` | Enumerate WASAPI endpoints & ASIO drivers |
@@ -389,6 +395,13 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | `get_clip_telemetry` | — | `ClipTelemetry` | Poll `clipCount` and `peakDbfs` |
 | `reset_clip_counter` | — | `ClipTelemetry` | Reset clip counter & emit `audio://clip-telemetry` |
 | `open_external_paths` | `paths: string[]` | `number` | Handle drag-drop / Explorer files & folders |
+| `get_taskbar_island_config` | — | `TaskbarIslandConfig` | Return Close-to-Tray & Taskbar Island settings |
+| `update_taskbar_island_config` | `config: TaskbarIslandConfig` | `TaskbarIslandConfig` | Sanitize, save, emit `ui://taskbar-island-config` & sync overlay |
+| `set_taskbar_island_expanded` | `expanded: boolean` | `void` | Dynamically expand/collapse Island HWND anchored to taskbar bottom |
+| `set_taskbar_island_offset_x` | `offsetX: number \| null`, `persist?: boolean` | `TaskbarIslandConfig` | Clamp & move horizontal offset across taskbar width |
+| `show_main_window` | `openSettings?: boolean` | `void` | Restore/unminimize/focus `main` (optionally opening `Tray & Island` tab) |
+| `show_taskbar_island_menu` | — | `void` | Open native Win32 context menu on `taskbar-island` |
+| `quit_app` | — | `void` | Cleanly shut down watcher & exit both windows |
 
 #### DSP (`commands/dsp.rs` — 12)
 | Command | Args | Returns | Purpose |
@@ -443,7 +456,12 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | `library://scan-progress` | `ScanProgress` | `vesper-scanner` |
 | `library://analysis-progress` | `AnalysisProgress` | `vesper-r128-dr` |
 | `library://updated` | `number` (total or `0`) | `vesper-scanner`, `remove_music_folder`, `edit_track_tags`, DR worker |
-| `Channel<Vec<u8>>` | 64-byte FFT magnitude array | `vesper-fft-stream` (~45 fps) via `subscribe_fft` |
+| `ui://taskbar-island-config` | `TaskbarIslandConfig` | `update_taskbar_island_config`, `set_taskbar_island_offset_x`, Island menu |
+| `ui://main-visibility` | `boolean` | `hide_main_to_tray`, `restore_main_window` (pauses main FFT when hidden) |
+| `ui://island-visibility` | `boolean` | `taskbar_island::tick_island_visibility_and_zorder` / `hide_island_hwnd` |
+| `ui://island-hover` | `boolean` | `taskbar_island::poll_cursor_hover_and_hit_test` / `set_expanded` / `hide_island_hwnd` |
+| `ui://open-island-settings` | `()` | `restore_main_window(app, true)` |
+| `Channel<Vec<u8>>` | 64-byte FFT magnitude array | `vesper-fft-stream` (~45 fps) via per-window `subscribe_fft` |
 
 ---
 
@@ -452,7 +470,7 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 ### Environment Variables & Runtime Files
 
 - **`TAURI_DEV_HOST`** *(optional)*: Read by `vite.config.ts` to bind Vite HMR host for remote/network debugging. No API keys or secrets exist anywhere in the repo.
-- **`<app_config_dir>/config.json`**: `PersistedConfig` (`audio` + `watchedFolders` + `#[serde(default)] autoDj`), written atomically via `config.json.tmp` + rename (`src-tauri/src/config.rs`).
+- **`<app_config_dir>/config.json`**: `PersistedConfig` (`audio` + `watchedFolders` + `#[serde(default)] autoDj` + `#[serde(default)] taskbarIsland`), written atomically via `config.json.tmp` + rename (`src-tauri/src/config.rs`).
 - **`<app_config_dir>/library.sqlite`**: SQLite v3 music library (`.bak-v0` created automatically if migrating from v0).
 - **`<app_cache_dir>/covers/<fnv1a64>.<ext>`**: Cached cover art permitted by `assetProtocol.scope`.
 

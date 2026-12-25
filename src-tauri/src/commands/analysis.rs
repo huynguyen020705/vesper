@@ -3,19 +3,35 @@
 use std::path::PathBuf;
 
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{State, WebviewWindow};
 
 use crate::audio::analysis::{compute_offline_spectrogram, SpectrogramData};
 use crate::state::AppState;
 
 #[tauri::command]
-pub fn subscribe_fft(state: State<'_, AppState>, generation: u64, channel: Channel<Vec<u8>>) {
-    state.fft_channel.lock().subscribe(generation, channel);
+pub fn subscribe_fft(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    generation: u64,
+    channel: Channel<Vec<u8>>,
+) {
+    state
+        .fft_channels
+        .lock()
+        .entry(window.label().to_owned())
+        .or_default()
+        .subscribe(generation, channel);
 }
 
 #[tauri::command]
-pub fn unsubscribe_fft(state: State<'_, AppState>, generation: u64) {
-    state.fft_channel.lock().unsubscribe(generation);
+pub fn unsubscribe_fft(window: WebviewWindow, state: State<'_, AppState>, generation: u64) {
+    let mut map = state.fft_channels.lock();
+    if let Some(slot) = map.get_mut(window.label()) {
+        slot.unsubscribe(generation);
+        if slot.channel.is_none() {
+            map.remove(window.label());
+        }
+    }
 }
 
 #[tauri::command]

@@ -32,6 +32,7 @@ import type {
   SmartPlaylist,
   SpectrogramData,
   TagEditPayload,
+  TaskbarIslandConfig,
   TrackRecord,
   UpdateCheckResult,
   UpsamplingMode,
@@ -112,6 +113,21 @@ export const api = {
   resetClipCounter: () => invoke<ClipTelemetry>("reset_clip_counter"),
   openExternalPaths: (paths: string[]) =>
     invoke<number>("open_external_paths", { paths }),
+  getTaskbarIslandConfig: () =>
+    invoke<TaskbarIslandConfig>("get_taskbar_island_config"),
+  updateTaskbarIslandConfig: (config: TaskbarIslandConfig) =>
+    invoke<TaskbarIslandConfig>("update_taskbar_island_config", { config }),
+  setTaskbarIslandExpanded: (expanded: boolean) =>
+    invoke<void>("set_taskbar_island_expanded", { expanded }),
+  setTaskbarIslandOffsetX: (offsetX: number | null, persist = true) =>
+    invoke<TaskbarIslandConfig>("set_taskbar_island_offset_x", {
+      offsetX,
+      persist,
+    }),
+  showMainWindow: (openSettings = false) =>
+    invoke<void>("show_main_window", { openSettings }),
+  showTaskbarIslandMenu: () => invoke<void>("show_taskbar_island_menu"),
+  quitApp: () => invoke<void>("quit_app"),
 
   // DSP
   setDspBypass: (bypass: boolean) =>

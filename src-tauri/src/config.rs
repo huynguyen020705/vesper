@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioConfig;
 use crate::library::auto_dj::AutoDjConfig;
+use crate::platform::taskbar_island::TaskbarIslandConfig;
 
 /// Root configuration persisted inside the OS app config directory.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -16,6 +17,8 @@ pub struct PersistedConfig {
     pub watched_folders: Vec<String>,
     #[serde(default)]
     pub auto_dj: AutoDjConfig,
+    #[serde(default)]
+    pub taskbar_island: TaskbarIslandConfig,
 }
 
 impl PersistedConfig {

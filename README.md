@@ -13,7 +13,7 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [What's New](#whats-new-in-v048) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Download](#download--installation) · [What's New](#whats-new-in-v049) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
 
 </div>
 
@@ -27,7 +27,20 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 
 ---
 
-## What's New in v0.4.8
+## What's New in v0.4.9
+
+Close-to-Tray & **Windows 11 Taskbar Dynamic Island** mini-player release:
+
+- **Close-to-Tray & Island Policies:** Configurable close button (`X`) behavior (`When Playing` / `Always Hide to Tray` / `Exit Vesper`) and Island visibility (`When Minimized to Tray` / `Always Visible` / `Off`), clean Tray / single-instance restore, and `tauri-plugin-window-state` denylist for `"taskbar-island"`.
+- **TranslucentTB-Safe Win32 Overlay (`src-tauri/src/platform/taskbar_island.rs`):** Dedicated transparent Tauri overlay window (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) positioned over `Shell_TrayWnd` (no `SetParent`) across 100%/125%/150% DPI, horizontal drag-and-drop with persisted `offsetXPx` + **Reset Position**, and an idle-sleeping `vesper-island-watcher` keeping `HWND_TOPMOST` above the Taskbar while auto-hiding during Fullscreen or auto-hidden Taskbar states.
+- **Compact Pill & Hover Expand Dynamic Island (`TaskbarIslandView.tsx`):** 38px compact pill (cover art + Bit-Perfect/Enhanced dot, Synced Lyrics with auto-fallback to Track Info + marquee, 10-bar Mini FFT, `Prev/Play-Pause/Next`, and 2px bottom progress bar) expanding upward to a bottom-anchored 116px deck (seekbar, quality badge, Lyrics/Track toggle, Shuffle/Auto-DJ cycle, Settings & Restore buttons) plus native Win32 right-click menu.
+- **Per-Window FFT Fan-Out & Settings Integration:** Splits FFT subscriptions per window label so `main` unsubscribes immediately when hidden to Tray; adds the **Tray & Island** tab in `AudioOutputDrawer` and quick actions in the Command Palette (`Ctrl+K`).
+
+---
+
+## Previous Releases
+
+### Earlier in v0.4.8
 
 100% local, offline-first **Auto-DJ** release:
 
@@ -39,8 +52,6 @@ Unlike Electron or browser-based players that route audio through Web Audio API 
 - **SMTC Sync & Authoritative Queue Events:** Centralizes queue advancement on `AppState` across `TrackFinished`, IPC, tray, and SMTC hardware media keys, keeping Windows media flyout metadata in sync and broadcasting `player://queue-updated`.
 
 ---
-
-## Previous Releases
 
 ### Earlier in v0.4.7
 
@@ -221,9 +232,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.8_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.8_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.8_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.9_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.9_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.9_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.

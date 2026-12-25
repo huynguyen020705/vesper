@@ -87,6 +87,7 @@ export function PlayerBar() {
   const activeDrawer = useUiStore((s) => s.activeDrawer);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
   const openLyricsQueueTab = useUiStore((s) => s.openLyricsQueueTab);
+  const mainVisible = useUiStore((s) => s.mainVisible);
 
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const state = usePlayerStore((s) => s.state);
@@ -300,7 +301,7 @@ export function PlayerBar() {
           onClick={(e) => e.stopPropagation()}
         >
           <MiniSpectrumCanvas
-            active={isPlaying}
+            active={isPlaying && mainVisible}
             onClick={() => toggleDrawer("signal")}
           />
 

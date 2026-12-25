@@ -1,14 +1,28 @@
+import { useState } from "react";
 import { Drawer } from "vaul";
-import { Cpu, RefreshCw, ShieldCheck, SlidersHorizontal, X } from "lucide-react";
+import {
+  Cpu,
+  Monitor,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import type {
+  CloseBehavior,
   DitherMode,
   DsdMode,
   FilterPhase,
   FilterRollOff,
+  IslandDisplayMode,
+  IslandVisibilityMode,
+  OutputDrawerTab,
   OutputMode,
   PcmToDsdOrder,
   PcmToDsdRate,
+  TaskbarIslandConfig,
   UpsamplingMode,
   VolumeMode,
 } from "@/lib/types";
@@ -42,7 +56,16 @@ function keyToUpsampling(k: string): UpsamplingMode {
 export function AudioOutputDrawer() {
   const open = useUiStore((s) => s.activeDrawer === "output");
   const openDrawer = useUiStore((s) => s.openDrawer);
+  const outputTab = useUiStore((s) => s.outputTab);
+  const setOutputTab = useUiStore((s) => s.setOutputTab);
   const config = useAudioConfigStore((s) => s.config);
+  const taskbarIslandConfig = useAudioConfigStore((s) => s.taskbarIslandConfig);
+  const updateTaskbarIslandConfig = useAudioConfigStore(
+    (s) => s.updateTaskbarIslandConfig,
+  );
+  const resetTaskbarIslandPosition = useAudioConfigStore(
+    (s) => s.resetTaskbarIslandPosition,
+  );
   const devices = useAudioConfigStore((s) => s.devices);
   const refreshDevices = useAudioConfigStore((s) => s.refreshDevices);
   const setOutputDevice = useAudioConfigStore((s) => s.setOutputDevice);
@@ -98,10 +121,14 @@ export function AudioOutputDrawer() {
           </div>
 
           <div className="px-6 pb-7">
-            <Tabs defaultValue="output">
+            <Tabs
+              value={outputTab}
+              onValueChange={(v) => setOutputTab(v as OutputDrawerTab)}
+            >
               <TabsList className="mb-3">
                 <TabsTrigger value="output">Output & Memory</TabsTrigger>
                 <TabsTrigger value="upscaling">Upscaling & DSD</TabsTrigger>
+                <TabsTrigger value="island">Tray & Island</TabsTrigger>
               </TabsList>
 
               <TabsContent value="output" className="max-h-[60vh] overflow-y-auto space-y-4 pr-1">
@@ -609,10 +636,203 @@ export function AudioOutputDrawer() {
                   </div>
                 </div>
               </TabsContent>
+
+              <TabsContent
+                value="island"
+                className="max-h-[60vh] overflow-y-auto space-y-4 pr-1"
+              >
+                {!taskbarIslandConfig ? (
+                  <div className="py-12 text-center text-xs text-[#5B6069]">
+                    Loading Tray & Taskbar Island settings...
+                  </div>
+                ) : (
+                  <IslandSettingsContent
+                    cfg={taskbarIslandConfig}
+                    onPatch={(partial) =>
+                      void updateTaskbarIslandConfig({
+                        ...taskbarIslandConfig,
+                        ...partial,
+                      })
+                    }
+                    onResetPos={() => {
+                      void resetTaskbarIslandPosition().then(() =>
+                        toast.success("Taskbar Island position reset"),
+                      );
+                    }}
+                  />
+                )}
+              </TabsContent>
             </Tabs>
           </div>
         </Drawer.Content>
       </Drawer.Portal>
     </Drawer.Root>
+  );
+}
+
+function IslandSettingsContent({
+  cfg,
+  onPatch,
+  onResetPos,
+}: {
+  cfg: TaskbarIslandConfig;
+  onPatch: (partial: Partial<TaskbarIslandConfig>) => void;
+  onResetPos: () => void;
+}) {
+  const [draftWidth, setDraftWidth] = useState<number | null>(null);
+  const displayedWidth = draftWidth ?? cfg.widthPx;
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="space-y-1.5">
+          <label className="text-xs font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Close Button (X) Behavior
+          </label>
+          <Select
+            value={cfg.closeBehavior}
+            onValueChange={(v) => onPatch({ closeBehavior: v as CloseBehavior })}
+          >
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="whenPlaying">
+                Hide to Tray When Playing
+              </SelectItem>
+              <SelectItem value="always">Always Hide to Tray</SelectItem>
+              <SelectItem value="exit">Exit Vesper Immediately</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="space-y-1.5">
+          <label className="text-xs font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+            Taskbar Island Visibility
+          </label>
+          <Select
+            value={cfg.visibilityMode}
+            onValueChange={(v) =>
+              onPatch({ visibilityMode: v as IslandVisibilityMode })
+            }
+          >
+            <SelectTrigger>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="whenMinimizedToTray">
+                When Minimized to Tray
+              </SelectItem>
+              <SelectItem value="always">Always Visible</SelectItem>
+              <SelectItem value="off">Off (Tray Icon Only)</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <label className="text-xs font-medium uppercase tracking-[0.06em] text-[#8A8F98]">
+          Compact Pill Display Mode
+        </label>
+        <Select
+          value={cfg.displayMode}
+          onValueChange={(v) => onPatch({ displayMode: v as IslandDisplayMode })}
+        >
+          <SelectTrigger>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="syncedLyrics">
+              Synced Lyrics (auto-fallback to Track Info)
+            </SelectItem>
+            <SelectItem value="trackInfo">Track Title & Artist</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+
+      <Separator />
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0A0B0D] px-4 py-3">
+          <div>
+            <div className="text-[13px] font-medium text-[#F3F4F6]">
+              Hover Expand
+            </div>
+            <div className="text-[11px] text-[#8A8F98]">
+              Expand upward for seekbar, badge & quick toggles
+            </div>
+          </div>
+          <Switch
+            checked={cfg.hoverExpandEnabled}
+            onCheckedChange={(checked) =>
+              onPatch({ hoverExpandEnabled: checked })
+            }
+          />
+        </div>
+
+        <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0A0B0D] px-4 py-3">
+          <div>
+            <div className="text-[13px] font-medium text-[#F3F4F6]">
+              Mini FFT Bars
+            </div>
+            <div className="text-[11px] text-[#8A8F98]">
+              Compact spectrum bars while playing
+            </div>
+          </div>
+          <Switch
+            checked={cfg.showMiniFft}
+            onCheckedChange={(checked) => onPatch({ showMiniFft: checked })}
+          />
+        </div>
+      </div>
+
+      <div className="space-y-2.5 rounded-xl border border-white/[0.07] bg-[#0A0B0D] px-4 py-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Monitor className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+            <label className="text-[12.5px] font-medium text-[#F3F4F6]">
+              Pill Width
+            </label>
+          </div>
+          <span className="text-xs tabular-mono text-[#8A8F98]">
+            {displayedWidth} px
+          </span>
+        </div>
+        <Slider
+          min={280}
+          max={560}
+          step={10}
+          value={[displayedWidth]}
+          onValueChange={(v) => {
+            if (typeof v[0] === "number") setDraftWidth(v[0]);
+          }}
+          onValueCommit={(v) => {
+            if (typeof v[0] === "number") {
+              const next = v[0];
+              setDraftWidth(null);
+              onPatch({ widthPx: next });
+            }
+          }}
+          rangeClassName="bg-[#818CF8]"
+        />
+      </div>
+
+      <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0A0B0D] px-4 py-3">
+        <div>
+          <div className="text-[13px] font-medium text-[#F3F4F6]">
+            Horizontal Position
+          </div>
+          <div className="text-[11px] tabular-mono text-[#8A8F98]">
+            {cfg.offsetXPx === null
+              ? "Auto (left taskbar area)"
+              : `${cfg.offsetXPx} px from left edge`}
+          </div>
+        </div>
+        <Button variant="secondary" size="sm" onClick={onResetPos}>
+          <RotateCcw className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
+          <span>Reset Position</span>
+        </Button>
+      </div>
+    </div>
   );
 }

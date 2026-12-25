@@ -405,6 +405,21 @@ export type NavView =
   | "tracks"
   | "history";
 
+export type CloseBehavior = "whenPlaying" | "always" | "exit";
+export type IslandVisibilityMode = "whenMinimizedToTray" | "always" | "off";
+export type IslandDisplayMode = "trackInfo" | "syncedLyrics";
+
+export interface TaskbarIslandConfig {
+  closeBehavior: CloseBehavior;
+  visibilityMode: IslandVisibilityMode;
+  displayMode: IslandDisplayMode;
+  hoverExpandEnabled: boolean;
+  showMiniFft: boolean;
+  widthPx: number;
+  offsetXPx: number | null;
+}
+
 export type DrawerKind = "output" | "signal" | "eq" | "lyrics-queue" | null;
+export type OutputDrawerTab = "output" | "upscaling" | "island";
 export type LyricsQueueTab = "lyrics" | "queue" | "auto-dj";
 export type TrackSortField = "title" | "artist" | "album";

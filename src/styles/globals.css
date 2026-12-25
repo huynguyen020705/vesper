@@ -164,3 +164,26 @@
   opacity: 0.45;
   pointer-events: none;
 }
+
+/* Transparent overlay window mode for Vesper Taskbar Dynamic Island */
+html.vesper-island-mode,
+html.vesper-island-mode body,
+html.vesper-island-mode #root {
+  background: transparent !important;
+  background-color: transparent !important;
+  overflow: hidden;
+  user-select: none;
+}
+
+@keyframes vesper-marquee {
+  0%, 15% {
+    transform: translateX(0%);
+  }
+  85%, 100% {
+    transform: translateX(var(--vesper-marquee-shift, 0px));
+  }
+}
+
+.vesper-marquee-active {
+  animation: vesper-marquee var(--vesper-marquee-duration, 9s) ease-in-out infinite alternate;
+}

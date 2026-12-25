@@ -2,6 +2,7 @@ import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles/globals.css";
 import { App } from "./App";
+import { TaskbarIslandView } from "./components/island/TaskbarIslandView";
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -44,12 +45,19 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
   }
 }
 
+const isIslandView =
+  new URLSearchParams(window.location.search).get("view") === "island";
+
+if (isIslandView) {
+  document.documentElement.classList.add("vesper-island-mode");
+}
+
 const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
       <ErrorBoundary>
-        <App />
+        {isIslandView ? <TaskbarIslandView /> : <App />}
       </ErrorBoundary>
     </StrictMode>,
   );

@@ -16,6 +16,7 @@ import type {
   PcmToDsdConfig,
   ReplayGainMode,
   SignalPath,
+  TaskbarIslandConfig,
   UpsamplingMode,
   VolumeMode,
 } from "@/lib/types";
@@ -25,6 +26,7 @@ interface AudioConfigState {
   devices: AudioDeviceInfo[];
   signalPath: SignalPath | null;
   clipTelemetry: ClipTelemetry;
+  taskbarIslandConfig: TaskbarIslandConfig | null;
   hydrate: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   setOutputDevice: (deviceId: string | null) => Promise<void>;
@@ -57,6 +59,9 @@ interface AudioConfigState {
   importAutoEq: (path: string) => Promise<void>;
   exportAutoEq: (path: string) => Promise<void>;
   setSignalPath: (sp: SignalPath | null) => void;
+  setTaskbarIslandConfig: (cfg: TaskbarIslandConfig) => void;
+  updateTaskbarIslandConfig: (cfg: TaskbarIslandConfig) => Promise<void>;
+  resetTaskbarIslandPosition: () => Promise<void>;
 }
 
 export const useAudioConfigStore = create<AudioConfigState>((set) => ({
@@ -64,15 +69,18 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
   devices: [],
   signalPath: null,
   clipTelemetry: { clipCount: 0, peakDbfs: -120 },
+  taskbarIslandConfig: null,
 
   hydrate: async () => {
-    const [config, devices, signalPath, clipTelemetry] = await Promise.all([
-      api.getAudioConfig(),
-      api.listAudioDevices().catch(() => [] as AudioDeviceInfo[]),
-      api.getSignalPath(),
-      api.getClipTelemetry().catch(() => ({ clipCount: 0, peakDbfs: -120 })),
-    ]);
-    set({ config, devices, signalPath, clipTelemetry });
+    const [config, devices, signalPath, clipTelemetry, taskbarIslandConfig] =
+      await Promise.all([
+        api.getAudioConfig(),
+        api.listAudioDevices().catch(() => [] as AudioDeviceInfo[]),
+        api.getSignalPath(),
+        api.getClipTelemetry().catch(() => ({ clipCount: 0, peakDbfs: -120 })),
+        api.getTaskbarIslandConfig().catch(() => null),
+      ]);
+    set({ config, devices, signalPath, clipTelemetry, taskbarIslandConfig });
   },
 
   refreshDevices: async () => {
@@ -205,4 +213,13 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
   },
 
   setSignalPath: (signalPath) => set({ signalPath }),
+  setTaskbarIslandConfig: (taskbarIslandConfig) => set({ taskbarIslandConfig }),
+  updateTaskbarIslandConfig: async (cfg) => {
+    const saved = await api.updateTaskbarIslandConfig(cfg);
+    set({ taskbarIslandConfig: saved });
+  },
+  resetTaskbarIslandPosition: async () => {
+    const saved = await api.setTaskbarIslandOffsetX(null, true);
+    set({ taskbarIslandConfig: saved });
+  },
 }));

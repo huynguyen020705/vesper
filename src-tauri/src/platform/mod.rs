@@ -3,4 +3,5 @@
 
 pub mod open_paths;
 pub mod smtc;
+pub mod taskbar_island;
 pub mod updater;

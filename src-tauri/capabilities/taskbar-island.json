@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "taskbar-island",
+  "description": "Least-privilege capability strictly for Vesper's Taskbar Dynamic Island overlay window",
+  "windows": ["taskbar-island"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-set-position",
+    "core:window:allow-set-size",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-is-visible"
+  ]
+}

@@ -10,7 +10,8 @@ pub mod library;
 pub mod platform;
 pub mod state;
 
-use std::sync::atomic::AtomicBool;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use ringbuf::traits::Consumer;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use crate::audio::analysis::{RealtimeFftAnalyzer, FFT_BANDS};
 use crate::audio::{AudioEngine, AudioEngineEvent, PlaybackState};
@@ -35,18 +36,47 @@ use crate::state::{AppState, PlayQueue};
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            platform::taskbar_island::restore_main_window(app, false);
             if args.len() > 1 {
                 let _ = platform::open_paths::handle_external_paths(app, &args[1..]);
             }
         }))
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_denylist(&[platform::taskbar_island::ISLAND_WINDOW_LABEL])
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let state = app.state::<AppState>();
+                if state.app_exiting.load(Ordering::Relaxed) {
+                    return;
+                }
+                match window.label() {
+                    "main" => {
+                        let behavior = state.taskbar_island_config.lock().close_behavior;
+                        if platform::taskbar_island::should_hide_to_tray(
+                            behavior,
+                            state.engine.is_playing(),
+                        ) {
+                            api.prevent_close();
+                            platform::taskbar_island::hide_main_to_tray(app);
+                        } else {
+                            platform::taskbar_island::exit_app(app);
+                        }
+                    }
+                    platform::taskbar_island::ISLAND_WINDOW_LABEL => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    _ => {}
+                }
+            }
+        })
         .setup(|app| {
             let app_handle = app.handle().clone();
             let config_dir = app
@@ -64,6 +94,8 @@ pub fn run() {
             let persisted = PersistedConfig::load(&config_path);
             let auto_dj = Mutex::new(persisted.auto_dj.sanitized());
             let auto_dj_rng = Mutex::new(SplitMix64::from_entropy());
+            let taskbar_island_config = Mutex::new(persisted.taskbar_island.sanitized());
+            let island_controller = Arc::new(platform::taskbar_island::TaskbarIslandController::new());
             let db = Arc::new(
                 LibraryDb::open(&db_path)
                     .map_err(|e| format!("failed to open library database: {e}"))?,
@@ -76,7 +108,7 @@ pub fn run() {
 
             let engine = Arc::new(AudioEngine::new(persisted.audio));
             let queue = Arc::new(Mutex::new(PlayQueue::default()));
-            let fft_channel = Arc::new(Mutex::new(state::FftChannelSlot::default()));
+            let fft_channels = Arc::new(Mutex::new(HashMap::<String, state::FftChannelSlot>::new()));
             let is_scanning = Arc::new(AtomicBool::new(false));
             let is_analyzing = Arc::new(AtomicBool::new(false));
             let cancel_analysis = Arc::new(AtomicBool::new(false));
@@ -103,8 +135,12 @@ pub fn run() {
                 queue: Arc::clone(&queue),
                 auto_dj,
                 auto_dj_rng,
+                taskbar_island_config,
+                island_controller,
+                main_visible: AtomicBool::new(true),
+                app_exiting: AtomicBool::new(false),
                 watcher: Mutex::new(watcher),
-                fft_channel: Arc::clone(&fft_channel),
+                fft_channels: Arc::clone(&fft_channels),
                 is_scanning,
                 is_analyzing,
                 cancel_analysis,
@@ -115,13 +151,18 @@ pub fn run() {
 
             app.manage(app_state);
 
+            // Create Taskbar Dynamic Island overlay window & start its idle-sleeping watcher.
+            platform::taskbar_island::create_island_window(&app_handle)?;
+            platform::taskbar_island::spawn_watcher(app_handle.clone());
+            platform::taskbar_island::sync_island_state(&app_handle);
+
             // Build monochrome HiDPI Windows System Tray icon & context menu.
             setup_tray(&app_handle)?;
 
             // Spawn background bridge threads.
             spawn_event_bridge(app_handle.clone(), Arc::clone(&engine), smtc);
             spawn_progress_ticker(app_handle.clone(), Arc::clone(&engine));
-            spawn_fft_streamer(Arc::clone(&engine), fft_channel);
+            spawn_fft_streamer(Arc::clone(&engine), fft_channels);
 
             // Handle cold-start File Association / Open With CLI arguments.
             let startup_args: Vec<String> = std::env::args().skip(1).collect();
@@ -170,6 +211,13 @@ pub fn run() {
             commands::audio_settings::get_clip_telemetry,
             commands::audio_settings::reset_clip_counter,
             commands::audio_settings::open_external_paths,
+            commands::audio_settings::get_taskbar_island_config,
+            commands::audio_settings::update_taskbar_island_config,
+            commands::audio_settings::set_taskbar_island_expanded,
+            commands::audio_settings::set_taskbar_island_offset_x,
+            commands::audio_settings::show_main_window,
+            commands::audio_settings::show_taskbar_island_menu,
+            commands::audio_settings::quit_app,
             // DSP
             commands::dsp::set_dsp_bypass,
             commands::dsp::update_eq,
@@ -248,10 +296,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             let state = app.state::<AppState>();
             match event.id.as_ref() {
                 "show" => {
-                    if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.show();
-                        let _ = w.set_focus();
-                    }
+                    platform::taskbar_island::restore_main_window(app, false);
                 }
                 "toggle" => match state.engine.state() {
                     PlaybackState::Playing => state.engine.pause(),
@@ -261,7 +306,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 "next" => {
                     let _ = state.advance_next_track(app);
                 }
-                "quit" => app.exit(0),
+                "quit" => platform::taskbar_island::exit_app(app),
                 _ => {}
             }
         })
@@ -271,10 +316,8 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 button_state: MouseButtonState::Up,
                 ..
             } = event
-                && let Some(w) = tray.app_handle().get_webview_window("main")
             {
-                let _ = w.show();
-                let _ = w.set_focus();
+                platform::taskbar_island::restore_main_window(tray.app_handle(), false);
             }
         })
         .build(app)?;
@@ -364,7 +407,7 @@ fn spawn_progress_ticker(app: AppHandle, engine: Arc<AudioEngine>) {
 
 fn spawn_fft_streamer(
     engine: Arc<AudioEngine>,
-    channel_slot: Arc<Mutex<state::FftChannelSlot>>,
+    channels_map: Arc<Mutex<HashMap<String, state::FftChannelSlot>>>,
 ) {
     let Some(mut cons) = engine.take_fft_consumer() else {
         return;
@@ -381,19 +424,27 @@ fn spawn_fft_streamer(
                     thread::sleep(Duration::from_millis(120));
                     continue;
                 }
-                let maybe_ch = channel_slot.lock().channel.clone();
-                let Some(ch) = maybe_ch else {
+                let active_channels: Vec<tauri::ipc::Channel<Vec<u8>>> = channels_map
+                    .lock()
+                    .values()
+                    .filter_map(|slot| slot.channel.clone())
+                    .collect();
+                if active_channels.is_empty() {
+                    while cons.pop_slice(&mut drain) > 0 {}
                     thread::sleep(Duration::from_millis(120));
                     continue;
-                };
-                // ~45 fps binary stream using lock-free atomic telemetry.
+                }
+                // ~45 fps binary fan-out to subscribed windows (`main` / `taskbar-island`).
                 thread::sleep(Duration::from_millis(22));
                 let sr = engine.active_sample_rate();
                 if sr > 0 {
                     analyzer.set_sample_rate(sr);
                 }
                 analyzer.poll_from_ringbuf(&mut cons, &mut bars);
-                let _ = ch.send(bars.to_vec());
+                let frame = bars.to_vec();
+                for ch in active_channels {
+                    let _ = ch.send(frame.clone());
+                }
             }
         });
 }

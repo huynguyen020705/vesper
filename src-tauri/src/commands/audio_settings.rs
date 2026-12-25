@@ -8,6 +8,7 @@ use crate::audio::types::{
     OutputMode, UpsamplingMode, VolumeMode,
 };
 use crate::audio::SignalPath;
+use crate::platform::taskbar_island::{self, TaskbarIslandConfig};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -223,4 +224,52 @@ pub fn reset_clip_counter(app: AppHandle, state: State<'_, AppState>) -> ClipTel
 #[tauri::command]
 pub fn open_external_paths(app: AppHandle, paths: Vec<String>) -> Result<usize, String> {
     crate::platform::open_paths::handle_external_paths(&app, &paths)
+}
+
+#[tauri::command]
+pub fn get_taskbar_island_config(state: State<'_, AppState>) -> TaskbarIslandConfig {
+    state.taskbar_island_config.lock().clone()
+}
+
+#[tauri::command]
+pub fn update_taskbar_island_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: TaskbarIslandConfig,
+) -> Result<TaskbarIslandConfig, String> {
+    let sanitized = config.sanitized();
+    *state.taskbar_island_config.lock() = sanitized.clone();
+    state.save_config();
+    let _ = app.emit("ui://taskbar-island-config", &sanitized);
+    taskbar_island::sync_island_state(&app);
+    Ok(sanitized)
+}
+
+#[tauri::command]
+pub fn set_taskbar_island_expanded(app: AppHandle, expanded: bool) {
+    taskbar_island::set_expanded(&app, expanded);
+}
+
+#[tauri::command]
+pub fn set_taskbar_island_offset_x(
+    app: AppHandle,
+    offset_x: Option<i32>,
+    persist: Option<bool>,
+) -> TaskbarIslandConfig {
+    taskbar_island::set_offset_x(&app, offset_x, persist.unwrap_or(true))
+}
+
+#[tauri::command]
+pub fn show_main_window(app: AppHandle, open_settings: Option<bool>) {
+    taskbar_island::restore_main_window(&app, open_settings.unwrap_or(false));
+}
+
+#[tauri::command]
+pub fn show_taskbar_island_menu(app: AppHandle) -> Result<(), String> {
+    taskbar_island::show_native_context_menu(&app)
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    taskbar_island::exit_app(&app);
 }

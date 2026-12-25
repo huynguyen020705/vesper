@@ -1,6 +1,6 @@
 //! Shared Tauri managed application state.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ use crate::library::db::LibraryDb;
 use crate::library::watcher::LibraryWatcher;
 use crate::library::TrackRecord;
 use crate::platform::smtc::SmtcController;
+use crate::platform::taskbar_island::{TaskbarIslandConfig, TaskbarIslandController};
 
 /// Queue repeat behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -374,8 +375,12 @@ pub struct AppState {
     pub queue: Arc<Mutex<PlayQueue>>,
     pub auto_dj: Mutex<AutoDjConfig>,
     pub auto_dj_rng: Mutex<SplitMix64>,
+    pub taskbar_island_config: Mutex<TaskbarIslandConfig>,
+    pub island_controller: Arc<TaskbarIslandController>,
+    pub main_visible: AtomicBool,
+    pub app_exiting: AtomicBool,
     pub watcher: Mutex<Option<LibraryWatcher>>,
-    pub fft_channel: Arc<Mutex<FftChannelSlot>>,
+    pub fft_channels: Arc<Mutex<HashMap<String, FftChannelSlot>>>,
     pub is_scanning: Arc<AtomicBool>,
     pub is_analyzing: Arc<AtomicBool>,
     pub cancel_analysis: Arc<AtomicBool>,
@@ -385,12 +390,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Persists the current audio config, watched folders, and Auto-DJ config to disk.
+    /// Persists the current audio config, watched folders, Auto-DJ, and Taskbar Island config.
     pub fn save_config(&self) {
         let cfg = PersistedConfig {
             audio: self.engine.config(),
             watched_folders: self.db.get_watched_folders().unwrap_or_default(),
             auto_dj: self.auto_dj.lock().clone(),
+            taskbar_island: self.taskbar_island_config.lock().clone(),
         };
         let _ = cfg.save(&self.config_path);
     }

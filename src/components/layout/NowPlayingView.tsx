@@ -223,6 +223,7 @@ export function NowPlayingView() {
   const activeDrawer = useUiStore((s) => s.activeDrawer);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
   const openLyricsQueueTab = useUiStore((s) => s.openLyricsQueueTab);
+  const mainVisible = useUiStore((s) => s.mainVisible);
 
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const state = usePlayerStore((s) => s.state);
@@ -663,7 +664,7 @@ export function NowPlayingView() {
                 showRightPanel ? "justify-center lg:justify-start" : "justify-center",
               )}
             >
-              <WideSpectrumCanvas active={isPlaying} />
+              <WideSpectrumCanvas active={isPlaying && mainVisible} />
             </div>
 
             {/* Subtle companion toggles when centered (no lyrics) */}

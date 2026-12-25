@@ -14,6 +14,7 @@ import type {
   QueueSnapshot,
   ScanProgress,
   SignalPath,
+  TaskbarIslandConfig,
   TrackRecord,
 } from "@/lib/types";
 import { useAudioConfigStore } from "@/stores/useAudioConfigStore";
@@ -57,7 +58,7 @@ function AboutModal() {
           Vesper
         </h2>
         <p className="mt-1 text-xs tabular-mono text-[#8A8F98]">
-          v0.4.8 · com.vesper.audio
+          v0.4.9 · com.vesper.audio
         </p>
         <p className="mt-3 text-[12.5px] leading-relaxed text-[#8A8F98]">
           100% local audiophile music player powered by native Rust Symphonia, WavPack,
@@ -172,6 +173,21 @@ export function App() {
       unlisteners.push(
         await listen<SignalPath>("audio://signal-path", (e) => {
           useAudioConfigStore.getState().setSignalPath(e.payload);
+        }),
+      );
+      unlisteners.push(
+        await listen<TaskbarIslandConfig>("ui://taskbar-island-config", (e) => {
+          useAudioConfigStore.getState().setTaskbarIslandConfig(e.payload);
+        }),
+      );
+      unlisteners.push(
+        await listen<boolean>("ui://main-visibility", (e) => {
+          useUiStore.getState().setMainVisible(e.payload);
+        }),
+      );
+      unlisteners.push(
+        await listen("ui://open-island-settings", () => {
+          useUiStore.getState().openOutputTab("island");
         }),
       );
       unlisteners.push(

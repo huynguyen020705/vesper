@@ -58,6 +58,13 @@ export function CommandPalette() {
   const setCrossfeedConfig = useAudioConfigStore((s) => s.setCrossfeedConfig);
   const setConvolutionConfig = useAudioConfigStore((s) => s.setConvolutionConfig);
   const resetClipCounter = useAudioConfigStore((s) => s.resetClipCounter);
+  const taskbarIslandConfig = useAudioConfigStore((s) => s.taskbarIslandConfig);
+  const updateTaskbarIslandConfig = useAudioConfigStore(
+    (s) => s.updateTaskbarIslandConfig,
+  );
+  const resetTaskbarIslandPosition = useAudioConfigStore(
+    (s) => s.resetTaskbarIslandPosition,
+  );
 
   if (!open) return null;
 
@@ -418,6 +425,69 @@ export function CommandPalette() {
                   <Sparkles className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
                   <span>Start Auto-DJ from Current Track</span>
                 </Command.Item>
+              )}
+              {taskbarIslandConfig && (
+                <>
+                  <Command.Item
+                    onSelect={() => {
+                      const nextMode =
+                        taskbarIslandConfig.visibilityMode === "off"
+                          ? "whenMinimizedToTray"
+                          : "off";
+                      void updateTaskbarIslandConfig({
+                        ...taskbarIslandConfig,
+                        visibilityMode: nextMode,
+                      }).then(() =>
+                        toast.success(
+                          nextMode === "off"
+                            ? "Taskbar Island turned off"
+                            : "Taskbar Island enabled (when minimized to tray)",
+                        ),
+                      );
+                      close();
+                    }}
+                  >
+                    <Maximize2 className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
+                    <span>
+                      {taskbarIslandConfig.visibilityMode === "off"
+                        ? "Enable Taskbar Island"
+                        : "Disable Taskbar Island"}
+                    </span>
+                  </Command.Item>
+                  <Command.Item
+                    onSelect={() => {
+                      const nextDisplay =
+                        taskbarIslandConfig.displayMode === "syncedLyrics"
+                          ? "trackInfo"
+                          : "syncedLyrics";
+                      void updateTaskbarIslandConfig({
+                        ...taskbarIslandConfig,
+                        displayMode: nextDisplay,
+                      }).then(() =>
+                        toast.success(
+                          nextDisplay === "syncedLyrics"
+                            ? "Taskbar Island: Synced Lyrics"
+                            : "Taskbar Island: Track Info",
+                        ),
+                      );
+                      close();
+                    }}
+                  >
+                    <MicVocal className="h-4 w-4 text-[#60A5FA]" strokeWidth={1.5} />
+                    <span>Switch Island Lyrics / Track Info</span>
+                  </Command.Item>
+                  <Command.Item
+                    onSelect={() => {
+                      void resetTaskbarIslandPosition().then(() =>
+                        toast.success("Taskbar Island position reset"),
+                      );
+                      close();
+                    }}
+                  >
+                    <RotateCcw className="h-4 w-4 text-[#8A8F98]" strokeWidth={1.5} />
+                    <span>Reset Taskbar Island Position</span>
+                  </Command.Item>
+                </>
               )}
               <Command.Item
                 onSelect={() => {

@@ -3,6 +3,7 @@ import type {
   DrawerKind,
   LyricsQueueTab,
   NavView,
+  OutputDrawerTab,
   TrackRecord,
   TrackSortField,
 } from "@/lib/types";
@@ -69,11 +70,13 @@ interface UiState {
   searchQuery: string;
   trackSort: TrackSortField;
   activeDrawer: DrawerKind;
+  outputTab: OutputDrawerTab;
   lyricsQueueTab: LyricsQueueTab;
   signalTab: "path" | "spectrogram";
   inspectTrackId: number | null;
   tagEditorTrack: TrackRecord | null;
   nowPlayingOpen: boolean;
+  mainVisible: boolean;
   cmdkOpen: boolean;
   aboutOpen: boolean;
   setNav: (nav: NavView) => void;
@@ -87,12 +90,15 @@ interface UiState {
   setTrackSort: (field: TrackSortField) => void;
   openDrawer: (drawer: DrawerKind) => void;
   toggleDrawer: (drawer: Exclude<DrawerKind, null>) => void;
+  setOutputTab: (tab: OutputDrawerTab) => void;
+  openOutputTab: (tab: OutputDrawerTab) => void;
   openLyricsQueueTab: (tab: LyricsQueueTab) => void;
   openSpectrogram: (trackId: number) => void;
   openTagEditor: (track: TrackRecord | null) => void;
   setSignalTab: (tab: "path" | "spectrogram") => void;
   setNowPlayingOpen: (open: boolean) => void;
   toggleNowPlaying: () => void;
+  setMainVisible: (visible: boolean) => void;
   setCmdkOpen: (open: boolean) => void;
   toggleCmdk: () => void;
   setAboutOpen: (open: boolean) => void;
@@ -108,11 +114,13 @@ export const useUiStore = create<UiState>((set) => ({
   searchQuery: "",
   trackSort: loadPersistedSort(),
   activeDrawer: null,
+  outputTab: "output",
   lyricsQueueTab: "lyrics",
   signalTab: "path",
   inspectTrackId: null,
   tagEditorTrack: null,
   nowPlayingOpen: false,
+  mainVisible: true,
   cmdkOpen: false,
   aboutOpen: false,
 
@@ -150,6 +158,8 @@ export const useUiStore = create<UiState>((set) => ({
   openDrawer: (activeDrawer) => set({ activeDrawer }),
   toggleDrawer: (drawer) =>
     set((s) => ({ activeDrawer: s.activeDrawer === drawer ? null : drawer })),
+  setOutputTab: (outputTab) => set({ outputTab }),
+  openOutputTab: (outputTab) => set({ activeDrawer: "output", outputTab }),
   openLyricsQueueTab: (lyricsQueueTab) =>
     set({ activeDrawer: "lyrics-queue", lyricsQueueTab }),
   openSpectrogram: (inspectTrackId) =>
@@ -158,6 +168,7 @@ export const useUiStore = create<UiState>((set) => ({
   setSignalTab: (signalTab) => set({ signalTab }),
   setNowPlayingOpen: (nowPlayingOpen) => set({ nowPlayingOpen }),
   toggleNowPlaying: () => set((s) => ({ nowPlayingOpen: !s.nowPlayingOpen })),
+  setMainVisible: (mainVisible) => set({ mainVisible }),
   setCmdkOpen: (cmdkOpen) => set({ cmdkOpen }),
   toggleCmdk: () => set((s) => ({ cmdkOpen: !s.cmdkOpen })),
   setAboutOpen: (aboutOpen) => set({ aboutOpen }),
