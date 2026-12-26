@@ -58,7 +58,7 @@ function AboutModal() {
           Vesper
         </h2>
         <p className="mt-1 text-xs tabular-mono text-[#8A8F98]">
-          v0.4.11 · com.vesper.audio
+          v0.4.12 · com.vesper.audio
         </p>
         <p className="mt-3 text-[12.5px] leading-relaxed text-[#8A8F98]">
           100% local audiophile music player powered by native Rust Symphonia, WavPack,

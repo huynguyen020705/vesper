@@ -11,8 +11,8 @@ use crate::state::{track_to_request, AppState};
 
 /// Extensions accepted by Vesper for File Associations, Open With, and drag-and-drop.
 pub const SUPPORTED_OPEN_EXTENSIONS: &[&str] = &[
-    "flac", "wav", "wave", "alac", "m4a", "m4b", "mp4", "aif", "aiff", "aifc", "dsf", "dff", "wv",
-    "iso", "mp3", "mp2", "mp1", "ogg", "oga", "opus", "webm", "mka", "caf", "aac", "cue",
+    "flac", "wav", "wave", "alac", "m4a", "m4b", "aif", "aiff", "aifc", "dsf", "dff", "wv", "iso",
+    "mp3", "mp2", "mp1", "ogg", "oga", "opus", "webm", "mka", "caf", "aac", "cue",
 ];
 
 /// Returns `true` if `path` has a supported audio/playlist/image extension.

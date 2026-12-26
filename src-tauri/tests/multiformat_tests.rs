@@ -22,7 +22,9 @@ use vesper_lib::audio::types::{
     AudioConfig, AudioFormat, CodecKind, DsdMode, OutputMode, StreamFormatDescriptor, TrackRequest,
 };
 use vesper_lib::library::analysis_worker::analyze_track_loudness_and_dr;
-use vesper_lib::library::scanner::inspect_audio_file;
+use vesper_lib::library::db::{LibraryDb, NewTrack};
+use vesper_lib::library::scanner::{inspect_audio_file, is_indexable_audio_path, scan_folders};
+use vesper_lib::platform::open_paths::is_supported_audio_path;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -769,6 +771,96 @@ fn ffmpeg_multiformat_end_to_end() {
         let r128 = analyze_track_loudness_and_dr(&req).expect("loudness & DR");
         assert!(r128.lufs.is_finite());
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mp4_animated_covers_are_ignored_and_pruned() {
+    assert!(!is_supported_audio_path(Path::new("cover.mp4")));
+    assert!(!is_indexable_audio_path(Path::new("SOS [E]/cover.mp4")));
+    assert!(is_supported_audio_path(Path::new("track.m4a")));
+    assert!(is_supported_audio_path(Path::new("track.opus")));
+    assert!(is_indexable_audio_path(Path::new("disc.iso")));
+
+    let dir = temp_dir("mp4_ignore");
+    let covers = dir.join("covers");
+    let db = LibraryDb::open(Path::new(":memory:")).expect("open mem db");
+
+    // Put a fake `.mp4` animated cover alongside a valid `.opus` file in the same folder.
+    let mp4_path = dir.join("cover.mp4");
+    fs::write(&mp4_path, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").expect("write mp4");
+    let opus_path = dir.join("song.opus");
+    let silence_pkt = [0xFC_u8, 0xFF, 0xFE];
+    let packets: Vec<&[u8]> = vec![&silence_pkt; 25];
+    fs::write(&opus_path, build_ogg_opus_bytes(&packets, "Valid Song", "Artist")).expect("write opus");
+
+    let count = scan_folders(
+        &[dir.to_string_lossy().into_owned()],
+        &db,
+        &covers,
+        |_| {},
+    )
+    .expect("scan folders");
+    assert_eq!(count, 1, "only song.opus should be indexed; cover.mp4 must be ignored");
+    let all = db.get_all_tracks().expect("get all tracks");
+    assert_eq!(all.len(), 1);
+    assert!(all[0].path.ends_with("song.opus"));
+
+    // Simulate a legacy DB containing previously indexed `.mp4` alongside `.m4a`, `.flac`, `.iso`.
+    let make_row = |path: &str, codec: &str| NewTrack {
+        path: path.to_owned(),
+        cue_start_frame: None,
+        cue_end_frame: None,
+        iso_area: None,
+        iso_track_index: None,
+        iso_start_lsn: None,
+        iso_end_lsn: None,
+        title: "T".to_owned(),
+        artist: "A".to_owned(),
+        album_artist: "A".to_owned(),
+        album: "Al".to_owned(),
+        composer: None,
+        track_number: None,
+        disc_number: None,
+        year: None,
+        genre: None,
+        codec: codec.to_owned(),
+        sample_rate: 44_100,
+        bit_depth: 16,
+        channels: 2,
+        bitrate_kbps: None,
+        duration_ms: 1000,
+        cover_path: None,
+        replay_gain_track_db: None,
+        replay_gain_album_db: None,
+        replay_gain_peak: None,
+        canonical_album_key: None,
+        edition_label: None,
+        booklet_path: None,
+        modified_secs: 0,
+    };
+    db.upsert_tracks(&[
+        make_row(r"D:\Music\SOS\cover.mp4", "MP4"),
+        make_row(r"D:\Music\Album\01.m4a", "AAC"),
+        make_row(r"D:\Music\Album\02.flac", "FLAC"),
+        make_row(r"D:\Music\SACD\album.iso", "SACD"),
+    ])
+    .expect("seed legacy rows");
+
+    let pruned = db.prune_non_audio_tracks().expect("prune non-audio");
+    assert_eq!(pruned, 1, "only the .mp4 row should be pruned");
+    let remaining: Vec<String> = db
+        .get_all_tracks()
+        .expect("get remaining")
+        .into_iter()
+        .map(|t| t.path)
+        .collect();
+    assert!(!remaining.iter().any(|p| p.ends_with(".mp4")));
+    assert!(remaining.iter().any(|p| p.ends_with("song.opus")));
+    assert!(remaining.iter().any(|p| p.ends_with("01.m4a")));
+    assert!(remaining.iter().any(|p| p.ends_with("02.flac")));
+    assert!(remaining.iter().any(|p| p.ends_with("album.iso")));
 
     let _ = fs::remove_dir_all(&dir);
 }

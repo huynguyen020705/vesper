@@ -19,10 +19,18 @@ use crate::audio::types::{CodecKind, DsdMode, TrackRequest};
 use crate::library::db::{LibraryDb, NewTrack};
 use crate::library::{LibraryError, ScanProgress};
 
-const AUDIO_EXTENSIONS: &[&str] = &[
-    "flac", "wav", "wave", "alac", "m4a", "m4b", "mp4", "aif", "aiff", "aifc", "mp3", "mp2",
-    "mp1", "ogg", "oga", "opus", "webm", "mka", "caf", "aac", "dsf", "dff", "wv",
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "flac", "wav", "wave", "alac", "m4a", "m4b", "aif", "aiff", "aifc", "mp3", "mp2", "mp1",
+    "ogg", "oga", "opus", "webm", "mka", "caf", "aac", "dsf", "dff", "wv",
 ];
+
+/// Returns `true` if `path` has an indexable audio (or SACD `.iso`) extension.
+pub fn is_indexable_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| ext == "iso" || AUDIO_EXTENSIONS.contains(&ext.as_str()))
+}
 
 /// Scans all given folders, parses tags, caches embedded cover art, expands `.cue` sheets,
 /// upserts tracks into SQLite, and returns the total number of tracks indexed.
@@ -185,6 +193,15 @@ pub fn scan_folders(
         });
 
         if cue_referenced.contains(path) {
+            continue;
+        }
+        // Skip video-only `.webm` files (e.g. animated covers/clips with no audio stream).
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+            && open_decoder(&TrackRequest::from_path(path), DsdMode::Pcm).is_err()
+        {
             continue;
         }
         let folder_cover = path
@@ -383,7 +400,7 @@ pub fn inspect_audio_file(
     }
 
     // Fall back to our native Symphonia decoder whenever `lofty` failed, left missing duration /
-    // sample rate, or for multi-codec containers (WebM, MKA, MP4/M4A, Ogg/Opus, AAC, ALAC, CAF)
+    // sample rate, or for multi-codec containers (WebM, MKA, M4A/M4B, Ogg/Opus, AAC, ALAC, CAF)
     // where container extension alone cannot identify the codec or true playback sample rate.
     let needs_decoder_probe = ext != "DSF"
         && ext != "DFF"
@@ -394,7 +411,6 @@ pub fn inspect_audio_file(
                 ext.as_str(),
                 "WEBM"
                     | "MKA"
-                    | "MP4"
                     | "M4A"
                     | "M4B"
                     | "OGG"

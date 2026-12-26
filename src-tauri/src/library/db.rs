@@ -206,7 +206,28 @@ impl LibraryDb {
 
         let mut removed = 0usize;
         for p in paths {
-            if !Path::new(&p).exists() {
+            let path = Path::new(&p);
+            if !path.exists() || !crate::library::scanner::is_indexable_audio_path(path) {
+                removed += conn.execute("DELETE FROM tracks WHERE path = ?1", params![p])?;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Removes any indexed rows whose file extension is no longer treated as audio (e.g. `.mp4`
+    /// animated album covers indexed before `.mp4` was excluded).
+    pub fn prune_non_audio_tracks(&self) -> Result<usize, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT DISTINCT path FROM tracks")?;
+        let paths: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let mut removed = 0usize;
+        for p in paths {
+            if !crate::library::scanner::is_indexable_audio_path(Path::new(&p)) {
                 removed += conn.execute("DELETE FROM tracks WHERE path = ?1", params![p])?;
             }
         }

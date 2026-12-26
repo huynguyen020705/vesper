@@ -101,6 +101,7 @@ pub fn run() {
                     .map_err(|e| format!("failed to open library database: {e}"))?,
             );
             let _ = db.migrate_external_covers_to_cache(&covers_dir);
+            let _ = db.prune_non_audio_tracks();
 
             for folder in &persisted.watched_folders {
                 let _ = db.add_watched_folder(folder);
