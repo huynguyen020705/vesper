@@ -22,6 +22,11 @@ import {
   SkipForward,
   Sparkles,
 } from "lucide-react";
+import {
+  DEFAULT_ISLAND_PALETTE,
+  extractInverseAlbumPalette,
+  type IslandThemePalette,
+} from "@/lib/albumColor";
 import { subscribeFftFrames } from "@/lib/fftHub";
 import { formatDurationMs, formatKhzShort } from "@/lib/format";
 import { api, coverUrl } from "@/lib/tauri";
@@ -51,13 +56,21 @@ const DEFAULT_ISLAND_CONFIG: TaskbarIslandConfig = {
 /** Compact 10-bar FFT spectrum for the Taskbar Island (zero React re-renders per frame). */
 const IslandMiniSpectrum = memo(function IslandMiniSpectrum({
   active,
+  accentHex,
+  accentBrightHex,
+  isLightSurface,
 }: {
   active: boolean;
+  accentHex: string;
+  accentBrightHex: string;
+  isLightSurface: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const latestBinsRef = useRef<Uint8Array>(new Uint8Array(64));
   const lastFrameAtRef = useRef<number>(0);
   const displayRef = useRef<Float32Array>(new Float32Array(ISLAND_FFT_BARS));
+  const themeRef = useRef({ accentHex, accentBrightHex, isLightSurface });
+  themeRef.current = { accentHex, accentBrightHex, isLightSurface };
 
   useEffect(() => {
     if (!active) {
@@ -111,12 +124,15 @@ const IslandMiniSpectrum = memo(function IslandMiniSpectrum({
         const barH = Math.max(2, disp[i] * (h - 2));
         const x = i * (barW + gap);
         const y = h - barH;
+        const theme = themeRef.current;
         ctx.fillStyle =
           disp[i] > 0.65
-            ? "#C7D2FE"
+            ? theme.accentBrightHex
             : disp[i] > 0.25
-              ? "#818CF8"
-              : "rgba(243, 244, 246, 0.32)";
+              ? theme.accentHex
+              : theme.isLightSurface
+                ? "rgba(15, 23, 42, 0.25)"
+                : "rgba(243, 244, 246, 0.32)";
         ctx.fillRect(x, y, barW, barH);
       }
 
@@ -247,9 +263,11 @@ export function TaskbarIslandView() {
     trackId: number;
     payload: LyricsPayload | null;
   } | null>(null);
+  const [palette, setPalette] = useState<IslandThemePalette>(DEFAULT_ISLAND_PALETTE);
 
   const pillRef = useRef<HTMLDivElement | null>(null);
   const progressLayerRef = useRef<HTMLDivElement | null>(null);
+  const lightningEdgeRef = useRef<HTMLDivElement | null>(null);
   const progressAnchorRef = useRef<{ pos: number; ts: number }>({ pos: 0, ts: performance.now() });
   const renderedPosRef = useRef<number>(0);
   const durationMsRef = useRef<number>(0);
@@ -353,6 +371,22 @@ export function TaskbarIslandView() {
   const trackId = currentTrack?.id ?? null;
   const isPlaying = playbackState === "Playing";
   isPlayingRef.current = isPlaying;
+  const art = coverUrl(currentTrack?.coverPath ?? null);
+
+  // Extract complementary (opposite-color) palette from active cover art.
+  useEffect(() => {
+    if (!art) {
+      setPalette(DEFAULT_ISLAND_PALETTE);
+      return;
+    }
+    let cancelled = false;
+    void extractInverseAlbumPalette(art).then((next) => {
+      if (!cancelled) setPalette(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [art]);
 
   // Reset smoothed progress playhead immediately on track change.
   useEffect(() => {
@@ -363,6 +397,9 @@ export function TaskbarIslandView() {
       el.style.transform = "translate3d(-100%, 0, 0)";
       el.style.opacity = "0";
     }
+    if (lightningEdgeRef.current) {
+      lightningEdgeRef.current.style.opacity = "0";
+    }
   }, [trackId]);
 
   // Keep interpolation anchor synced with incoming 10 Hz progress ticks without restarting rAF.
@@ -371,11 +408,18 @@ export function TaskbarIslandView() {
     if ((!isPlayingRef.current || !islandVisible) && draggingSeekMsRef.current === null) {
       renderedPosRef.current = positionMs;
       const el = progressLayerRef.current;
+      const edge = lightningEdgeRef.current;
+      const dur = durationMsRef.current;
+      const ratio = dur > 0 ? Math.max(0, Math.min(1, positionMs / dur)) : 0;
       if (el) {
-        const dur = durationMsRef.current;
-        const ratio = dur > 0 ? Math.max(0, Math.min(1, positionMs / dur)) : 0;
         el.style.transform = `translate3d(${((ratio - 1) * 100).toFixed(4)}%, 0, 0)`;
         el.style.opacity = ratio <= 0.0005 ? "0" : "";
+      }
+      if (edge) {
+        const fadeIn = Math.min(1, ratio / 0.025);
+        const fadeOut = Math.min(1, (1 - ratio) / 0.025);
+        const edgeOpacity = ratio > 0.001 && ratio < 0.999 ? fadeIn * fadeOut : 0;
+        edge.style.opacity = edgeOpacity.toFixed(3);
       }
     }
   }, [positionMs, islandVisible]);
@@ -389,6 +433,13 @@ export function TaskbarIslandView() {
       const ratio = dur > 0 ? Math.max(0, Math.min(1, ms / dur)) : 0;
       el.style.transform = `translate3d(${((ratio - 1) * 100).toFixed(4)}%, 0, 0)`;
       el.style.opacity = ratio <= 0.0005 ? "0" : "";
+      const edge = lightningEdgeRef.current;
+      if (edge) {
+        const fadeIn = Math.min(1, ratio / 0.025);
+        const fadeOut = Math.min(1, (1 - ratio) / 0.025);
+        const edgeOpacity = ratio > 0.001 && ratio < 0.999 ? fadeIn * fadeOut : 0;
+        edge.style.opacity = edgeOpacity.toFixed(3);
+      }
     };
 
     if (draggingSeekMs !== null) {
@@ -570,7 +621,6 @@ export function TaskbarIslandView() {
     }
   }, [shuffle, autoDjEnabled]);
 
-  const art = coverUrl(currentTrack?.coverPath ?? null);
   const quality = signalPath?.classification;
   const dotColor =
     quality === "BitPerfect"
@@ -590,8 +640,20 @@ export function TaskbarIslandView() {
           ? "SHARED"
           : "IDLE";
 
-  const badgeClass =
-    quality === "BitPerfect"
+  const maxSeek = Math.max(1, durationMs);
+  const displaySeekMs = draggingSeekMs ?? positionMs;
+  const showExpandedDeck = expanded && config.hoverExpandEnabled;
+  const lightSurface = showExpandedDeck && palette.isLightSurface;
+
+  const badgeClass = lightSurface
+    ? quality === "BitPerfect"
+      ? "border-emerald-700/35 bg-emerald-600/12 text-emerald-800"
+      : quality === "Enhanced"
+        ? "border-blue-700/35 bg-blue-600/12 text-blue-800"
+        : quality === "Shared"
+          ? "border-amber-700/35 bg-amber-600/12 text-amber-800"
+          : "border-slate-900/15 bg-slate-900/5 text-slate-700"
+    : quality === "BitPerfect"
       ? "border-[#34D399]/35 bg-[#34D399]/10 text-[#34D399]"
       : quality === "Enhanced"
         ? "border-[#60A5FA]/35 bg-[#60A5FA]/10 text-[#60A5FA]"
@@ -599,9 +661,13 @@ export function TaskbarIslandView() {
           ? "border-[#FBBF24]/35 bg-[#FBBF24]/10 text-[#FBBF24]"
           : "border-white/[0.08] bg-white/[0.04] text-[#8A8F98]";
 
-  const maxSeek = Math.max(1, durationMs);
-  const displaySeekMs = draggingSeekMs ?? positionMs;
-  const showExpandedDeck = expanded && config.hoverExpandEnabled;
+  const pillStyle = {
+    background: showExpandedDeck ? palette.hoverBg : palette.compactBg,
+    borderColor: showExpandedDeck ? palette.borderColor : "rgba(255, 255, 255, 0.10)",
+    "--island-accent": palette.accentHex,
+    "--island-bright": palette.accentBrightHex,
+    "--island-glow": palette.glowRgba,
+  } as React.CSSProperties;
 
   return (
     <div
@@ -613,34 +679,54 @@ export function TaskbarIslandView() {
     >
       <div
         ref={pillRef}
+        style={pillStyle}
         className={cn(
-          "relative flex w-full flex-col justify-end overflow-hidden border border-white/[0.10] bg-[#111317]/[0.95] transition-[height,border-radius] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+          "relative flex w-full flex-col justify-end overflow-hidden border backdrop-blur-xl transition-[height,border-radius,background,border-color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
           showExpandedDeck ? "h-[116px] rounded-[16px]" : "h-[38px] rounded-[19px]",
         )}
       >
-        {/* Full-height battery-style GPU-composited background progress fill */}
+        {/* Full-height battery-style GPU-composited background progress fill + lyrics-style lightning edge */}
         <div
           ref={progressLayerRef}
           aria-hidden="true"
           className={cn(
             "pointer-events-none absolute inset-0 z-0 will-change-transform transition-opacity duration-150",
-            showExpandedDeck ? "opacity-55" : "opacity-100",
+            showExpandedDeck ? "opacity-80" : "opacity-100",
           )}
           style={{
             transform: "translate3d(-100%, 0, 0)",
             opacity: 0,
-            background:
-              "linear-gradient(90deg, rgba(99, 102, 241, 0.14) 0%, rgba(129, 140, 248, 0.26) 100%)",
+            background: palette.progressFill,
           }}
         >
-          <span
+          <div
+            ref={lightningEdgeRef}
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 w-4"
+            className="pointer-events-none absolute inset-y-0 right-0 w-14 will-change-[opacity]"
             style={{
-              background:
-                "linear-gradient(90deg, transparent 0%, rgba(165, 180, 252, 0.22) 70%, rgba(199, 210, 254, 0.52) 100%)",
+              opacity: 0,
+              mixBlendMode: lightSurface ? "normal" : "screen",
             }}
-          />
+          >
+            {/* Feathered trailing light wake */}
+            <span
+              className="absolute inset-0"
+              style={{
+                background: `linear-gradient(90deg, transparent 0%, ${palette.featherMidRgba} 58%, ${palette.accentBrightHex} 88%, rgba(255, 255, 255, 0.96) 100%)`,
+              }}
+            />
+            {/* Soft vertical core hotspot */}
+            <span
+              className="absolute right-[-2px] top-1/2 h-[82%] w-[6px] -translate-y-1/2 rounded-full bg-white/90 blur-[3px]"
+            />
+            {/* Crisp incandescent white lightning leading edge */}
+            <span
+              className="absolute inset-y-0 right-0 w-[2px] bg-white"
+              style={{
+                boxShadow: `0 0 4px rgba(255, 255, 255, 1), 0 0 10px rgba(255, 255, 255, 0.94), 0 0 22px ${palette.glowRgba}, 0 0 36px ${palette.glowRgba}`,
+              }}
+            />
+          </div>
         </div>
 
         {/* Hover Expand Upper Deck (kept mounted for smooth opacity/translate reveal) */}
@@ -679,10 +765,13 @@ export function TaskbarIslandView() {
                       : "Showing Track Info — click for Synced Lyrics"
                   }
                   className={cn(
-                    "flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-white/[0.08]",
+                    "flex h-6 w-6 items-center justify-center rounded-md transition-colors",
+                    lightSurface ? "hover:bg-slate-900/10" : "hover:bg-white/[0.08]",
                     config.displayMode === "syncedLyrics"
-                      ? "text-[#818CF8]"
-                      : "text-[#8A8F98]",
+                      ? "text-[var(--island-accent)]"
+                      : lightSurface
+                        ? "text-slate-600"
+                        : "text-[#8A8F98]",
                   )}
                 >
                   {config.displayMode === "syncedLyrics" ? (
@@ -703,8 +792,13 @@ export function TaskbarIslandView() {
                         : "Off — click for Shuffle"
                   }
                   className={cn(
-                    "relative flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-white/[0.08]",
-                    autoDjEnabled || shuffle ? "text-[#818CF8]" : "text-[#8A8F98]",
+                    "relative flex h-6 w-6 items-center justify-center rounded-md transition-colors",
+                    lightSurface ? "hover:bg-slate-900/10" : "hover:bg-white/[0.08]",
+                    autoDjEnabled || shuffle
+                      ? "text-[var(--island-accent)]"
+                      : lightSurface
+                        ? "text-slate-600"
+                        : "text-[#8A8F98]",
                   )}
                 >
                   {autoDjEnabled ? (
@@ -721,7 +815,12 @@ export function TaskbarIslandView() {
                   type="button"
                   onClick={() => void api.showMainWindow(true)}
                   title="Taskbar Island Settings"
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[#8A8F98] transition-colors hover:bg-white/[0.08] hover:text-[#F3F4F6]"
+                  className={cn(
+                    "flex h-6 w-6 items-center justify-center rounded-md transition-colors",
+                    lightSurface
+                      ? "text-slate-600 hover:bg-slate-900/10 hover:text-slate-950"
+                      : "text-[#8A8F98] hover:bg-white/[0.08] hover:text-[#F3F4F6]",
+                  )}
                 >
                   <Settings2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                 </button>
@@ -730,7 +829,12 @@ export function TaskbarIslandView() {
                   type="button"
                   onClick={() => void api.showMainWindow(false)}
                   title="Show Vesper"
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[#8A8F98] transition-colors hover:bg-white/[0.08] hover:text-[#F3F4F6]"
+                  className={cn(
+                    "flex h-6 w-6 items-center justify-center rounded-md transition-colors",
+                    lightSurface
+                      ? "text-slate-600 hover:bg-slate-900/10 hover:text-slate-950"
+                      : "text-[#8A8F98] hover:bg-white/[0.08] hover:text-[#F3F4F6]",
+                  )}
                 >
                   <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                 </button>
@@ -738,7 +842,12 @@ export function TaskbarIslandView() {
             </div>
 
             <div className="flex items-center gap-2 pt-1">
-              <span className="w-8 text-right text-[10px] tabular-mono text-[#8A8F98]">
+              <span
+                className={cn(
+                  "w-8 text-right text-[10px] tabular-mono",
+                  lightSurface ? "text-slate-700" : "text-[#8A8F98]",
+                )}
+              >
                 {formatDurationMs(displaySeekMs)}
               </span>
               <Slider
@@ -756,9 +865,15 @@ export function TaskbarIslandView() {
                     void api.seekTrack(target);
                   }
                 }}
-                rangeClassName="bg-[#818CF8]"
+                rangeClassName="bg-[linear-gradient(90deg,var(--island-accent)_0%,#FFFFFF_100%)]"
+                thumbClassName="h-3 w-3 bg-white shadow-[0_0_4px_rgba(255,255,255,1),0_0_10px_rgba(255,255,255,0.92),0_0_20px_var(--island-glow)]"
               />
-              <span className="w-8 text-[10px] tabular-mono text-[#8A8F98]">
+              <span
+                className={cn(
+                  "w-8 text-[10px] tabular-mono",
+                  lightSurface ? "text-slate-700" : "text-[#8A8F98]",
+                )}
+              >
                 {formatDurationMs(durationMs)}
               </span>
             </div>
@@ -811,20 +926,36 @@ export function TaskbarIslandView() {
             {activeLyricLine ? (
               <MarqueeText
                 text={activeLyricLine}
-                className="text-[11.5px] font-medium text-[#E0E7FF]"
+                className={cn(
+                  "text-[11.5px] font-medium",
+                  lightSurface ? "text-slate-950" : "text-[#F3F4F6]",
+                )}
               />
             ) : currentTrack ? (
               <>
                 <MarqueeText
                   text={currentTrack.title}
-                  className="text-[11.5px] font-medium text-[#F3F4F6]"
+                  className={cn(
+                    "text-[11.5px] font-medium",
+                    lightSurface ? "text-slate-950" : "text-[#F3F4F6]",
+                  )}
                 />
-                <span className="truncate text-[10px] text-[#8A8F98]">
+                <span
+                  className={cn(
+                    "truncate text-[10px]",
+                    lightSurface ? "text-slate-600" : "text-[#8A8F98]",
+                  )}
+                >
                   {currentTrack.artist}
                 </span>
               </>
             ) : (
-              <span className="truncate text-[11.5px] text-[#8A8F98]">
+              <span
+                className={cn(
+                  "truncate text-[11.5px]",
+                  lightSurface ? "text-slate-600" : "text-[#8A8F98]",
+                )}
+              >
                 Vesper · Idle
               </span>
             )}
@@ -832,7 +963,12 @@ export function TaskbarIslandView() {
 
           {/* Mini FFT Bars */}
           {config.showMiniFft && (
-            <IslandMiniSpectrum active={islandVisible && isPlaying} />
+            <IslandMiniSpectrum
+              active={islandVisible && isPlaying}
+              accentHex={palette.accentHex}
+              accentBrightHex={palette.accentBrightHex}
+              isLightSurface={lightSurface}
+            />
           )}
 
           {/* Compact Transport Controls */}
@@ -841,7 +977,12 @@ export function TaskbarIslandView() {
               type="button"
               onClick={() => void api.prevTrack()}
               title="Previous"
-              className="flex h-6 w-6 items-center justify-center rounded-full text-[#D1D5DB] transition-colors hover:bg-white/[0.08] hover:text-[#F3F4F6]"
+              className={cn(
+                "flex h-6 w-6 items-center justify-center rounded-full transition-colors",
+                lightSurface
+                  ? "text-slate-700 hover:bg-slate-900/10 hover:text-slate-950"
+                  : "text-[#D1D5DB] hover:bg-white/[0.08] hover:text-[#F3F4F6]",
+              )}
             >
               <SkipBack className="h-3 w-3" strokeWidth={1.5} />
             </button>
@@ -849,7 +990,12 @@ export function TaskbarIslandView() {
               type="button"
               onClick={() => void api.togglePlay()}
               title={isPlaying ? "Pause" : "Play"}
-              className="flex h-6 w-6 items-center justify-center rounded-full bg-[#F3F4F6] text-[#0A0B0D] transition-transform hover:scale-105 active:scale-95"
+              className={cn(
+                "flex h-6 w-6 items-center justify-center rounded-full transition-transform hover:scale-105 active:scale-95",
+                lightSurface
+                  ? "bg-[#0A0B0D] text-[#F3F4F6]"
+                  : "bg-[#F3F4F6] text-[#0A0B0D]",
+              )}
             >
               {isPlaying ? (
                 <Pause className="h-3 w-3 fill-current" strokeWidth={1.5} />
@@ -861,7 +1007,12 @@ export function TaskbarIslandView() {
               type="button"
               onClick={() => void api.nextTrack()}
               title="Next"
-              className="flex h-6 w-6 items-center justify-center rounded-full text-[#D1D5DB] transition-colors hover:bg-white/[0.08] hover:text-[#F3F4F6]"
+              className={cn(
+                "flex h-6 w-6 items-center justify-center rounded-full transition-colors",
+                lightSurface
+                  ? "text-slate-700 hover:bg-slate-900/10 hover:text-slate-950"
+                  : "text-[#D1D5DB] hover:bg-white/[0.08] hover:text-[#F3F4F6]",
+              )}
             >
               <SkipForward className="h-3 w-3" strokeWidth={1.5} />
             </button>
