@@ -13,9 +13,125 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Download](#download--installation) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Releases](#release-highlights) · [Build](#building-from-source)
+[Download](#download--installation) · [Screenshots](#screenshots) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Releases](#release-highlights) · [Build](#building-from-source)
 
 </div>
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/01-albums-library.png" alt="Vesper Albums Library with live FFT spectrum and Bit-Perfect Player Bar" width="100%" /><br />
+  <sub><b>Albums Library</b> — Virtualized cover grid across FLAC, DSD, WavPack, SACD ISO, ALAC, WAV, and Opus with live FFT & Bit-Perfect status bar</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/08-now-playing-lyrics.png" alt="Immersive Now Playing with Enhanced LRC karaoke sweep glow and wide FFT spectrum" width="100%" /><br />
+  <sub><b>Immersive Now Playing</b> — Blurred cover backdrop, wide 48-bar live FFT spectrum, and word-by-word Enhanced LRC karaoke glow</sub>
+</p>
+
+### Library & Discovery
+
+<table align="center">
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/02-album-detail.png" alt="Album Detail with multi-version editions and PDF booklet" /><br />
+      <sub><b>Album Detail</b> — Multi-version editions (<code>FLAC 24/192</code> · <code>DSD128</code>), DR badge, and PDF booklet</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03-artists.png" alt="Artists directory" /><br />
+      <sub><b>Artists</b> — Fast SQLite-backed artist directory with artwork & album counts</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04-folders.png" alt="Folder tree browser" /><br />
+      <sub><b>Folders</b> — Native directory tree mirroring your watched local drives</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/05-playlists-smart.png" alt="Playlists and Smart Playlists" /><br />
+      <sub><b>Playlists & Smart Playlists</b> — Manual lists plus auto-updating rule-based collections</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/06-all-tracks-focus.png" alt="All Tracks with Focus Filters" /><br />
+      <sub><b>All Tracks & Focus Filters</b> — Virtualized 60fps table filtered by Hi-Res, DR score & codec</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/07-history-stats.png" alt="Local Play History and Listening Stats" /><br />
+      <sub><b>History & Stats</b> — 100% local play counts, codec breakdown & recent history</sub>
+    </td>
+  </tr>
+</table>
+
+### Audio Engine & Studio DSP
+
+<table align="center">
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/09-audio-output-drawer.png" alt="Audio Output, WASAPI Exclusive, and Memory Play settings" /><br />
+      <sub><b>Audio Output & Memory Play</b> — WASAPI Exclusive / ASIO (Beta), up to 768 kHz probe & RAM preloading</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/10-upscaling-dsd-drawer.png" alt="Upscaling, DSD transport, and Sigma-Delta modulator settings" /><br />
+      <sub><b>Upscaling & DSD</b> — DoP v1.1 / Native DSD, PCM→DSD Sigma-Delta, Linear & Minimum Phase filters</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/12-dsp-studio-drawer.png" alt="DSP Studio with 10-band Parametric EQ and Headroom guard" /><br />
+      <sub><b>DSP Studio</b> — Hard Bit-Perfect Bypass, 10-band <code>f64</code> EQ, AutoEQ import/export, IR & BS2B</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/13-signal-path-spectrogram.png" alt="Signal Path node inspector and peak telemetry" /><br />
+      <sub><b>Signal Path Inspector</b> — Real-time stage verification, RAM cache status & peak/clip meter</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/14-offline-spectrogram.png" alt="Offline full-track Hi-Res spectrogram inspector" width="88%" /><br />
+  <sub><b>Offline Spectrogram Inspector</b> — Full-track frequency ceiling analysis to verify genuine Hi-Res / lossless masters</sub>
+</p>
+
+### Queue, Local Auto-DJ & Tools
+
+<table align="center">
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/15-queue-auto-dj.png" alt="Split Up Next and Auto-DJ Queue" /><br />
+      <sub><b>Queue</b> — Clear separation of manual <code>Up Next</code> and generated <code>AUTO</code> tracks</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/16-auto-dj-config.png" alt="Local Auto-DJ configuration drawer" /><br />
+      <sub><b>Local Auto-DJ</b> — 100% offline SQLite curation, anti-repeat rules & similarity scoring</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/17-tag-editor-drawer.png" alt="Built-in Tag and Cover Art Editor" /><br />
+      <sub><b>Tag & Cover Art Editor</b> — Direct <code>lofty</code> metadata, lyrics & front cover editing</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/18-command-palette.png" alt="Command Palette Ctrl+K" /><br />
+      <sub><b>Command Palette (<code>Ctrl+K</code>)</b> — Instant keyboard control for DAC, DSP, library & updates</sub>
+    </td>
+  </tr>
+</table>
+
+### Windows 11 Tray & Taskbar Dynamic Island
+
+<p align="center">
+  <img src="docs/screenshots/11-tray-island-settings.png" alt="Close-to-Tray and Taskbar Dynamic Island settings" width="86%" /><br />
+  <sub><b>Tray & Island Settings</b> — Close behavior, visibility mode, compact display, hover expand, width & position reset</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/19-taskbar-island.png" alt="Vesper Taskbar Dynamic Island Compact and Hover Expand states" width="100%" /><br />
+  <sub><b>Taskbar Dynamic Island</b> — TranslucentTB-safe Windows 11 pill showing synced lyrics, Mini FFT, inverse-album adaptive hover theme & lightning progress sweep</sub>
+</p>
 
 ---
 
