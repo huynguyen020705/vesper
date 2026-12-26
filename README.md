@@ -13,21 +13,7 @@
 [![React](https://img.shields.io/badge/React-19-60A5FA?style=flat-square&logo=react&logoColor=white)](#tech-stack)
 [![License](https://img.shields.io/badge/license-MIT-8A8F98?style=flat-square)](LICENSE)
 
-[Trailer](#trailer) · [Download](#download--installation) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Releases](#release-highlights) · [Build](#building-from-source)
-
-</div>
-
----
-
-## Trailer
-
-<div align="center">
-
-<a href="https://github.com/huynguyen020705/vesper/releases/download/v0.4.9/vesper-demo-engsub-16x9.mp4">
-  <img src="docs/media/vesper-trailer-preview.webp" width="860" alt="Vesper v0.4.9 Official Feature Demo Trailer — Click to watch full 1080p MP4 with English narration & subtitles" />
-</a>
-
-**▶ [Watch Full 1080p Feature Demo (English Narration + Engsub · 1:55 · MP4)](https://github.com/huynguyen020705/vesper/releases/download/v0.4.9/vesper-demo-engsub-16x9.mp4)** · [Download English Subtitles (`.srt`)](https://github.com/huynguyen020705/vesper/releases/download/v0.4.9/vesper-demo-engsub-16x9.srt)
+[Download](#download--installation) · [Features](#key-features) · [Architecture](#audio-pipeline-architecture) · [Shortcuts](#keyboard-shortcuts) · [Releases](#release-highlights) · [Build](#building-from-source)
 
 </div>
 
