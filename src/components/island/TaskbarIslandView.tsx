@@ -702,28 +702,30 @@ export function TaskbarIslandView() {
           <div
             ref={lightningEdgeRef}
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 w-14 will-change-[opacity]"
+            className="pointer-events-none absolute inset-y-0 right-0 w-32 will-change-[opacity]"
             style={{
               opacity: 0,
               mixBlendMode: lightSurface ? "normal" : "screen",
             }}
           >
-            {/* Feathered trailing light wake */}
+            {/* Long velvety comet-like trailing wake */}
             <span
               className="absolute inset-0"
               style={{
-                background: `linear-gradient(90deg, transparent 0%, ${palette.featherMidRgba} 58%, ${palette.accentBrightHex} 88%, rgba(255, 255, 255, 0.96) 100%)`,
+                background: `linear-gradient(90deg, transparent 0%, ${palette.featherTailRgba} 34%, ${palette.featherMidRgba} 66%, ${palette.glowRgba} 88%, rgba(255, 255, 255, 0.94) 100%)`,
+                maskImage:
+                  "linear-gradient(180deg, rgba(0, 0, 0, 0.65) 0%, black 14%, black 86%, rgba(0, 0, 0, 0.65) 100%)",
+                WebkitMaskImage:
+                  "linear-gradient(180deg, rgba(0, 0, 0, 0.65) 0%, black 14%, black 86%, rgba(0, 0, 0, 0.65) 100%)",
               }}
             />
-            {/* Soft vertical core hotspot */}
-            <span
-              className="absolute right-[-2px] top-1/2 h-[82%] w-[6px] -translate-y-1/2 rounded-full bg-white/90 blur-[3px]"
-            />
-            {/* Crisp incandescent white lightning leading edge */}
+            {/* Bright soft hotspot straddling the leading edge */}
+            <span className="absolute right-[-4px] top-1/2 h-[88%] w-[10px] -translate-y-1/2 rounded-full bg-white/90 blur-[4px]" />
+            {/* Bright incandescent white leading edge + full bloom */}
             <span
               className="absolute inset-y-0 right-0 w-[2px] bg-white"
               style={{
-                boxShadow: `0 0 4px rgba(255, 255, 255, 1), 0 0 10px rgba(255, 255, 255, 0.94), 0 0 22px ${palette.glowRgba}, 0 0 36px ${palette.glowRgba}`,
+                boxShadow: `0 0 4px rgba(255, 255, 255, 1), 0 0 10px rgba(255, 255, 255, 0.92), 0 0 22px ${palette.glowRgba}, 0 0 36px ${palette.glowRgba}`,
               }}
             />
           </div>

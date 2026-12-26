@@ -1,6 +1,6 @@
 # Vesper — Project Context
 
-> AI-optimized architectural reference for **Vesper `v0.4.12`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
+> AI-optimized architectural reference for **Vesper `v0.4.13`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
 
 ---
 
@@ -45,7 +45,7 @@ d:\Vesper\
 ├── .github/workflows/ci.yml              # Windows CI: npm build, clippy, cargo test, release ignored resampler suite
 ├── components.json                       # shadcn/ui (new-york, zinc base, CSS vars, @/ aliases)
 ├── index.html                            # SPA HTML shell mounting #root
-├── package.json                          # Frontend deps & scripts (v0.4.12)
+├── package.json                          # Frontend deps & scripts (v0.4.13)
 ├── tsconfig.json                         # TS strict config (noUnusedLocals, noUnusedParameters, @/* -> ./src/*)
 ├── vite.config.ts                        # Vite 7 + React + Tailwind v4, port 1420, optional TAURI_DEV_HOST
 ├── docs/
@@ -108,7 +108,7 @@ d:\Vesper\
 │       └── ui/                           # 10 shadcn/ui primitives (badge, button, context-menu, scroll-area, select, separator, slider, switch, tabs, tooltip)
 └── src-tauri/
     ├── build.rs                          # `tauri_build::build()`
-    ├── Cargo.toml                        # Rust manifest (v0.4.12, edition 2024, MSRV 1.89)
+    ├── Cargo.toml                        # Rust manifest (v0.4.13, edition 2024, MSRV 1.89)
     ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 15 file associations, icons
     ├── capabilities/
     │   ├── default.json                  # Tauri v2 ACL capabilities (`main`)

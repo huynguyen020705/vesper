@@ -23,6 +23,8 @@ export interface IslandThemePalette {
   glowRgba: string;
   /** Mid-tone feather tint trailing behind the white lightning core. */
   featherMidRgba: string;
+  /** Far atmospheric mist tint for the long comet-like tail fade-out. */
+  featherTailRgba: string;
 }
 
 export const DEFAULT_ISLAND_PALETTE: IslandThemePalette = {
@@ -35,8 +37,9 @@ export const DEFAULT_ISLAND_PALETTE: IslandThemePalette = {
     "linear-gradient(90deg, rgba(99, 102, 241, 0.14) 0%, rgba(129, 140, 248, 0.28) 100%)",
   accentHex: "#818CF8",
   accentBrightHex: "#C7D2FE",
-  glowRgba: "rgba(165, 180, 252, 0.95)",
-  featherMidRgba: "rgba(199, 210, 254, 0.72)",
+  glowRgba: "rgba(165, 180, 252, 0.94)",
+  featherMidRgba: "rgba(199, 210, 254, 0.38)",
+  featherTailRgba: "rgba(199, 210, 254, 0.13)",
 };
 
 const MAX_CACHE_ENTRIES = 64;
@@ -140,8 +143,9 @@ function buildInversePalette(h: number, s: number, avgL: number): IslandThemePal
           "linear-gradient(90deg, rgba(79, 70, 229, 0.14) 0%, rgba(99, 102, 241, 0.28) 100%)",
         accentHex: "#4F46E5",
         accentBrightHex: "#818CF8",
-        glowRgba: "rgba(99, 102, 241, 0.92)",
-        featherMidRgba: "rgba(129, 140, 248, 0.65)",
+        glowRgba: "rgba(99, 102, 241, 0.88)",
+        featherMidRgba: "rgba(129, 140, 248, 0.32)",
+        featherTailRgba: "rgba(129, 140, 248, 0.10)",
       };
     }
     // Bright/white cover -> deep obsidian surface.
@@ -155,8 +159,9 @@ function buildInversePalette(h: number, s: number, avgL: number): IslandThemePal
         "linear-gradient(90deg, rgba(99, 102, 241, 0.18) 0%, rgba(129, 140, 248, 0.34) 100%)",
       accentHex: "#818CF8",
       accentBrightHex: "#E0E7FF",
-      glowRgba: "rgba(165, 180, 252, 0.95)",
-      featherMidRgba: "rgba(199, 210, 254, 0.78)",
+      glowRgba: "rgba(165, 180, 252, 0.94)",
+      featherMidRgba: "rgba(199, 210, 254, 0.40)",
+      featherTailRgba: "rgba(199, 210, 254, 0.14)",
     };
   }
 
@@ -185,8 +190,9 @@ function buildInversePalette(h: number, s: number, avgL: number): IslandThemePal
     progressFill: `linear-gradient(90deg, ${rgba(fillStartRgb, 0.16)} 0%, ${rgba(fillEndRgb, 0.32)} 100%)`,
     accentHex: rgbToHex(accentRgb[0], accentRgb[1], accentRgb[2]),
     accentBrightHex: rgbToHex(brightRgb[0], brightRgb[1], brightRgb[2]),
-    glowRgba: rgba(accentRgb, 0.96),
-    featherMidRgba: rgba(brightRgb, 0.78),
+    glowRgba: rgba(accentRgb, 0.94),
+    featherMidRgba: rgba(brightRgb, 0.38),
+    featherTailRgba: rgba(brightRgb, 0.13),
   };
 }
 

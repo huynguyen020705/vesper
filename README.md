@@ -229,9 +229,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.10_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.10_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.10_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.13_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.13_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.13_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.
@@ -261,6 +261,10 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.13 — Taskbar Island Comet-Tail Lightning Polish
+- Refined the Taskbar Dynamic Island's leading-edge progress sweep into a **128 px exponential comet-tail wake** (`featherTailRgba` → `featherMidRgba` → `glowRgba` → bright white core) with subtle vertical edge feathering, removing the blunt cutoff while preserving full incandescent leading-edge brightness.
+- Updated `docs/screenshots/19-taskbar-island.png` and added the full frontend screenshot gallery to `README.md`.
 
 ### v0.4.10 — Taskbar Island Lightning Progress & Inverse-Album Theme
 - Added a lyrics-style **lightning leading edge** to the Taskbar Dynamic Island's 60fps GPU-composited progress sweep (white `2px` core, blurred vertical hotspot, multi-layer bloom, feathered trailing wake, smooth edge fade-in/fade-out, zero React re-renders per frame) and matching bloom gradient/thumb on the hover-expanded seekbar.
