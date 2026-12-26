@@ -9,7 +9,7 @@ use std::path::Path;
 use lofty::config::WriteOptions;
 use lofty::file::TaggedFileExt;
 use lofty::picture::{MimeType, Picture, PictureType};
-use lofty::probe::read_from_path;
+use lofty::probe::{read_from_path, Probe};
 use lofty::tag::{Accessor, ItemKey, Tag, TagExt};
 
 use crate::library::{LibraryError, TagEditPayload, TrackRecord};
@@ -37,7 +37,10 @@ pub fn write_track_tags(
         )));
     }
 
-    let mut tagged = read_from_path(path)
+    let mut tagged = Probe::open(path)
+        .and_then(|p| Ok(p.guess_file_type()?))
+        .and_then(Probe::read)
+        .or_else(|_| read_from_path(path))
         .map_err(|e| LibraryError::Metadata(format!("failed to read tags: {e}")))?;
 
     let tag_type = tagged.primary_tag_type();

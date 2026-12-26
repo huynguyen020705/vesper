@@ -53,7 +53,8 @@ pub struct DspPipeline {
     source_bit_depth: u16,
     wire_format: StreamFormatDescriptor,
     sample_format: SampleFormat,
-    channels: usize,
+    in_channels: usize,
+    out_channels: usize,
     headroom_linear: f64,
     replay_gain_linear: f64,
     sw_volume_enabled: bool,
@@ -109,15 +110,18 @@ impl DspPipeline {
         live: DspLiveHandles,
     ) -> Result<Self, AudioError> {
         let is_dsd_stream = source.is_dop || source.is_native_dsd;
+        let in_channels = source.channels.max(1) as usize;
+        let out_channels = wire_format.channels.max(1) as usize;
         let bypass_active = bypass::should_bypass_dsp(
             config,
             actual_output_mode,
             source.sample_rate,
             target_rate,
+            source.channels,
+            wire_format.channels,
             is_dsd_stream,
         );
 
-        let channels = source.channels.max(1) as usize;
         let headroom_db = config.dsp.headroom_db.clamp(-6.0, 0.0);
         let headroom_linear = if bypass_active || headroom_db.abs() < 1e-6 {
             1.0
@@ -142,9 +146,9 @@ impl DspPipeline {
         let out_rate = wire_format.sample_rate.max(1) as f64;
         let sw_volume_coeff = 1.0 - (-1.0 / (out_rate * 0.008)).exp();
 
-        let eq = ParametricEq::new(&config.dsp.eq, source.sample_rate, channels);
+        let eq = ParametricEq::new(&config.dsp.eq, source.sample_rate, out_channels);
 
-        let convolver = if !bypass_active && channels == 2 {
+        let convolver = if !bypass_active && out_channels == 2 {
             PartitionedConvolver::from_config(&config.dsp.convolution, source.sample_rate)?
         } else {
             None
@@ -160,7 +164,7 @@ impl DspPipeline {
             && (wire_format.is_native_dsd || wire_format.is_dop)
             && !is_dsd_stream
         {
-            SigmaDeltaModulator::new(source.sample_rate, channels, config.dsp.pcm_to_dsd)
+            SigmaDeltaModulator::new(source.sample_rate, out_channels, config.dsp.pcm_to_dsd)
         } else {
             None
         };
@@ -169,7 +173,7 @@ impl DspPipeline {
             Some(VesperResampler::new(
                 source.sample_rate,
                 target_rate,
-                channels,
+                out_channels,
                 config.dsp.filter_phase,
                 config.dsp.filter_roll_off,
             )?)
@@ -182,7 +186,8 @@ impl DspPipeline {
             source_bit_depth: source.bit_depth,
             wire_format,
             sample_format: wire_format.to_sample_format(),
-            channels,
+            in_channels,
+            out_channels,
             headroom_linear,
             replay_gain_linear,
             sw_volume_enabled,
@@ -239,20 +244,19 @@ impl DspPipeline {
         out_fft_mono.clear();
 
         if self.bypass_active {
-            let frames = pcm_i32.len() / self.channels.max(1);
+            let frames = pcm_i32.len() / self.in_channels.max(1);
             pack_bit_exact(
                 pcm_i32,
                 self.source_bit_depth,
                 self.sample_format,
                 out_wire_bytes,
             );
-            tap_mono_f32(pcm_f64, self.channels, out_fft_mono);
+            tap_mono_f32(pcm_f64, self.in_channels, out_fft_mono);
             return Ok(frames);
         }
 
-        // Full double-precision DSP path: Headroom -> ReplayGain -> 10-band EQ -> Rubato FFT -> 64-bit Volume -> Clip Meter -> TPDF Dither.
-        self.dsp_scratch.clear();
-        self.dsp_scratch.extend_from_slice(pcm_f64);
+        // Full double-precision DSP path: Channel Remix -> Headroom -> ReplayGain -> 10-band EQ -> Conv -> BS2B -> Resampler -> 64-bit Volume -> Clip Meter -> TPDF Dither.
+        remix_channels_f64(pcm_f64, self.in_channels, self.out_channels, &mut self.dsp_scratch);
 
         let pre_gain = self.headroom_linear * self.replay_gain_linear;
         if (pre_gain - 1.0).abs() > 1e-9 {
@@ -264,23 +268,23 @@ impl DspPipeline {
         self.eq.process_in_place(&mut self.dsp_scratch);
 
         if let Some(conv) = &mut self.convolver {
-            conv.process_in_place(&mut self.dsp_scratch, self.channels);
+            conv.process_in_place(&mut self.dsp_scratch, self.out_channels);
         }
 
-        self.crossfeed.process_in_place(&mut self.dsp_scratch, self.channels);
+        self.crossfeed.process_in_place(&mut self.dsp_scratch, self.out_channels);
 
         let frames = if let Some(mut modulator) = self.dsd_modulator.take() {
             let mut scratch = std::mem::take(&mut self.dsp_scratch);
             self.apply_post_gain_and_meter(&mut scratch);
-            tap_mono_f32(&scratch, self.channels, out_fft_mono);
+            tap_mono_f32(&scratch, self.out_channels, out_fft_mono);
             let out_frames = if self.wire_format.is_native_dsd {
                 modulator.process_to_dsd_bytes(&scratch, &mut self.dsd_scratch_bytes);
                 out_wire_bytes.extend_from_slice(&self.dsd_scratch_bytes);
-                self.dsd_scratch_bytes.len() / self.channels.max(1)
+                self.dsd_scratch_bytes.len() / self.out_channels.max(1)
             } else {
                 modulator.process_to_dop_i32(&scratch, &mut self.dsd_scratch_dop);
                 pack_bit_exact(&self.dsd_scratch_dop, 24, self.sample_format, out_wire_bytes);
-                self.dsd_scratch_dop.len() / self.channels.max(1)
+                self.dsd_scratch_dop.len() / self.out_channels.max(1)
             };
             self.dsp_scratch = scratch;
             self.dsd_modulator = Some(modulator);
@@ -292,15 +296,15 @@ impl DspPipeline {
             let mut resampled = std::mem::take(&mut self.resampled_scratch);
             self.apply_post_gain_and_meter(&mut resampled);
             self.pack_dithered(&resampled, out_wire_bytes);
-            tap_mono_f32(&resampled, self.channels, out_fft_mono);
+            tap_mono_f32(&resampled, self.out_channels, out_fft_mono);
             self.resampled_scratch = resampled;
             written
         } else {
-            let written = self.dsp_scratch.len() / self.channels.max(1);
+            let written = self.dsp_scratch.len() / self.out_channels.max(1);
             let mut scratch = std::mem::take(&mut self.dsp_scratch);
             self.apply_post_gain_and_meter(&mut scratch);
             self.pack_dithered(&scratch, out_wire_bytes);
-            tap_mono_f32(&scratch, self.channels, out_fft_mono);
+            tap_mono_f32(&scratch, self.out_channels, out_fft_mono);
             self.dsp_scratch = scratch;
             written
         };
@@ -326,7 +330,7 @@ impl DspPipeline {
                 let mut resampled = std::mem::take(&mut self.resampled_scratch);
                 self.apply_post_gain_and_meter(&mut resampled);
                 self.pack_dithered(&resampled, out_wire_bytes);
-                tap_mono_f32(&resampled, self.channels, out_fft_mono);
+                tap_mono_f32(&resampled, self.out_channels, out_fft_mono);
                 self.resampled_scratch = resampled;
             }
             return Ok(written);
@@ -336,7 +340,7 @@ impl DspPipeline {
 
     /// Applies de-zippered 64-bit float software volume and updates lock-free peak/clip meters.
     fn apply_post_gain_and_meter(&mut self, samples: &mut [f64]) {
-        let ch = self.channels.max(1);
+        let ch = self.out_channels.max(1);
         if self.sw_volume_enabled {
             let target = f32::from_bits(self.live.exclusive_volume_bits.load(Ordering::Relaxed))
                 .clamp(0.0, 1.0) as f64;
@@ -503,5 +507,74 @@ fn tap_mono_f32(interleaved: &[f64], channels: usize, out_mono: &mut Vec<f32>) {
             sum += s;
         }
         out_mono.push((sum * inv_ch) as f32);
+    }
+}
+
+/// Remixes interleaved `f64` PCM from `in_ch` to `out_ch` cleanly so mono, stereo,
+/// and multichannel files match the active WASAPI/ASIO wire channel count.
+pub fn remix_channels_f64(input: &[f64], in_ch: usize, out_ch: usize, out: &mut Vec<f64>) {
+    out.clear();
+    let src_ch = in_ch.max(1);
+    let dst_ch = out_ch.max(1);
+    if src_ch == dst_ch {
+        out.extend_from_slice(input);
+        return;
+    }
+
+    let frames = input.len() / src_ch;
+    out.reserve(frames * dst_ch);
+
+    if src_ch == 1 && dst_ch >= 2 {
+        for &m in input {
+            out.push(m);
+            out.push(m);
+            for _ in 2..dst_ch {
+                out.push(0.0);
+            }
+        }
+    } else if src_ch == 2 && dst_ch > 2 {
+        for frame in input.as_chunks::<2>().0 {
+            out.push(frame[0]);
+            out.push(frame[1]);
+            for _ in 2..dst_ch {
+                out.push(0.0);
+            }
+        }
+    } else if src_ch > 2 && dst_ch == 2 {
+        if src_ch <= 6 {
+            for frame in input.chunks_exact(src_ch) {
+                let [l, r] =
+                    crate::audio::decoder::sacd::downmix::downmix_frame_to_stereo(frame);
+                out.push(l);
+                out.push(r);
+            }
+        } else {
+            // Peak-safe symmetric folddown for 7/8-channel layouts (FL, FR, FC, LFE, BL, BR, SL, SR).
+            const C: f64 = std::f64::consts::FRAC_1_SQRT_2;
+            const NORM: f64 = 1.0 / (1.0 + 3.0 * C);
+            for frame in input.chunks_exact(src_ch) {
+                let fl = frame[0];
+                let fr = frame[1];
+                let fc = frame.get(2).copied().unwrap_or(0.0);
+                let bl = frame.get(4).copied().unwrap_or(0.0);
+                let br = frame.get(5).copied().unwrap_or(0.0);
+                let sl = frame.get(6).copied().unwrap_or(0.0);
+                let sr = frame.get(7).copied().unwrap_or(0.0);
+                out.push(((fl + C * (fc + bl + sl)) * NORM).clamp(-1.0, 1.0));
+                out.push(((fr + C * (fc + br + sr)) * NORM).clamp(-1.0, 1.0));
+            }
+        }
+    } else if dst_ch == 1 {
+        let inv = 1.0 / src_ch as f64;
+        for frame in input.chunks_exact(src_ch) {
+            let sum: f64 = frame.iter().copied().sum();
+            out.push(sum * inv);
+        }
+    } else {
+        for frame in input.chunks_exact(src_ch) {
+            for c in 0..dst_ch {
+                out.push(frame.get(c).copied().unwrap_or(0.0));
+            }
+        }
     }
 }

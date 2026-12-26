@@ -277,48 +277,60 @@ fn try_find_exclusive_format(
     channels: u16,
     is_dop: bool,
 ) -> Option<WaveFormat> {
-    let ch = channels.max(1) as usize;
+    let primary_ch = channels.max(1) as usize;
     let r = rate as usize;
 
-    let candidates: Vec<WaveFormat> = if is_dop {
-        // DoP v1.1 requires bit-exact 24-bit integer transport (never float!).
-        vec![
-            WaveFormat::new(32, 24, SampleType::Int, r, ch, None),
-            WaveFormat::new(24, 24, SampleType::Int, r, ch, None),
-            WaveFormat::new(32, 32, SampleType::Int, r, ch, None),
-        ]
-    } else if desired_bits <= 16 {
-        vec![
-            WaveFormat::new(16, 16, SampleType::Int, r, ch, None),
-            WaveFormat::new(32, 24, SampleType::Int, r, ch, None),
-            WaveFormat::new(24, 24, SampleType::Int, r, ch, None),
-            WaveFormat::new(32, 32, SampleType::Int, r, ch, None),
-            WaveFormat::new(32, 32, SampleType::Float, r, ch, None),
-        ]
-    } else if desired_bits <= 24 {
-        vec![
-            WaveFormat::new(32, 24, SampleType::Int, r, ch, None),
-            WaveFormat::new(24, 24, SampleType::Int, r, ch, None),
-            WaveFormat::new(32, 32, SampleType::Int, r, ch, None),
-            WaveFormat::new(32, 32, SampleType::Float, r, ch, None),
-            WaveFormat::new(16, 16, SampleType::Int, r, ch, None),
-        ]
-    } else {
-        vec![
-            WaveFormat::new(32, 32, SampleType::Int, r, ch, None),
-            WaveFormat::new(32, 24, SampleType::Int, r, ch, None),
-            WaveFormat::new(24, 24, SampleType::Int, r, ch, None),
-            WaveFormat::new(32, 32, SampleType::Float, r, ch, None),
-            WaveFormat::new(16, 16, SampleType::Int, r, ch, None),
-        ]
+    let try_channels = |ch: usize| -> Option<WaveFormat> {
+        let candidates: Vec<WaveFormat> = if is_dop {
+            // DoP v1.1 requires bit-exact 24-bit integer transport (never float!).
+            vec![
+                WaveFormat::new(32, 24, SampleType::Int, r, ch, None),
+                WaveFormat::new(24, 24, SampleType::Int, r, ch, None),
+                WaveFormat::new(32, 32, SampleType::Int, r, ch, None),
+            ]
+        } else if desired_bits <= 16 {
+            vec![
+                WaveFormat::new(16, 16, SampleType::Int, r, ch, None),
+                WaveFormat::new(32, 24, SampleType::Int, r, ch, None),
+                WaveFormat::new(24, 24, SampleType::Int, r, ch, None),
+                WaveFormat::new(32, 32, SampleType::Int, r, ch, None),
+                WaveFormat::new(32, 32, SampleType::Float, r, ch, None),
+            ]
+        } else if desired_bits <= 24 {
+            vec![
+                WaveFormat::new(32, 24, SampleType::Int, r, ch, None),
+                WaveFormat::new(24, 24, SampleType::Int, r, ch, None),
+                WaveFormat::new(32, 32, SampleType::Int, r, ch, None),
+                WaveFormat::new(32, 32, SampleType::Float, r, ch, None),
+                WaveFormat::new(16, 16, SampleType::Int, r, ch, None),
+            ]
+        } else {
+            vec![
+                WaveFormat::new(32, 32, SampleType::Int, r, ch, None),
+                WaveFormat::new(32, 24, SampleType::Int, r, ch, None),
+                WaveFormat::new(24, 24, SampleType::Int, r, ch, None),
+                WaveFormat::new(32, 32, SampleType::Float, r, ch, None),
+                WaveFormat::new(16, 16, SampleType::Int, r, ch, None),
+            ]
+        };
+
+        for fmt in candidates {
+            if let Ok(accepted) = client.is_supported_exclusive_with_quirks(&fmt) {
+                return Some(accepted);
+            }
+        }
+        None
     };
 
-    for fmt in candidates {
-        if let Ok(accepted) = client.is_supported_exclusive_with_quirks(&fmt) {
-            return Some(accepted);
+    try_channels(primary_ch).or_else(|| {
+        // Many USB/HD-Audio DACs reject 1-channel or multichannel Exclusive streams; retry stereo
+        // so `DspPipeline::remix_channels_f64` can keep playback in Exclusive mode cleanly.
+        if primary_ch != 2 {
+            try_channels(2)
+        } else {
+            None
         }
-    }
-    None
+    })
 }
 
 /// Converts a `wasapi::WaveFormat` to our engine-neutral [`StreamFormatDescriptor`].

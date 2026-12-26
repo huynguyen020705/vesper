@@ -1,6 +1,6 @@
 # Vesper — Project Context
 
-> AI-optimized architectural reference for **Vesper `v0.4.10`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
+> AI-optimized architectural reference for **Vesper `v0.4.11`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
 
 ---
 
@@ -45,7 +45,7 @@ d:\Vesper\
 ├── .github/workflows/ci.yml              # Windows CI: npm build, clippy, cargo test, release ignored resampler suite
 ├── components.json                       # shadcn/ui (new-york, zinc base, CSS vars, @/ aliases)
 ├── index.html                            # SPA HTML shell mounting #root
-├── package.json                          # Frontend deps & scripts (v0.4.10)
+├── package.json                          # Frontend deps & scripts (v0.4.11)
 ├── tsconfig.json                         # TS strict config (noUnusedLocals, noUnusedParameters, @/* -> ./src/*)
 ├── vite.config.ts                        # Vite 7 + React + Tailwind v4, port 1420, optional TAURI_DEV_HOST
 ├── docs/
@@ -108,8 +108,8 @@ d:\Vesper\
 │       └── ui/                           # 10 shadcn/ui primitives (badge, button, context-menu, scroll-area, select, separator, slider, switch, tabs, tooltip)
 └── src-tauri/
     ├── build.rs                          # `tauri_build::build()`
-    ├── Cargo.toml                        # Rust manifest (v0.4.10, edition 2024, MSRV 1.89)
-    ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 12 file associations, icons
+    ├── Cargo.toml                        # Rust manifest (v0.4.11, edition 2024, MSRV 1.89)
+    ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 15 file associations, icons
     ├── capabilities/
     │   ├── default.json                  # Tauri v2 ACL capabilities (`main`)
     │   └── taskbar-island.json           # Least-privilege capability strictly for `taskbar-island`
@@ -130,7 +130,7 @@ d:\Vesper\
     │   │   │   └── session.rs            # `open_session`: decoder, Memory Play, ASIO/WASAPI negotiation, pre-fill
     │   │   ├── decoder/
     │   │   │   ├── mod.rs                # `AudioSourceDecoder` trait, `open_decoder_with_config`
-    │   │   │   ├── symphonia_dec.rs      # `SymphoniaDecoder` + `symphonia-opus` registration + CUE slicing
+    │   │   │   ├── symphonia_dec.rs      # `SymphoniaDecoder` (8 MB probe, sniff fallback, dOps BE→LE, ResetRequired, fallback meta)
     │   │   │   ├── wavpack_dec.rs        # `WavPackDecoder` (`wavicle` PCM + mode-0 WV DSD)
     │   │   │   ├── cue.rs                # CUE sheet parser (`parse_cue_file`, `parse_cue_str`)
     │   │   │   ├── dsd/
@@ -183,12 +183,13 @@ d:\Vesper\
     │       ├── taskbar_island.rs         # Win32 `taskbar-island` overlay (TranslucentTB-safe, Z-order, fullscreen hide, drag)
     │       ├── open_paths.rs             # File Association / Single-Instance / drag-drop path routing
     │       └── updater.rs                # `build_https_agent`, GitHub Release semver check, SHA-256 download
-    └── tests/                            # 7 integration test suites
+    └── tests/                            # 8 integration test suites
         ├── audio_core_tests.rs
         ├── library_tests.rs
         ├── milestone1_tests.rs
         ├── milestone2_tests.rs
         ├── milestone3_tests.rs
+        ├── multiformat_tests.rs          # Multi-format deterministic + real `ffmpeg` end-to-end suite
         ├── phase4_stress_tests.rs
         └── resampler_precision_tests.rs  # #[ignore] heavy release precision/throughput suite
 ```
@@ -279,7 +280,7 @@ Tauri Commands (src-tauri/src/commands/*)
 
 ### 4.2 Decoders (`AudioSourceDecoder` trait in `src-tauri/src/audio/decoder/mod.rs`)
 - Factory: `open_decoder()`, `open_decoder_with_config(req, dsd_mode, dsd_pcm)`.
-- `symphonia_dec.rs -> SymphoniaDecoder`: Registers default Symphonia codecs + `symphonia_opus::OpusDecoder`. Enforces CUE `[start_frame, end_frame)` window. Right-shifts MSB-aligned `i32` by `32 - bit_depth` to recover exact original integer sample values for Bit-Perfect bypass.
+- `symphonia_dec.rs -> SymphoniaDecoder`: Uses cached `OnceLock` `Probe` (8 MiB depth) & `CodecRegistry` (default codecs + `symphonia_opus::OpusDecoder`) with empty-hint magic-byte retry for misnamed containers, `normalize_opus_extra_data()` BE→LE fixup for ISO/MP4 `dOps` v0 (`symphonia-format-isomp4 0.6.1`), exact `well_known` `AudioCodecId`/`FormatId` mapping in `detect_codec()`, `media_info()` duration fallback for MKV/WebM, `TimeBase`-aware seeking, `ResetRequired` decoder rebuilds, consecutive decode-error cap (32), and `probe_symphonia_metadata()` fallback for containers `lofty` cannot read. Enforces CUE `[start_frame, end_frame)` window. Right-shifts MSB-aligned `i32` by `32 - bit_depth` to recover exact original integer sample values for Bit-Perfect bypass.
 - `dsd/mod.rs -> DsdDecoder`: Pure-Rust `.dsf` (LSB-first planar blocks, reversed to MSB-first) and `.dff` (DSDIFF MSB-first interleaved). Supports `DsdMode::{DoP, NativeDsd, Pcm}`.
 - `dsd/decimator.rs -> MultiStageDsdDecimator`: 3-stage cascaded `f64` decimator — Stage 1: 8× Byte-LUT polyphase FIR (64-tap Kaiser β=10.5); Stage 2: cascaded 31-tap Blackman-Harris half-band 2× decimators; Stage 3: 127-tap Kaiser final LPF (`24 / 30 / 50 kHz`) + `+0 / +6 dB` SACD gain.
 - `wavpack_dec.rs -> WavPackDecoder`: Lossless PCM via `wavicle::decode_stream` + pure-Rust `wvpk` / `ID_DSD_BLOCK` parser supporting **mode 0 (uncompressed)** WavPack 5 DSD.
@@ -289,8 +290,8 @@ Tauri Commands (src-tauri/src/commands/*)
 - `cue.rs -> parse_cue_file()`, `parse_cue_str()`: Parses `.cue` virtual tracks into frame ranges.
 
 ### 4.3 DSP Pipeline (`src-tauri/src/audio/dsp/mod.rs -> DspPipeline`, `DspLiveHandles`)
-- `bypass.rs -> should_bypass_dsp()`: Forces bypass for DoP/Native DSD; otherwise bypasses only when output ≠ Shared, source rate == target rate, software volume not attenuating, and either `hard_bypass == true` or every DSP stage is idle.
-- Execution order when active: `headroom_db` (`-6..=0 dB` ISP guard; smart-defaults to `-3 dB` when enabling EQ/upsampling/convolution from `0 dB`) → `replaygain.rs -> compute_replaygain_linear()` (peak-safe) → `eq.rs -> ParametricEq` (10-band `f64` biquad + `parse_autoeq_txt`/`export_autoeq_txt`) → `convolution.rs -> PartitionedConvolver` (overlap-save FFT `f64`, mono/stereo/true-stereo 4ch, auto-resamples IR) → `crossfeed.rs -> Bs2bCrossfeed` (Off/Default/ChuMoy/JanMeier/Custom; **see §8.2**) → `resampler.rs -> VesperResampler` → `dsd_modulator.rs -> SigmaDeltaModulator` (Order 5/7 CRFB loop targeting DSD64/128/256) → de-zippered 64-bit float volume + peak/clip telemetry → `dither.rs -> TpdfDither` + integer/float wire packing.
+- `bypass.rs -> should_bypass_dsp()`: Forces bypass for DoP/Native DSD; otherwise bypasses only when output ≠ Shared, `source_channels == wire_channels`, source rate == target rate, software volume not attenuating, and either `hard_bypass == true` or every DSP stage is idle.
+- Execution order when active: `remix_channels_f64()` (mono→stereo, stereo→5.1/7.1, 3–8ch→stereo BS.775 downmix) → `headroom_db` (`-6..=0 dB` ISP guard; smart-defaults to `-3 dB` when enabling EQ/upsampling/convolution from `0 dB`) → `replaygain.rs -> compute_replaygain_linear()` (peak-safe) → `eq.rs -> ParametricEq` (10-band `f64` biquad + `parse_autoeq_txt`/`export_autoeq_txt`) → `convolution.rs -> PartitionedConvolver` (overlap-save FFT `f64`, mono/stereo/true-stereo 4ch, auto-resamples IR) → `crossfeed.rs -> Bs2bCrossfeed` (Off/Default/ChuMoy/JanMeier/Custom; **see §8.2**) → `resampler.rs -> VesperResampler` → `dsd_modulator.rs -> SigmaDeltaModulator` (Order 5/7 CRFB loop targeting DSD64/128/256) → de-zippered 64-bit float volume + peak/clip telemetry → `dither.rs -> TpdfDither` + integer/float wire packing.
 - `resampler.rs -> VesperResampler`:
   - `resolve_target_sample_rate(source_rate, mode, dac_rates)` clamps to DAC capabilities and returns optional warning toast text.
   - `LinearFftBackend`: `rubato::Fft<f64>` (`BlackmanHarris2` Steep / `Hann2` Gentle, `RESAMPLER_CHUNK_FRAMES = 1024`), explicit `output_delay()` trimming, exact-length zero-padded `flush()`.
@@ -308,10 +309,10 @@ Tauri Commands (src-tauri/src/commands/*)
   - `get_albums()` uses an internal `DisjointSet` (Union-Find) consolidating multi-artist albums (e.g., `Wren Evans` + `Wren Evans; itsnk` on album `NỔ`).
   - `get_album_tracks()` performs Rust Unicode `.trim().to_lowercase()` matching (**see §8.6**).
   - Supports Focus Filters (`query_tracks_focus`), Smart Playlists (JSON rules), Play History (`record_play_history`, `get_listening_stats`), Multi-version Editions (`get_album_editions`).
-- `library/scanner.rs`: `scan_folders()`, `inspect_audio_file()`, `canonical_album_key()`, `compute_edition_label()`, `find_folder_cover()`, `cache_cover_file()`. Detects sibling `.pdf` booklets and `.cue` / SACD `.iso` virtual tracks.
+- `library/scanner.rs`: `scan_folders()`, `inspect_audio_file()`, `canonical_album_key()`, `compute_edition_label()`, `find_folder_cover()`, `cache_cover_file()`. Uses content-sniffed `lofty::probe::Probe::guess_file_type()`, forces Opus `48 kHz` playback rate, and falls back to `open_decoder()` + `probe_symphonia_metadata()` for `.webm`/`.mka`/`.mp4`/`.m4a`/`.m4b`/`.ogg`/`.oga`/`.opus`/`.aac`/`.alac`/`.caf` or missing duration/sample rate. Detects sibling `.pdf` booklets and `.cue` / SACD `.iso` virtual tracks.
 - `library/analysis_worker.rs`: `compute_loudness_and_dr_pcm()`, `analyze_track_loudness_and_dr()` (EBU R128 integrated LUFS, `-18 - LUFS` ReplayGain 2.0, precision True Peak dBTP, TT DR 3-second top-20% RMS vs 2nd-highest peak), `spawn_analysis_worker()`.
 - `library/lyrics.rs`: `load_lyrics_for_track()` (checks sibling `<stem>.lrc`, falls back to embedded `ItemKey::Lyrics`), `parse_lrc()` (supports `[offset:+/-ms]`, multi-timestamps, Enhanced LRC `<mm:ss.xx>word`).
-- `library/tag_editor.rs`: `write_track_tags()` writes metadata + front cover via `lofty 0.26` and caches new cover in `covers_dir`. Refuses virtual `.cue` / `.iso` tracks.
+- `library/tag_editor.rs`: `write_track_tags()` writes metadata + front cover via content-sniffed `lofty 0.26` and caches new cover in `covers_dir`. Refuses virtual `.cue` / `.iso` tracks.
 - `library/m3u.rs`: `import_m3u8()` / `export_m3u8()` (UTF-8, preserves Vietnamese filenames).
 - `platform/smtc.rs -> SmtcController`: WinRT `SystemMediaTransportControls` interop (`ISystemMediaTransportControlsInterop`) binding metadata/thumbnail/timeline and media keys (`Play`, `Pause`, `Stop`, `Next`, `Previous`).
 - `platform/open_paths.rs`: `SUPPORTED_OPEN_EXTENSIONS`, `is_supported_audio_path()`, `partition_external_paths()`, `handle_external_paths()`.

@@ -11,6 +11,8 @@ pub fn should_bypass_dsp(
     actual_output_mode: OutputMode,
     source_sample_rate: u32,
     target_sample_rate: u32,
+    source_channels: u16,
+    wire_channels: u16,
     is_dsd_stream: bool,
 ) -> bool {
     // DoP v1.1 and raw Native DSD streams cannot undergo PCM math without destroying the bitstream.
@@ -19,6 +21,10 @@ pub fn should_bypass_dsp(
     }
 
     if actual_output_mode == OutputMode::WasapiShared {
+        return false;
+    }
+
+    if source_channels != wire_channels {
         return false;
     }
 

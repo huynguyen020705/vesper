@@ -5,22 +5,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::picture::PictureType;
-use lofty::probe::read_from_path;
+use lofty::probe::{read_from_path, Probe};
 use lofty::tag::{Accessor, ItemKey};
 use walkdir::WalkDir;
 
 use crate::audio::decoder::cue::parse_cue_file;
 use crate::audio::decoder::open_decoder;
 use crate::audio::decoder::sacd::parse_sacd_iso_tracks;
-use crate::audio::types::{DsdMode, TrackRequest};
+use crate::audio::decoder::symphonia_dec::probe_symphonia_metadata;
+use crate::audio::types::{CodecKind, DsdMode, TrackRequest};
 use crate::library::db::{LibraryDb, NewTrack};
 use crate::library::{LibraryError, ScanProgress};
 
 const AUDIO_EXTENSIONS: &[&str] = &[
-    "flac", "wav", "wave", "alac", "m4a", "aif", "aiff", "mp3", "ogg", "oga", "opus", "dsf",
-    "dff", "wv", "aac",
+    "flac", "wav", "wave", "alac", "m4a", "m4b", "mp4", "aif", "aiff", "aifc", "mp3", "mp2",
+    "mp1", "ogg", "oga", "opus", "webm", "mka", "caf", "aac", "dsf", "dff", "wv",
 ];
 
 /// Scans all given folders, parses tags, caches embedded cover art, expands `.cue` sheets,
@@ -206,7 +207,7 @@ pub fn scan_folders(
     Ok(db.track_count()? as usize)
 }
 
-pub(crate) fn inspect_audio_file(
+pub fn inspect_audio_file(
     path: &Path,
     covers_dir: &Path,
     folder_cover: Option<&str>,
@@ -285,17 +286,35 @@ pub(crate) fn inspect_audio_file(
         }
     }
 
-    // Read rich tags + embedded art + audio properties via `lofty`.
-    if let Ok(tagged) = read_from_path(path) {
+    // Read rich tags + embedded art + audio properties via content-sniffed `lofty`.
+    let lofty_result = read_lofty_sniffed(path);
+    let lofty_ok = lofty_result.is_ok();
+    let mut is_opus_file = ext == "OPUS";
+
+    if let Ok(tagged) = lofty_result {
+        if tagged.file_type() == FileType::Opus {
+            is_opus_file = true;
+            track.codec = "OPUS".to_owned();
+        }
         let props = tagged.properties();
         if ext != "DSF" && ext != "DFF" {
-            if let Some(sr) = props.sample_rate() {
+            if is_opus_file {
+                // RFC 7845 §5.1: `OpusProperties::input_sample_rate` may be 0 or original
+                // recording rate; Opus always decodes at 48 kHz.
+                track.sample_rate = 48_000;
+            } else if let Some(sr) = props.sample_rate()
+                && sr > 0
+            {
                 track.sample_rate = sr;
             }
-            if let Some(bd) = props.bit_depth() {
+            if let Some(bd) = props.bit_depth()
+                && bd > 0
+            {
                 track.bit_depth = bd as u16;
             }
-            if let Some(ch) = props.channels() {
+            if let Some(ch) = props.channels()
+                && ch > 0
+            {
                 track.channels = ch as u16;
             }
             track.bitrate_kbps = props.audio_bitrate();
@@ -361,6 +380,100 @@ pub(crate) fn inspect_audio_file(
                 track.cover_path = Some(saved);
             }
         }
+    }
+
+    // Fall back to our native Symphonia decoder whenever `lofty` failed, left missing duration /
+    // sample rate, or for multi-codec containers (WebM, MKA, MP4/M4A, Ogg/Opus, AAC, ALAC, CAF)
+    // where container extension alone cannot identify the codec or true playback sample rate.
+    let needs_decoder_probe = ext != "DSF"
+        && ext != "DFF"
+        && (!lofty_ok
+            || track.duration_ms == 0
+            || track.sample_rate == 0
+            || matches!(
+                ext.as_str(),
+                "WEBM"
+                    | "MKA"
+                    | "MP4"
+                    | "M4A"
+                    | "M4B"
+                    | "OGG"
+                    | "OGA"
+                    | "OPUS"
+                    | "AAC"
+                    | "ALAC"
+                    | "CAF"
+            ));
+
+    if needs_decoder_probe {
+        if let Ok(dec) = open_decoder(&TrackRequest::from_path(path), DsdMode::Pcm) {
+            let fmt = dec.format();
+            if fmt.codec != CodecKind::Unknown {
+                track.codec = fmt.codec.badge_label().to_owned();
+                if fmt.codec == CodecKind::Opus {
+                    is_opus_file = true;
+                }
+            }
+            if fmt.sample_rate > 0 {
+                track.sample_rate = fmt.sample_rate;
+            }
+            if fmt.bit_depth > 0 && (!lofty_ok || is_opus_file || track.bit_depth == 0) {
+                track.bit_depth = fmt.bit_depth;
+            }
+            if fmt.channels > 0 {
+                track.channels = fmt.channels;
+            }
+            if track.bitrate_kbps.is_none() || track.bitrate_kbps == Some(0) {
+                track.bitrate_kbps = fmt.bitrate_kbps;
+            }
+            if track.duration_ms == 0
+                && let Some(frames) = fmt.total_frames
+                && fmt.sample_rate > 0
+            {
+                track.duration_ms = (frames * 1000) / fmt.sample_rate as u64;
+            }
+        }
+
+        if !lofty_ok
+            && let Some(meta) = probe_symphonia_metadata(path)
+        {
+            if let Some(t) = meta.title {
+                track.title = t;
+            }
+            if let Some(a) = meta.artist {
+                track.artist = a.clone();
+                if meta.album_artist.is_none() {
+                    track.album_artist = a;
+                }
+            }
+            if let Some(aa) = meta.album_artist {
+                track.album_artist = aa;
+            }
+            if let Some(al) = meta.album {
+                track.album = al;
+            }
+            if meta.track_number.is_some() {
+                track.track_number = meta.track_number;
+            }
+            if meta.disc_number.is_some() {
+                track.disc_number = meta.disc_number;
+            }
+            if meta.year.is_some() {
+                track.year = meta.year;
+            }
+            if meta.genre.is_some() {
+                track.genre = meta.genre;
+            }
+            if let Some(bytes) = meta.cover_bytes
+                && let Some(saved) = cache_cover_art(&bytes, covers_dir)
+            {
+                track.cover_path = Some(saved);
+            }
+        }
+    }
+
+    if is_opus_file && track.sample_rate == 0 {
+        track.sample_rate = 48_000;
     }
 
     track.canonical_album_key = Some(canonical_album_key(&track.album_artist, &track.album));
@@ -526,6 +639,13 @@ pub(crate) fn find_folder_cover(dir: &Path, covers_dir: &Path) -> Option<String>
         }
     }
     None
+}
+
+fn read_lofty_sniffed(path: &Path) -> Result<lofty::file::TaggedFile, lofty::error::FileParseError> {
+    Probe::open(path)
+        .and_then(|p| Ok(p.guess_file_type()?))
+        .and_then(Probe::read)
+        .or_else(|_| read_from_path(path))
 }
 
 fn parse_db_tag(raw: &str) -> Option<f64> {

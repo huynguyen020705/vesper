@@ -388,7 +388,7 @@ export function MainView() {
               setFocus((f) => ({ ...f, minDr: f.minDr === 12 ? null : 12 }))
             }
           />
-          {["FLAC", "WAV", "WV", "ALAC"].map((codec) => {
+          {["FLAC", "WAV", "WV", "ALAC", "OPUS", "MP3", "AAC", "OGG"].map((codec) => {
             const on = focus.codecs.includes(codec);
             return (
               <FilterChip
