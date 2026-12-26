@@ -4,6 +4,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   Activity,
   BarChart3,
+  Disc3,
   FolderOpen,
   Heart,
   ListEnd,
@@ -17,7 +18,12 @@ import {
 import { toast } from "sonner";
 import { getSavedScroll, saveScroll } from "@/lib/scrollMemory";
 import { api } from "@/lib/tauri";
-import { formatDurationMs, formatTrackBadge, isHiRes } from "@/lib/format";
+import {
+  formatDurationMs,
+  formatTrackBadge,
+  isHiRes,
+  resolveTrackDiscNumber,
+} from "@/lib/format";
 import type { TrackRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useLibraryStore } from "@/stores/useLibraryStore";
@@ -41,9 +47,26 @@ interface TrackListVirtualProps {
   enableAlphabetRail?: boolean;
   alphabetKey?: (track: TrackRecord) => string;
   scrollKey?: string;
+  groupByDisc?: boolean;
 }
 
+type VirtualRowItem =
+  | {
+      kind: "disc-header";
+      discNumber: number;
+      trackCount: number;
+      totalDurationMs: number;
+      firstTrackIndex: number;
+      discTracks: TrackRecord[];
+    }
+  | {
+      kind: "track";
+      track: TrackRecord;
+      trackIndex: number;
+    };
+
 const ROW_HEIGHT = 44;
+const DISC_HEADER_HEIGHT = 40;
 
 export const TrackListVirtual = memo(function TrackListVirtual({
   tracks,
@@ -52,6 +75,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
   enableAlphabetRail = false,
   alphabetKey,
   scrollKey,
+  groupByDisc = false,
 }: TrackListVirtualProps) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const currentTrackId = usePlayerStore((s) => s.currentTrack?.id ?? null);
@@ -68,12 +92,62 @@ export const TrackListVirtual = memo(function TrackListVirtual({
   const openTagEditor = useUiStore((s) => s.openTagEditor);
   const refreshAll = useLibraryStore((s) => s.refreshAll);
 
+  const rows = useMemo<VirtualRowItem[]>(() => {
+    if (!groupByDisc || tracks.length === 0) {
+      return tracks.map((track, trackIndex) => ({ kind: "track", track, trackIndex }));
+    }
+    const discNumbers = tracks.map(resolveTrackDiscNumber);
+    const distinctCount = new Set(discNumbers).size;
+    if (distinctCount < 2) {
+      return tracks.map((track, trackIndex) => ({ kind: "track", track, trackIndex }));
+    }
+
+    const out: VirtualRowItem[] = [];
+    let i = 0;
+    while (i < tracks.length) {
+      const discNumber = discNumbers[i];
+      let j = i;
+      let totalDurationMs = 0;
+      const discTracks: TrackRecord[] = [];
+      while (j < tracks.length && discNumbers[j] === discNumber) {
+        totalDurationMs += tracks[j].durationMs;
+        discTracks.push(tracks[j]);
+        j += 1;
+      }
+      out.push({
+        kind: "disc-header",
+        discNumber,
+        trackCount: discTracks.length,
+        totalDurationMs,
+        firstTrackIndex: i,
+        discTracks,
+      });
+      for (let k = i; k < j; k++) {
+        out.push({ kind: "track", track: tracks[k], trackIndex: k });
+      }
+      i = j;
+    }
+    return out;
+  }, [tracks, groupByDisc]);
+
   const virtualizer = useVirtualizer({
-    count: tracks.length,
+    count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => ROW_HEIGHT,
+    estimateSize: (index) =>
+      rows[index]?.kind === "disc-header" ? DISC_HEADER_HEIGHT : ROW_HEIGHT,
+    getItemKey: (index) => {
+      const item = rows[index];
+      if (!item) return index;
+      return item.kind === "disc-header"
+        ? `disc-${item.discNumber}-${item.firstTrackIndex}`
+        : `track-${item.track.id}-${item.trackIndex}`;
+    },
     overscan: 14,
   });
+
+  useLayoutEffect(() => {
+    virtualizer.measure();
+  }, [rows, virtualizer]);
 
   useLayoutEffect(() => {
     if (!scrollKey || !parentRef.current) return;
@@ -82,7 +156,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
     if (top > 0) {
       virtualizer.scrollToOffset(top);
     }
-  }, [scrollKey, tracks.length, virtualizer]);
+  }, [scrollKey, rows.length, virtualizer]);
 
   const { visible: railVisible, triggerScroll, setHovering } =
     useScrollRailVisibility();
@@ -92,23 +166,30 @@ export const TrackListVirtual = memo(function TrackListVirtual({
     const set = new Set<string>();
     if (!enableAlphabetRail) return { letterMap: map, availableLetters: set };
     const getKey = alphabetKey ?? ((t: TrackRecord) => t.title);
-    for (let i = 0; i < tracks.length; i++) {
-      const letter = getIndexLetter(getKey(tracks[i]));
+    for (let i = 0; i < rows.length; i++) {
+      const item = rows[i];
+      if (item.kind !== "track") continue;
+      const letter = getIndexLetter(getKey(item.track));
       if (!map.has(letter)) {
         map.set(letter, i);
         set.add(letter);
       }
     }
     return { letterMap: map, availableLetters: set };
-  }, [tracks, enableAlphabetRail, alphabetKey]);
+  }, [rows, enableAlphabetRail, alphabetKey]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const activeLetter = useMemo(() => {
     if (!enableAlphabetRail || virtualItems.length === 0) return null;
     const getKey = alphabetKey ?? ((t: TrackRecord) => t.title);
-    const firstTrack = tracks[virtualItems[0].index];
-    return firstTrack ? getIndexLetter(getKey(firstTrack)) : null;
-  }, [enableAlphabetRail, virtualItems, tracks, alphabetKey]);
+    for (const vRow of virtualItems) {
+      const item = rows[vRow.index];
+      if (item?.kind === "track") {
+        return getIndexLetter(getKey(item.track));
+      }
+    }
+    return null;
+  }, [enableAlphabetRail, virtualItems, rows, alphabetKey]);
 
   const handleSelectLetter = useCallback(
     (letter: string) => {
@@ -161,13 +242,55 @@ export const TrackListVirtual = memo(function TrackListVirtual({
             }}
           >
             {virtualItems.map((vRow) => {
-            const track = tracks[vRow.index];
+            const item = rows[vRow.index];
+            if (!item) return null;
+
+            if (item.kind === "disc-header") {
+              return (
+                <div
+                  key={vRow.key}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    height: `${vRow.size}px`,
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  className={cn(
+                    "flex items-center justify-between border-b border-white/[0.06] bg-[#111317]/85 px-4 select-none",
+                    vRow.index > 0 && "border-t border-white/[0.06]",
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Disc3 className="h-3.5 w-3.5 shrink-0 text-[#818CF8]" strokeWidth={1.5} />
+                    <span className="text-[12px] font-semibold tracking-[0.04em] text-[#F3F4F6]">
+                      CD {item.discNumber}
+                    </span>
+                    <span className="truncate text-[11px] tabular-mono text-[#8A8F98]">
+                      {item.trackCount} {item.trackCount === 1 ? "track" : "tracks"} ·{" "}
+                      {formatDurationMs(item.totalDurationMs)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void playTracks(item.discTracks, 0)}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-[#8A8F98] transition-colors hover:bg-white/[0.06] hover:text-[#F3F4F6]"
+                  >
+                    <Play className="h-3 w-3 fill-current" strokeWidth={1.5} />
+                    <span>Play CD {item.discNumber}</span>
+                  </button>
+                </div>
+              );
+            }
+
+            const { track, trackIndex } = item;
             const isActive = currentTrackId === track.id;
             const isPlaying = isActive && playbackState === "Playing";
             const hiRes = isHiRes(track.bitDepth, track.sampleRate);
 
             return (
-              <ContextMenu key={`${track.id}-${vRow.index}`}>
+              <ContextMenu key={vRow.key}>
                 <ContextMenuTrigger asChild>
                   <div
                     role="row"
@@ -179,7 +302,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                       height: `${vRow.size}px`,
                       transform: `translateY(${vRow.start}px)`,
                     }}
-                    onDoubleClick={() => void playTracks(tracks, vRow.index)}
+                    onDoubleClick={() => void playTracks(tracks, trackIndex)}
                     className={cn(
                       "group grid grid-cols-[44px_minmax(180px,2fr)_minmax(120px,1.2fr)_minmax(120px,1.2fr)_150px_36px_58px] items-center gap-3 border-b border-white/[0.04] px-4 text-[13px] transition-colors cursor-default select-none",
                       isActive
@@ -193,7 +316,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                         if (isActive) {
                           void togglePlay();
                         } else {
-                          void playTracks(tracks, vRow.index);
+                          void playTracks(tracks, trackIndex);
                         }
                       }}
                       className="flex h-7 w-7 items-center justify-center justify-self-center rounded-md text-[#8A8F98] hover:text-[#F3F4F6]"
@@ -206,7 +329,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                       ) : (
                         <>
                           <span className="group-hover:hidden text-[11.5px] tabular-mono">
-                            {showTrackNumber ? (track.trackNumber ?? vRow.index + 1) : ""}
+                            {showTrackNumber ? (track.trackNumber ?? trackIndex + 1) : ""}
                           </span>
                           <Play
                             className="hidden group-hover:block h-3.5 w-3.5 fill-current"
@@ -278,7 +401,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                 </ContextMenuTrigger>
 
                 <ContextMenuContent>
-                  <ContextMenuItem onSelect={() => void playTracks(tracks, vRow.index)}>
+                  <ContextMenuItem onSelect={() => void playTracks(tracks, trackIndex)}>
                     <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
                     <span>Play Now</span>
                   </ContextMenuItem>

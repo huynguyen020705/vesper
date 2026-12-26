@@ -371,7 +371,7 @@ pub fn inspect_audio_file(
                 }
             }
             track.track_number = tag.track();
-            track.disc_number = tag.disk();
+            track.disc_number = tag.disk().filter(|&d| d > 0);
             track.year = tag.date().map(|d| d.year as u32);
             track.genre = tag.genre().map(|g| g.into_owned());
 
@@ -472,7 +472,7 @@ pub fn inspect_audio_file(
                 track.track_number = meta.track_number;
             }
             if meta.disc_number.is_some() {
-                track.disc_number = meta.disc_number;
+                track.disc_number = meta.disc_number.filter(|&d| d > 0);
             }
             if meta.year.is_some() {
                 track.year = meta.year;
@@ -486,6 +486,10 @@ pub fn inspect_audio_file(
                 track.cover_path = Some(saved);
             }
         }
+    }
+
+    if track.disc_number.is_none_or(|d| d == 0) {
+        track.disc_number = infer_disc_number_from_path(path);
     }
 
     if is_opus_file && track.sample_rate == 0 {
@@ -670,6 +674,27 @@ fn parse_db_tag(raw: &str) -> Option<f64> {
         .and_then(|s| s.parse::<f64>().ok())
 }
 
+/// Parses an immediate disc subfolder name such as `CD 1`, `CD2`, `Disc 02`, `disk_3`, or `cd-1`.
+pub(crate) fn parse_disc_folder_name(name: &str) -> Option<u32> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("disc")
+        .or_else(|| lower.strip_prefix("disk"))
+        .or_else(|| lower.strip_prefix("cd"))?;
+    let digits = rest.trim_start_matches([' ', '.', '_', '-']);
+    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = digits.parse::<u32>().ok()?;
+    (1..=99).contains(&num).then_some(num)
+}
+
+/// Infers a 1-based disc number from the track's immediate parent directory name.
+pub(crate) fn infer_disc_number_from_path(path: &Path) -> Option<u32> {
+    path.parent()?.file_name()?.to_str().and_then(parse_disc_folder_name)
+}
+
 fn fnv1a_64(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in data {
@@ -677,4 +702,35 @@ fn fnv1a_64(data: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_disc_folder_name_and_path_inference() {
+        assert_eq!(parse_disc_folder_name("CD 1"), Some(1));
+        assert_eq!(parse_disc_folder_name("CD2"), Some(2));
+        assert_eq!(parse_disc_folder_name("Disc 02"), Some(2));
+        assert_eq!(parse_disc_folder_name("disk_3"), Some(3));
+        assert_eq!(parse_disc_folder_name("cd-12"), Some(12));
+        assert_eq!(parse_disc_folder_name("  DISC.01  "), Some(1));
+
+        assert_eq!(parse_disc_folder_name("ACDC"), None);
+        assert_eq!(parse_disc_folder_name("2025"), None);
+        assert_eq!(parse_disc_folder_name("CD 0"), None);
+        assert_eq!(parse_disc_folder_name("CD 100"), None);
+        assert_eq!(parse_disc_folder_name("CD1 Bonus"), None);
+        assert_eq!(parse_disc_folder_name("Bonus Disc"), None);
+
+        assert_eq!(
+            infer_disc_number_from_path(Path::new(r"D:\MusicFLAC\Artist\Album\CD 2\01.flac")),
+            Some(2)
+        );
+        assert_eq!(
+            infer_disc_number_from_path(Path::new(r"D:\MusicFLAC\Artist\Album\01.flac")),
+            None
+        );
+    }
 }

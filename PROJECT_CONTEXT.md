@@ -1,6 +1,6 @@
 # Vesper — Project Context
 
-> AI-optimized architectural reference for **Vesper `v0.4.13`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
+> AI-optimized architectural reference for **Vesper `v0.4.14`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
 
 ---
 
@@ -45,7 +45,7 @@ d:\Vesper\
 ├── .github/workflows/ci.yml              # Windows CI: npm build, clippy, cargo test, release ignored resampler suite
 ├── components.json                       # shadcn/ui (new-york, zinc base, CSS vars, @/ aliases)
 ├── index.html                            # SPA HTML shell mounting #root
-├── package.json                          # Frontend deps & scripts (v0.4.13)
+├── package.json                          # Frontend deps & scripts (v0.4.14)
 ├── tsconfig.json                         # TS strict config (noUnusedLocals, noUnusedParameters, @/* -> ./src/*)
 ├── vite.config.ts                        # Vite 7 + React + Tailwind v4, port 1420, optional TAURI_DEV_HOST
 ├── docs/
@@ -108,7 +108,7 @@ d:\Vesper\
 │       └── ui/                           # 10 shadcn/ui primitives (badge, button, context-menu, scroll-area, select, separator, slider, switch, tabs, tooltip)
 └── src-tauri/
     ├── build.rs                          # `tauri_build::build()`
-    ├── Cargo.toml                        # Rust manifest (v0.4.13, edition 2024, MSRV 1.89)
+    ├── Cargo.toml                        # Rust manifest (v0.4.14, edition 2024, MSRV 1.89)
     ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 15 file associations, icons
     ├── capabilities/
     │   ├── default.json                  # Tauri v2 ACL capabilities (`main`)
@@ -306,10 +306,10 @@ Tauri Commands (src-tauri/src/commands/*)
 
 ### 4.5 Library, Metadata & Platform
 - `library/db.rs -> LibraryDb`: SQLite WAL database (`PRAGMA user_version = 3`).
-  - `get_albums()` uses an internal `DisjointSet` (Union-Find) consolidating multi-artist albums (e.g., `Wren Evans` + `Wren Evans; itsnk` on album `NỔ`).
-  - `get_album_tracks()` performs Rust Unicode `.trim().to_lowercase()` matching (**see §8.6**).
+  - `get_albums()` uses an internal `DisjointSet` (Union-Find) consolidating multi-artist albums (e.g., `Wren Evans` + `Wren Evans; itsnk` on album `NỔ`); `non_root_parent_dir()` steps above `CD 1`/`Disc 02` subfolders so multi-disc folders share one album key.
+  - `get_album_tracks()` performs Rust Unicode `.trim().to_lowercase()` matching (**see §8.6**) and sorts by `(disc_number>0 else 1, track_number else u32::MAX, title)`.
   - Supports Focus Filters (`query_tracks_focus`), Smart Playlists (JSON rules), Play History (`record_play_history`, `get_listening_stats`), Multi-version Editions (`get_album_editions`).
-- `library/scanner.rs`: `scan_folders()`, `inspect_audio_file()`, `is_indexable_audio_path()`, `canonical_album_key()`, `compute_edition_label()`, `find_folder_cover()`, `cache_cover_file()`. Uses content-sniffed `lofty::probe::Probe::guess_file_type()`, forces Opus `48 kHz` playback rate, excludes `.mp4` (animated album covers), guards video-only `.webm` files, and falls back to `open_decoder()` + `probe_symphonia_metadata()` for `.webm`/`.mka`/`.m4a`/`.m4b`/`.ogg`/`.oga`/`.opus`/`.aac`/`.alac`/`.caf` or missing duration/sample rate. Detects sibling `.pdf` booklets and `.cue` / SACD `.iso` virtual tracks.
+- `library/scanner.rs`: `scan_folders()`, `inspect_audio_file()`, `is_indexable_audio_path()`, `parse_disc_folder_name()`, `infer_disc_number_from_path()`, `canonical_album_key()`, `compute_edition_label()`, `find_folder_cover()`, `cache_cover_file()`. Normalizes `disc_number == 0` to `None` and infers missing disc numbers from `CD`/`Disc`/`Disk` parent folders. Uses content-sniffed `lofty::probe::Probe::guess_file_type()`, forces Opus `48 kHz` playback rate, excludes `.mp4` (animated album covers), guards video-only `.webm` files, and falls back to `open_decoder()` + `probe_symphonia_metadata()` for `.webm`/`.mka`/`.m4a`/`.m4b`/`.ogg`/`.oga`/`.opus`/`.aac`/`.alac`/`.caf` or missing duration/sample rate. Detects sibling `.pdf` booklets and `.cue` / SACD `.iso` virtual tracks.
 - `library/analysis_worker.rs`: `compute_loudness_and_dr_pcm()`, `analyze_track_loudness_and_dr()` (EBU R128 integrated LUFS, `-18 - LUFS` ReplayGain 2.0, precision True Peak dBTP, TT DR 3-second top-20% RMS vs 2nd-highest peak), `spawn_analysis_worker()`.
 - `library/lyrics.rs`: `load_lyrics_for_track()` (checks sibling `<stem>.lrc`, falls back to embedded `ItemKey::Lyrics`), `parse_lrc()` (supports `[offset:+/-ms]`, multi-timestamps, Enhanced LRC `<mm:ss.xx>word`).
 - `library/tag_editor.rs`: `write_track_tags()` writes metadata + front cover via content-sniffed `lofty 0.26` and caches new cover in `covers_dir`. Refuses virtual `.cue` / `.iso` tracks.

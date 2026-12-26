@@ -15,7 +15,12 @@ import {
 import { toast } from "sonner";
 import { clearSavedScroll, getSavedScroll, saveScroll } from "@/lib/scrollMemory";
 import { api, coverUrl } from "@/lib/tauri";
-import { formatDurationMs, formatKhzShort, isHiRes } from "@/lib/format";
+import {
+  formatDurationMs,
+  formatKhzShort,
+  isHiRes,
+  resolveTrackDiscNumber,
+} from "@/lib/format";
 import type {
   AlbumSummary,
   FocusFilter,
@@ -97,6 +102,7 @@ export function MainView() {
 
   const [detailTracks, setDetailTracks] = useState<TrackRecord[]>([]);
   const [editions, setEditions] = useState<AlbumSummary[]>([]);
+  const [selectedDisc, setSelectedDisc] = useState<number | null>(null);
   const [showFocusBar, setShowFocusBar] = useState(false);
   const [focus, setFocus] = useState<FocusFilter>(EMPTY_FOCUS);
   const [focusedTracks, setFocusedTracks] = useState<TrackRecord[] | null>(null);
@@ -113,6 +119,10 @@ export function MainView() {
           a.albumArtist === selectedAlbum.albumArtist,
       )
     : null;
+
+  useEffect(() => {
+    setSelectedDisc(null);
+  }, [selectedAlbum]);
 
   useEffect(() => {
     if (selectedAlbum) {
@@ -201,6 +211,30 @@ export function MainView() {
   }, [activeNav, favorites, focusedTracks, tracks, searchQuery, trackSort]);
 
   const alphabetKeyFn = useCallback((t: TrackRecord) => t[trackSort], [trackSort]);
+
+  const discGroups = useMemo(() => {
+    if (!selectedAlbum || detailTracks.length === 0) return [];
+    const byDisc = new Map<number, { tracks: TrackRecord[]; totalDurationMs: number }>();
+    for (const track of detailTracks) {
+      const disc = resolveTrackDiscNumber(track);
+      const entry = byDisc.get(disc) ?? { tracks: [], totalDurationMs: 0 };
+      entry.tracks.push(track);
+      entry.totalDurationMs += track.durationMs;
+      byDisc.set(disc, entry);
+    }
+    return Array.from(byDisc.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([discNumber, info]) => ({
+        discNumber,
+        tracks: info.tracks,
+        totalDurationMs: info.totalDurationMs,
+      }));
+  }, [selectedAlbum, detailTracks]);
+
+  const visibleAlbumTracks = useMemo(() => {
+    if (selectedDisc === null) return detailTracks;
+    return discGroups.find((g) => g.discNumber === selectedDisc)?.tracks ?? detailTracks;
+  }, [selectedDisc, discGroups, detailTracks]);
 
   const artistTracks = useMemo(() => {
     if (!selectedArtist) return [];
@@ -474,10 +508,50 @@ export function MainView() {
               <p className="text-[13px] text-[#8A8F98]">
                 {selectedAlbum.albumArtist}
                 {albumMeta?.year ? ` · ${albumMeta.year}` : ""}
+                {discGroups.length > 1 ? ` · ${discGroups.length} CDs` : ""}
                 {albumMeta
                   ? ` · ${albumMeta.trackCount} tracks · ${formatDurationMs(albumMeta.totalDurationMs)}`
                   : ""}
               </p>
+
+              {/* Multi-Disc CD Switcher */}
+              {discGroups.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDisc(null)}
+                    className={cn(
+                      "rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      selectedDisc === null
+                        ? "border-[#818CF8]/60 bg-[#818CF8]/15 text-[#C7D2FE]"
+                        : "border-white/[0.08] bg-white/[0.03] text-[#8A8F98] hover:text-[#F3F4F6]",
+                    )}
+                  >
+                    All ({discGroups.length} CDs)
+                  </button>
+                  {discGroups.map((g) => {
+                    const active = selectedDisc === g.discNumber;
+                    return (
+                      <button
+                        key={g.discNumber}
+                        type="button"
+                        onClick={() => setSelectedDisc(g.discNumber)}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                          active
+                            ? "border-[#818CF8]/60 bg-[#818CF8]/15 text-[#C7D2FE]"
+                            : "border-white/[0.08] bg-white/[0.03] text-[#8A8F98] hover:text-[#F3F4F6]",
+                        )}
+                      >
+                        <span>CD {g.discNumber}</span>
+                        <span className="tabular-mono text-[10px] opacity-75">
+                          {g.tracks.length}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Multi-Version Album Edition Switcher */}
               {editions.length > 1 && (
@@ -512,11 +586,11 @@ export function MainView() {
                 <Button
                   variant="default"
                   size="sm"
-                  onClick={() => void playTracks(detailTracks, 0)}
-                  disabled={detailTracks.length === 0}
+                  onClick={() => void playTracks(visibleAlbumTracks, 0)}
+                  disabled={visibleAlbumTracks.length === 0}
                 >
                   <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.5} />
-                  <span>Play Album</span>
+                  <span>{selectedDisc !== null ? `Play CD ${selectedDisc}` : "Play Album"}</span>
                 </Button>
                 {albumMeta?.bookletPath && (
                   <Button
@@ -549,7 +623,11 @@ export function MainView() {
             </div>
           </div>
           <div className="flex-1 overflow-hidden">
-            <TrackListVirtual tracks={detailTracks} showAlbumColumn={false} />
+            <TrackListVirtual
+              tracks={visibleAlbumTracks}
+              showAlbumColumn={false}
+              groupByDisc={selectedDisc === null}
+            />
           </div>
         </div>
       )}

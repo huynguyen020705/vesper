@@ -1,4 +1,30 @@
-import type { UpsamplingMode } from "./types";
+import type { TrackRecord, UpsamplingMode } from "./types";
+
+const DISC_FOLDER_RE = /^(?:cd|disc|disk)[\s._-]*0*([1-9]\d?)$/i;
+
+/**
+ * Resolves a track's 1-based disc number from metadata, falling back to its
+ * immediate parent folder name (e.g. `CD 1`, `Disc 02`, `disk_3`), and finally `1`.
+ */
+export function resolveTrackDiscNumber(
+  track: Pick<TrackRecord, "discNumber" | "path">,
+): number {
+  if (typeof track.discNumber === "number" && track.discNumber > 0) {
+    return track.discNumber;
+  }
+  const parts = track.path.split(/[/\\]/).filter(Boolean);
+  if (parts.length >= 2) {
+    const parent = parts[parts.length - 2].trim();
+    const match = DISC_FOLDER_RE.exec(parent);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 99) {
+        return parsed;
+      }
+    }
+  }
+  return 1;
+}
 
 export function formatDurationMs(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "0:00";

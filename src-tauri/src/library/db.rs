@@ -359,8 +359,14 @@ impl LibraryDb {
             .collect();
         tracks.sort_by(|a, b| {
             a.disc_number
-                .cmp(&b.disc_number)
-                .then_with(|| a.track_number.cmp(&b.track_number))
+                .filter(|&d| d > 0)
+                .unwrap_or(1)
+                .cmp(&b.disc_number.filter(|&d| d > 0).unwrap_or(1))
+                .then_with(|| {
+                    a.track_number
+                        .unwrap_or(u32::MAX)
+                        .cmp(&b.track_number.unwrap_or(u32::MAX))
+                })
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
         });
         Ok(tracks)
@@ -1406,7 +1412,16 @@ fn normalize_dir_key(path: &str) -> String {
 }
 
 fn non_root_parent_dir(path: &str, watched_roots_lower: &[String]) -> Option<String> {
-    let parent = Path::new(path).parent()?;
+    let mut parent = Path::new(path).parent()?;
+    if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(crate::library::scanner::parse_disc_folder_name)
+        .is_some()
+        && let Some(grandparent) = parent.parent()
+    {
+        parent = grandparent;
+    }
     let norm = normalize_dir_key(&parent.to_string_lossy());
     if norm.is_empty() || watched_roots_lower.iter().any(|r| r == &norm) {
         return None;
@@ -1877,5 +1892,91 @@ mod tests {
             .filter(|a| a.album == "Unknown Album")
             .collect();
         assert_eq!(unk.len(), 2, "Unknown Album tracks by different artists must stay separate");
+    }
+
+    #[test]
+    fn multi_disc_subfolders_merge_into_one_album_and_sort_by_disc() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open memory db");
+        db.add_watched_folder(r"D:\MusicFLAC").expect("add root");
+
+        let mut cd1_t1 = make_track(
+            r"D:\MusicFLAC\Justin Bieber\SWAG II [E]\CD 1\01. SPEED DEMON.flac",
+            "SPEED DEMON",
+            "Justin Bieber",
+            "Justin Bieber",
+            "SWAG II",
+            1,
+            Some(r"C:\Cache\covers\swag_cd1.jpg"),
+        );
+        cd1_t1.disc_number = None; // verify None sorts as disc 1
+
+        let mut cd1_t2 = make_track(
+            r"D:\MusicFLAC\Justin Bieber\SWAG II [E]\CD 1\02. BETTER MAN.flac",
+            "BETTER MAN",
+            "Justin Bieber",
+            "Justin Bieber",
+            "SWAG II",
+            2,
+            Some(r"C:\Cache\covers\swag_cd1.jpg"),
+        );
+        cd1_t2.disc_number = Some(1);
+
+        let mut cd2_t1 = make_track(
+            r"D:\MusicFLAC\Justin Bieber\SWAG II [E]\CD 2\24. ALL I CAN TAKE.flac",
+            "ALL I CAN TAKE",
+            "Justin Bieber",
+            "Justin Bieber",
+            "SWAG II",
+            24,
+            Some(r"C:\Cache\covers\swag_cd2.jpg"),
+        );
+        cd2_t1.disc_number = Some(2);
+
+        let mut cd2_t2 = make_track(
+            r"D:\MusicFLAC\Justin Bieber\SWAG II [E]\CD 2\44. FORGIVENESS.flac",
+            "FORGIVENESS",
+            "Marvin Winans",
+            "Marvin Winans",
+            "SWAG II",
+            44,
+            Some(r"C:\Cache\covers\swag_cd2_alt.jpg"),
+        );
+        cd2_t2.disc_number = Some(2);
+
+        let mut cd2_notrack = make_track(
+            r"D:\MusicFLAC\Justin Bieber\SWAG II [E]\CD 2\bonus.flac",
+            "BONUS TRACK",
+            "Justin Bieber",
+            "Justin Bieber",
+            "SWAG II",
+            1,
+            Some(r"C:\Cache\covers\swag_cd2.jpg"),
+        );
+        cd2_notrack.disc_number = Some(2);
+        cd2_notrack.track_number = None;
+
+        // Insert intentionally out of order.
+        db.upsert_tracks(&[cd2_t2, cd1_t2, cd2_notrack, cd2_t1, cd1_t1])
+            .expect("insert multi-disc tracks");
+
+        let albums = db.get_albums().expect("get albums");
+        assert_eq!(albums.len(), 1, "CD 1 and CD 2 subfolders must merge into one album");
+        assert_eq!(albums[0].album, "SWAG II");
+        assert_eq!(albums[0].track_count, 5);
+
+        let fetched = db
+            .get_album_tracks("SWAG II", &albums[0].album_artist)
+            .expect("get album tracks");
+        let titles: Vec<&str> = fetched.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "SPEED DEMON",
+                "BETTER MAN",
+                "ALL I CAN TAKE",
+                "FORGIVENESS",
+                "BONUS TRACK",
+            ]
+        );
     }
 }
