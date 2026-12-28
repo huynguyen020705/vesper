@@ -86,6 +86,8 @@ export const TrackListVirtual = memo(function TrackListVirtual({
   const seedAutoDjFromTrack = usePlayerStore((s) => s.seedAutoDjFromTrack);
   const togglePlay = usePlayerStore((s) => s.togglePlay);
   const toggleFavorite = useLibraryStore((s) => s.toggleFavorite);
+  const favoriteIds = useLibraryStore((s) => s.favoriteIds);
+  const favoritesLoaded = useLibraryStore((s) => s.favoritesLoaded);
   const playlists = useLibraryStore((s) => s.playlists);
   const addTrackToPlaylist = useLibraryStore((s) => s.addTrackToPlaylist);
   const openSpectrogram = useUiStore((s) => s.openSpectrogram);
@@ -287,6 +289,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
             const { track, trackIndex } = item;
             const isActive = currentTrackId === track.id;
             const isPlaying = isActive && playbackState === "Playing";
+            const isFav = favoritesLoaded ? favoriteIds.has(track.id) : track.isFavorite;
             const hiRes = isHiRes(track.bitDepth, track.sampleRate);
 
             return (
@@ -380,16 +383,17 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                     <button
                       type="button"
                       onClick={() => void toggleFavorite(track.id)}
+                      onDoubleClick={(e) => e.stopPropagation()}
                       className={cn(
                         "flex h-7 w-7 items-center justify-center rounded-md transition-opacity",
-                        track.isFavorite
+                        isFav
                           ? "text-[#818CF8] opacity-100"
                           : "text-[#5B6069] opacity-0 group-hover:opacity-100 hover:text-[#F3F4F6]",
                       )}
                       title="Toggle Favorite"
                     >
                       <Heart
-                        className={cn("h-3.5 w-3.5", track.isFavorite && "fill-current")}
+                        className={cn("h-3.5 w-3.5", isFav && "fill-current")}
                         strokeWidth={1.5}
                       />
                     </button>
@@ -433,7 +437,7 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                   </ContextMenuItem>
                   <ContextMenuItem onSelect={() => void toggleFavorite(track.id)}>
                     <Heart className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    <span>{track.isFavorite ? "Remove Favorite" : "Add to Favorites"}</span>
+                    <span>{isFav ? "Remove Favorite" : "Add to Favorites"}</span>
                   </ContextMenuItem>
                   {playlists.length > 0 && (
                     <>

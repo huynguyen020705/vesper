@@ -229,9 +229,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.14_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.14_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.14_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.15_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.15_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.15_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.
@@ -261,6 +261,10 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.15 — Instant Favorite Sync in Detail Views
+- Fixed favorite heart state failing to update immediately in **Album Detail**, **Folder**, **Playlist**, **Smart Playlist**, and **Focus Filter** views by backing `TrackListVirtual` with a reactive `favoriteIds` set in `useLibraryStore`.
+- Added a double-click propagation guard on the heart button so rapid toggling never triggers unintended track playback.
 
 ### v0.4.14 — Multi-Disc Album CD Grouping
 - Added **`CD 1` / `CD 2` section dividers** (with track counts, disc durations, and per-CD **`Play CD N`** buttons) inside Album Detail for multi-disc albums.

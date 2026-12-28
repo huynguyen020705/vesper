@@ -18,6 +18,8 @@ interface LibraryState {
   artists: ArtistSummary[];
   tracks: TrackRecord[];
   favorites: TrackRecord[];
+  favoriteIds: ReadonlySet<number>;
+  favoritesLoaded: boolean;
   folderTree: FolderNode[];
   playlists: PlaylistSummary[];
   smartPlaylists: SmartPlaylist[];
@@ -45,6 +47,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   artists: [],
   tracks: [],
   favorites: [],
+  favoriteIds: new Set<number>(),
+  favoritesLoaded: false,
   folderTree: [],
   playlists: [],
   smartPlaylists: [],
@@ -82,6 +86,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       artists,
       tracks,
       favorites,
+      favoriteIds: new Set(favorites.map((t) => t.id)),
+      favoritesLoaded: true,
       folderTree,
       playlists,
       smartPlaylists,
@@ -114,7 +120,18 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
         t.id === trackId ? { ...t, isFavorite: fav } : t,
       );
       const favorites = tracks.filter((t) => t.isFavorite);
-      return { tracks, favorites };
+      const favoriteIds = new Set(s.favoriteIds);
+      if (fav) {
+        favoriteIds.add(trackId);
+      } else {
+        favoriteIds.delete(trackId);
+      }
+      return {
+        tracks,
+        favorites,
+        favoriteIds,
+        favoritesLoaded: s.favoritesLoaded || s.tracks.length > 0,
+      };
     });
     return fav;
   },
