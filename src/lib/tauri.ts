@@ -64,8 +64,8 @@ export const api = {
     invoke<void>("seek_track", { positionMs: Math.max(0, Math.round(positionMs)) }),
   nextTrack: () => invoke<void>("next_track"),
   prevTrack: () => invoke<void>("prev_track"),
-  setSharedVolume: (linear: number) =>
-    invoke<void>("set_shared_volume", { linear }),
+  setSharedVolume: (linear: number, persist = true) =>
+    invoke<void>("set_shared_volume", { linear, persist }),
   setShuffle: (shuffle: boolean) => invoke<void>("set_shuffle", { shuffle }),
   setRepeat: (mode: RepeatMode) => invoke<void>("set_repeat", { mode }),
   getAutoDjConfig: () => invoke<AutoDjConfig>("get_auto_dj_config"),
@@ -107,8 +107,8 @@ export const api = {
     invoke<AudioConfig>("set_memory_play", { memoryPlay }),
   setVolumeMode: (mode: VolumeMode) =>
     invoke<AudioConfig>("set_volume_mode", { mode }),
-  setExclusiveVolume: (volumeLinear: number) =>
-    invoke<AudioConfig>("set_exclusive_volume", { volumeLinear }),
+  setExclusiveVolume: (volumeLinear: number, persist = true) =>
+    invoke<AudioConfig>("set_exclusive_volume", { volumeLinear, persist }),
   getClipTelemetry: () => invoke<ClipTelemetry>("get_clip_telemetry"),
   resetClipCounter: () => invoke<ClipTelemetry>("reset_clip_counter"),
   openExternalPaths: (paths: string[]) =>
@@ -156,7 +156,7 @@ export const api = {
   addMusicFolder: (path: string) => invoke<number>("add_music_folder", { path }),
   removeMusicFolder: (path: string) =>
     invoke<void>("remove_music_folder", { path }),
-  rescanLibrary: () => invoke<void>("rescan_library"),
+  rescanLibrary: (force = false) => invoke<void>("rescan_library", { force }),
   getAlbums: () => invoke<AlbumSummary[]>("get_albums"),
   getAlbumTracks: (album: string, albumArtist: string) =>
     invoke<TrackRecord[]>("get_album_tracks", { album, albumArtist }),

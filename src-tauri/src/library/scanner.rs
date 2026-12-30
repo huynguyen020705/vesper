@@ -98,6 +98,7 @@ pub fn scan_folders_with_options(
 
     let mut batch = Vec::<NewTrack>::new();
     let mut cue_referenced = HashSet::<PathBuf>::new();
+    let mut cue_base_cache = HashMap::<PathBuf, NewTrack>::new();
     let total = cue_files.len() + iso_files.len() + audio_files.len();
     let mut scanned = 0usize;
 
@@ -120,7 +121,14 @@ pub fn scan_folders_with_options(
                 continue;
             }
             cue_referenced.insert(ct.audio_file.clone());
-            let base = inspect_audio_file(&ct.audio_file, covers_dir, folder_cover.as_deref());
+            let base = if let Some(cached) = cue_base_cache.get(&ct.audio_file) {
+                cached.clone()
+            } else {
+                let inspected =
+                    inspect_audio_file(&ct.audio_file, covers_dir, folder_cover.as_deref());
+                cue_base_cache.insert(ct.audio_file.clone(), inspected.clone());
+                inspected
+            };
             let req = ct.to_track_request(base.sample_rate);
             let start = req.start_frame.unwrap_or(0);
             let duration_ms = match req.end_frame {
@@ -256,6 +264,7 @@ pub fn scan_folders_with_options(
     }
 
     let _ = db.prune_missing_files();
+    let _ = db.prune_orphan_covers(covers_dir);
     Ok(db.track_count()? as usize)
 }
 

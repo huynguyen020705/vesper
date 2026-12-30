@@ -124,22 +124,30 @@ pub fn run() {
             if startup_args.is_empty()
                 && let Some(ref sess) = persisted.last_session
             {
-                let mut restored_tracks = Vec::with_capacity(sess.track_ids.len());
+                let fetched_tracks = db
+                    .get_tracks_by_ids(&sess.track_ids)
+                    .unwrap_or_default();
+                let by_id: HashMap<i64, crate::library::TrackRecord> =
+                    fetched_tracks.into_iter().map(|t| (t.id, t)).collect();
+                let mut restored_entries = Vec::with_capacity(sess.track_ids.len());
                 let mut mapped_cur: Option<usize> = None;
                 for (i, &id) in sess.track_ids.iter().enumerate() {
-                    if let Ok(Some(t)) = db.get_track_by_id(id) {
+                    if let Some(t) = by_id.get(&id) {
                         if i == sess.current_index {
-                            mapped_cur = Some(restored_tracks.len());
+                            mapped_cur = Some(restored_entries.len());
                         }
-                        restored_tracks.push(t);
+                        restored_entries.push(state::QueueEntry {
+                            track: t.clone(),
+                            origin: sess.origin_at(i),
+                        });
                     }
                 }
-                if !restored_tracks.is_empty() {
-                    let cur = mapped_cur.unwrap_or(0).min(restored_tracks.len() - 1);
-                    let dur = restored_tracks[cur].duration_ms;
+                if !restored_entries.is_empty() {
+                    let cur = mapped_cur.unwrap_or(0).min(restored_entries.len() - 1);
+                    let dur = restored_entries[cur].track.duration_ms;
                     let pos = sess.position_ms.min(dur);
                     let mut q = queue.lock();
-                    q.set_user_queue(restored_tracks, cur);
+                    q.set_entries(restored_entries, cur);
                     q.shuffle = sess.shuffle;
                     q.repeat = sess.repeat;
                     restored_pos_ms = pos;

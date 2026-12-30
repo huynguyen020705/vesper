@@ -138,13 +138,18 @@ export function Sidebar() {
           </span>
           <button
             type="button"
-            onClick={() => {
-              void rescan();
-              toast.info("Rescanning library...");
+            onClick={(e) => {
+              const force = e.shiftKey;
+              void rescan(force);
+              toast.info(
+                force
+                  ? "Force full rescanning library..."
+                  : "Rescanning library...",
+              );
             }}
             disabled={scanning || watchedFolders.length === 0}
             className="text-[#8A8F98] hover:text-[#F3F4F6] disabled:opacity-40"
-            title="Rescan Library"
+            title="Rescan Library (Shift+Click for Force Full Rescan)"
           >
             <RefreshCw
               className={cn("h-3 w-3", scanning && "animate-spin text-[#818CF8]")}

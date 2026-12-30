@@ -91,6 +91,8 @@ pub struct PartitionedConvolver {
     enabled: bool,
     true_stereo: bool,
     gain_linear: f64,
+    ir_len: usize,
+    has_processed: bool,
     num_partitions: usize,
     fft_fwd: Arc<dyn Fft<f64>>,
     fft_inv: Arc<dyn Fft<f64>>,
@@ -192,6 +194,8 @@ impl PartitionedConvolver {
             enabled: true,
             true_stereo,
             gain_linear,
+            ir_len,
+            has_processed: false,
             num_partitions,
             fft_fwd,
             fft_inv,
@@ -212,9 +216,10 @@ impl PartitionedConvolver {
 
     /// Processes interleaved stereo `f64` samples in place with zero heap allocation.
     pub fn process_in_place(&mut self, interleaved: &mut [f64], channels: usize) {
-        if !self.enabled || channels != 2 {
+        if !self.enabled || channels != 2 || interleaved.is_empty() {
             return;
         }
+        self.has_processed = true;
         for frame in interleaved.as_chunks_mut::<2>().0 {
             self.in_buf[0][PARTITION_SIZE + self.in_fill] = frame[0];
             self.in_buf[1][PARTITION_SIZE + self.in_fill] = frame[1];
@@ -288,6 +293,18 @@ impl PartitionedConvolver {
         self.out_read_idx = 0;
     }
 
+    /// Flushes the remaining overlap-save partition latency and IR decay tail, then resets.
+    pub fn flush(&mut self, out: &mut Vec<f64>, channels: usize) {
+        if !self.enabled || channels != 2 || !self.has_processed {
+            return;
+        }
+        let tail_frames = PARTITION_SIZE + self.ir_len.saturating_sub(1);
+        let mut zeros = vec![0.0_f64; tail_frames * 2];
+        self.process_in_place(&mut zeros, 2);
+        out.extend_from_slice(&zeros);
+        self.reset();
+    }
+
     /// Clears overlap buffers and frequency delay line after seeking.
     pub fn reset(&mut self) {
         for ch in 0..2 {
@@ -300,6 +317,7 @@ impl PartitionedConvolver {
         self.fdl_pos = 0;
         self.in_fill = 0;
         self.out_read_idx = 0;
+        self.has_processed = false;
     }
 }
 
@@ -403,5 +421,46 @@ mod tests {
         conv.process_in_place(&mut a, 2);
         fresh.process_in_place(&mut b, 2);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn flush_emits_full_impulse_tail_without_truncation() {
+        let mut ir_l = vec![0.0_f64; 600];
+        let mut ir_r = vec![0.0_f64; 600];
+        for (i, v) in ir_l.iter_mut().enumerate() {
+            *v = (-(i as f64) / 140.0).exp() * (i as f64 * 0.13).cos() * 0.5;
+        }
+        for (i, v) in ir_r.iter_mut().enumerate() {
+            *v = (-(i as f64) / 180.0).exp() * (i as f64 * 0.09).sin() * 0.4;
+        }
+        let gain = 0.75;
+        let frames = 1024;
+        let mut input = make_test_stereo(frames);
+        let in_l: Vec<f64> = input.iter().step_by(2).copied().collect();
+        let in_r: Vec<f64> = input.iter().skip(1).step_by(2).copied().collect();
+
+        // Full linear reference convolution length = frames + ir_len - 1.
+        let full_len = frames + ir_l.len() - 1;
+        let mut padded_l = in_l;
+        let mut padded_r = in_r;
+        padded_l.resize(full_len, 0.0);
+        padded_r.resize(full_len, 0.0);
+        let ref_l = direct_convolve(&padded_l, &ir_l);
+        let ref_r = direct_convolve(&padded_r, &ir_r);
+
+        let mut conv = PartitionedConvolver::new_from_planar(&[ir_l, ir_r], gain);
+        conv.process_in_place(&mut input, 2);
+        let mut stream_out = input;
+        conv.flush(&mut stream_out, 2);
+
+        assert_eq!(stream_out.len(), (PARTITION_SIZE + full_len) * 2);
+        let mut max_err = 0.0_f64;
+        for i in 0..full_len {
+            let out_idx = i + PARTITION_SIZE;
+            let el = (stream_out[out_idx * 2] - ref_l[i] * gain).abs();
+            let er = (stream_out[out_idx * 2 + 1] - ref_r[i] * gain).abs();
+            max_err = max_err.max(el).max(er);
+        }
+        assert!(max_err < 1e-12, "convolver flush tail max_err={max_err:e}");
     }
 }

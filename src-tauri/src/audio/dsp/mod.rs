@@ -330,7 +330,7 @@ impl DspPipeline {
         Ok(frames)
     }
 
-    /// Flushes any buffered resampler tail frames at track end.
+    /// Flushes any buffered convolver, resampler, and modulator tail frames at track end.
     pub fn flush(
         &mut self,
         out_wire_bytes: &mut Vec<u8>,
@@ -341,7 +341,68 @@ impl DspPipeline {
         if self.bypass_active {
             return Ok(0);
         }
-        if let Some(resampler) = &mut self.resampler {
+
+        let mut total_written = 0usize;
+
+        // 1. Flush any residual overlap-save latency & IR tail from the convolver first.
+        if let Some(conv) = &mut self.convolver {
+            let mut tail = std::mem::take(&mut self.dsp_scratch);
+            tail.clear();
+            conv.flush(&mut tail, self.out_channels);
+            if !tail.is_empty() {
+                self.crossfeed.process_in_place(&mut tail, self.out_channels);
+                if let Some(mut modulator) = self.dsd_modulator.take() {
+                    self.apply_post_gain_and_meter(&mut tail);
+                    tap_mono_f32(&tail, self.out_channels, out_fft_mono);
+                    if self.wire_format.is_native_dsd {
+                        modulator.process_to_dsd_bytes(&tail, &mut self.dsd_scratch_bytes);
+                        out_wire_bytes.extend_from_slice(&self.dsd_scratch_bytes);
+                        total_written += self.dsd_scratch_bytes.len() / self.out_channels.max(1);
+                    } else {
+                        modulator.process_to_dop_i32(&tail, &mut self.dsd_scratch_dop);
+                        pack_bit_exact(&self.dsd_scratch_dop, 24, self.sample_format, out_wire_bytes);
+                        total_written += self.dsd_scratch_dop.len() / self.out_channels.max(1);
+                    }
+                    self.dsd_modulator = Some(modulator);
+                } else if let Some(resampler) = &mut self.resampler {
+                    self.resampled_scratch.clear();
+                    let written =
+                        resampler.process_interleaved(&tail, &mut self.resampled_scratch)?;
+                    if written > 0 {
+                        let mut resampled = std::mem::take(&mut self.resampled_scratch);
+                        self.apply_post_gain_and_meter(&mut resampled);
+                        self.pack_dithered(&resampled, out_wire_bytes);
+                        tap_mono_f32(&resampled, self.out_channels, out_fft_mono);
+                        self.resampled_scratch = resampled;
+                        total_written += written;
+                    }
+                } else {
+                    self.apply_post_gain_and_meter(&mut tail);
+                    self.pack_dithered(&tail, out_wire_bytes);
+                    tap_mono_f32(&tail, self.out_channels, out_fft_mono);
+                    total_written += tail.len() / self.out_channels.max(1);
+                }
+            }
+            self.dsp_scratch = tail;
+        }
+
+        // 2. Flush any remaining frames inside the Sigma-Delta pre-upsampler or PCM resampler.
+        if let Some(mut modulator) = self.dsd_modulator.take() {
+            if self.wire_format.is_native_dsd {
+                modulator.flush_to_dsd_bytes(&mut self.dsd_scratch_bytes);
+                if !self.dsd_scratch_bytes.is_empty() {
+                    out_wire_bytes.extend_from_slice(&self.dsd_scratch_bytes);
+                    total_written += self.dsd_scratch_bytes.len() / self.out_channels.max(1);
+                }
+            } else {
+                modulator.flush_to_dop_i32(&mut self.dsd_scratch_dop);
+                if !self.dsd_scratch_dop.is_empty() {
+                    pack_bit_exact(&self.dsd_scratch_dop, 24, self.sample_format, out_wire_bytes);
+                    total_written += self.dsd_scratch_dop.len() / self.out_channels.max(1);
+                }
+            }
+            self.dsd_modulator = Some(modulator);
+        } else if let Some(resampler) = &mut self.resampler {
             self.resampled_scratch.clear();
             let written = resampler.flush(&mut self.resampled_scratch)?;
             if written > 0 {
@@ -350,10 +411,11 @@ impl DspPipeline {
                 self.pack_dithered(&resampled, out_wire_bytes);
                 tap_mono_f32(&resampled, self.out_channels, out_fft_mono);
                 self.resampled_scratch = resampled;
+                total_written += written;
             }
-            return Ok(written);
         }
-        Ok(0)
+
+        Ok(total_written)
     }
 
     /// Applies de-zippered 64-bit float software volume and updates lock-free peak/clip meters.

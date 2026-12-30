@@ -344,9 +344,18 @@ export function PlayerBar() {
                   onValueChange={(v) => {
                     if (!volumeLocked && typeof v[0] === "number") {
                       if (isExclusive) {
-                        void setExclusiveVolume(v[0] / 100);
+                        void setExclusiveVolume(v[0] / 100, false);
                       } else {
-                        void setSharedVolume(v[0] / 100);
+                        void setSharedVolume(v[0] / 100, false);
+                      }
+                    }
+                  }}
+                  onValueCommit={(v) => {
+                    if (!volumeLocked && typeof v[0] === "number") {
+                      if (isExclusive) {
+                        void setExclusiveVolume(v[0] / 100, true);
+                      } else {
+                        void setSharedVolume(v[0] / 100, true);
                       }
                     }
                   }}

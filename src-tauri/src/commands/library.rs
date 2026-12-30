@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::library::lyrics::load_lyrics_for_track;
-use crate::library::scanner::scan_folders;
+use crate::library::scanner::scan_folders_with_options;
 use crate::library::{
     AlbumSummary, ArtistSummary, FolderNode, LyricsPayload, PlaylistSummary, TrackRecord,
 };
@@ -54,17 +54,30 @@ pub fn remove_music_folder(
         w.unwatch_folder(&path);
     }
     state.save_config();
+    let _ = state.db.prune_orphan_covers(&state.covers_dir);
     let _ = app.emit("library://updated", state.db.track_count().unwrap_or(0));
     Ok(())
 }
 
 #[tauri::command]
-pub fn rescan_library(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    trigger_background_scan(app, &state);
+pub fn rescan_library(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<(), String> {
+    trigger_background_scan_with_options(app, &state, force.unwrap_or(false));
     Ok(())
 }
 
 pub fn trigger_background_scan(app: AppHandle, state: &AppState) {
+    trigger_background_scan_with_options(app, state, false);
+}
+
+pub fn trigger_background_scan_with_options(
+    app: AppHandle,
+    state: &AppState,
+    force_rescan: bool,
+) {
     if state
         .is_scanning
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
@@ -82,15 +95,16 @@ pub fn trigger_background_scan(app: AppHandle, state: &AppState) {
         .spawn(move || {
             let folders = db.get_watched_folders().unwrap_or_default();
             let mut last_emit = 0usize;
-            let result = scan_folders(&folders, &db, &covers_dir, |progress| {
-                if progress.scanned == 1
-                    || progress.scanned == progress.total
-                    || progress.scanned.saturating_sub(last_emit) >= 20
-                {
-                    last_emit = progress.scanned;
-                    let _ = app.emit("library://scan-progress", &progress);
-                }
-            });
+            let result =
+                scan_folders_with_options(&folders, &db, &covers_dir, force_rescan, |progress| {
+                    if progress.scanned == 1
+                        || progress.scanned == progress.total
+                        || progress.scanned.saturating_sub(last_emit) >= 20
+                    {
+                        last_emit = progress.scanned;
+                        let _ = app.emit("library://scan-progress", &progress);
+                    }
+                });
             scanning_flag.store(false, Ordering::Release);
             if let Ok(total) = result {
                 let _ = app.emit("library://updated", total);
@@ -268,6 +282,7 @@ pub async fn edit_album_tags(
         let mut updated = 0usize;
         let mut skipped_virtual = 0usize;
         let mut failed = 0usize;
+        let mut updated_ids = Vec::<i64>::new();
 
         for id in track_ids {
             let Ok(Some(track)) = db.get_track_by_id(id) else {
@@ -309,6 +324,7 @@ pub async fn edit_album_tags(
                         .is_ok()
                     {
                         updated += 1;
+                        updated_ids.push(id);
                     } else {
                         failed += 1;
                     }
@@ -319,17 +335,22 @@ pub async fn edit_album_tags(
             }
         }
 
-        Ok::<_, String>(crate::library::BatchTagEditResult {
-            updated,
-            skipped_virtual,
-            failed,
-        })
+        Ok::<_, String>((
+            crate::library::BatchTagEditResult {
+                updated,
+                skipped_virtual,
+                failed,
+            },
+            updated_ids,
+        ))
     })
     .await
     .map_err(|e| format!("album tag edit task failed: {e}"))??;
 
+    let (summary, updated_ids) = result;
+    state.refresh_queue_tracks_from_db(&app, &updated_ids);
     let _ = app.emit("library://updated", 0usize);
-    Ok(result)
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -390,6 +411,7 @@ pub fn analyze_single_track(
         .get_track_by_id(track_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "track not found".to_owned())?;
+    state.refresh_queue_tracks_from_db(&app, &[track_id]);
     let _ = app.emit("library://updated", 0usize);
     Ok(updated)
 }
@@ -423,6 +445,7 @@ pub fn edit_track_tags(
         .get_track_by_id(track_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "track not found".to_owned())?;
+    state.refresh_queue_tracks_from_db(&app, &[track_id]);
     let _ = app.emit("library://updated", 0usize);
     Ok(updated)
 }

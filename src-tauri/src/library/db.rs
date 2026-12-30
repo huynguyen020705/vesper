@@ -2,14 +2,14 @@
 //! (`v0/v1 → v2 → v3`) and automatic pre-migration backups.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rusqlite::types::Value;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 use crate::library::{
     AlbumSummary, AlbumTagEditPayload, ArtistSummary, CodecListeningStat, FocusFilter, FolderNode,
@@ -319,6 +319,111 @@ impl LibraryDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(&format!("{TRACK_SELECT} WHERE id = ?1"))?;
         Ok(stmt.query_row(params![id], map_track_row).optional()?)
+    }
+
+    /// Batch-fetches tracks by ID in chunks of 500, preserving the exact order and duplicates
+    /// of `ids` while skipping non-positive or missing IDs (eliminating N+1 queries).
+    pub fn get_tracks_by_ids(&self, ids: &[i64]) -> Result<Vec<TrackRecord>, LibraryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique = Vec::<i64>::with_capacity(ids.len());
+        let mut seen = HashSet::<i64>::with_capacity(ids.len());
+        for &id in ids {
+            if id > 0 && seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut by_id = HashMap::<i64, TrackRecord>::with_capacity(unique.len());
+        let conn = self.conn.lock();
+        for chunk in unique.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("{TRACK_SELECT} WHERE id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), map_track_row)?;
+            for row in rows {
+                let rec = row?;
+                by_id.insert(rec.id, rec);
+            }
+        }
+        drop(conn);
+
+        let mut ordered = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(rec) = by_id.get(&id) {
+                ordered.push(rec.clone());
+            }
+        }
+        Ok(ordered)
+    }
+
+    /// Deletes cached image files directly inside `covers_dir` that are no longer referenced by
+    /// any row in `tracks`, skipping subdirectories and files younger than 60 seconds (to protect
+    /// active cover previews in `TagEditorDrawer`).
+    pub fn prune_orphan_covers(&self, covers_dir: &Path) -> Result<usize, LibraryError> {
+        self.prune_orphan_covers_with_min_age(covers_dir, 60)
+    }
+
+    /// Variant of [`Self::prune_orphan_covers`] with explicit minimum file age (seconds).
+    pub fn prune_orphan_covers_with_min_age(
+        &self,
+        covers_dir: &Path,
+        min_age_secs: u64,
+    ) -> Result<usize, LibraryError> {
+        if !covers_dir.is_dir() {
+            return Ok(0);
+        }
+        let referenced: HashSet<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT cover_path FROM tracks WHERE cover_path IS NOT NULL AND cover_path != ''",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut set = HashSet::new();
+            for p in rows.filter_map(Result::ok) {
+                set.insert(p.replace('/', "\\").to_lowercase());
+                if let Some(name) = Path::new(&p).file_name().and_then(|n| n.to_str()) {
+                    set.insert(name.to_lowercase());
+                }
+            }
+            set
+        };
+
+        let now = SystemTime::now();
+        let mut removed = 0usize;
+        for entry in fs::read_dir(covers_dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let full_key = path.to_string_lossy().replace('/', "\\").to_lowercase();
+            let name_key = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+            if referenced.contains(&full_key) || referenced.contains(&name_key) {
+                continue;
+            }
+            if min_age_secs > 0
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && let Ok(age) = now.duration_since(modified)
+                && age.as_secs() < min_age_secs
+            {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn get_all_tracks(&self) -> Result<Vec<TrackRecord>, LibraryError> {
@@ -2246,5 +2351,90 @@ mod tests {
         assert_eq!(artists[0].artist, "Wren Evans");
         assert_eq!(artists[0].album_count, 2);
         assert_eq!(artists[0].track_count, 3);
+    }
+
+    #[test]
+    fn get_tracks_by_ids_batches_over_600_preserves_order_and_duplicates() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        let batch: Vec<NewTrack> = (1..=620)
+            .map(|i| {
+                make_track(
+                    &format!(r"D:\Music\Batch\{i}.flac"),
+                    &format!("Track {i}"),
+                    "Artist",
+                    "Artist",
+                    "Album",
+                    i,
+                    None,
+                )
+            })
+            .collect();
+        db.upsert_tracks(&batch).expect("insert 620 tracks");
+        let all = db.get_all_tracks().expect("get all");
+        assert_eq!(all.len(), 620);
+
+        let mut query_ids: Vec<i64> = all.iter().rev().map(|t| t.id).collect();
+        // Inject duplicate ID, negative external ID, and missing ID.
+        let dup_id = all[0].id;
+        query_ids.push(dup_id);
+        query_ids.push(-5);
+        query_ids.push(999_999);
+
+        let fetched = db.get_tracks_by_ids(&query_ids).expect("batch fetch");
+        assert_eq!(fetched.len(), 621);
+        assert_eq!(fetched[0].id, all[619].id);
+        assert_eq!(fetched[619].id, all[0].id);
+        assert_eq!(fetched[620].id, dup_id);
+    }
+
+    #[test]
+    fn prune_orphan_covers_keeps_referenced_fresh_and_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_prune_covers_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let covers_dir = dir.join("covers");
+        let sub_dir = covers_dir.join("nested");
+        fs::create_dir_all(&sub_dir).expect("mkdir");
+
+        let kept_cover = covers_dir.join("kept.jpg");
+        let orphan_cover = covers_dir.join("orphan.jpg");
+        let nested_file = sub_dir.join("ignore.jpg");
+        fs::write(&kept_cover, b"kept").expect("write kept");
+        fs::write(&orphan_cover, b"orphan").expect("write orphan");
+        fs::write(&nested_file, b"nested").expect("write nested");
+
+        let db = LibraryDb::open(&dir.join("library.sqlite")).expect("open db");
+        let mut t = make_track(
+            r"D:\Music\A\1.flac",
+            "Track 1",
+            "Artist",
+            "Artist",
+            "Album",
+            1,
+            None,
+        );
+        t.cover_path = Some(kept_cover.to_string_lossy().into_owned());
+        db.upsert_tracks(&[t]).expect("upsert");
+
+        // Fresh orphan (< 60s old) must be protected for active TagEditor previews.
+        let removed_fresh = db.prune_orphan_covers(&covers_dir).expect("prune fresh");
+        assert_eq!(removed_fresh, 0);
+        assert!(orphan_cover.exists());
+
+        // With min_age_secs = 0, orphan is removed while referenced cover & subdirs remain.
+        let removed_aged = db
+            .prune_orphan_covers_with_min_age(&covers_dir, 0)
+            .expect("prune aged");
+        assert_eq!(removed_aged, 1);
+        assert!(kept_cover.exists());
+        assert!(!orphan_cover.exists());
+        assert!(nested_file.exists());
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -229,9 +229,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.16_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.16_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.16_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.17_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.17_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.17_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v4 with a `.bak-v<N>` backup saved alongside the database.
@@ -261,6 +261,11 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.17 — Gapless/Convolution/DoP Polish, Batch I/O & Modular UI
+- **Audio Engine & DSP:** Eliminated silence gaps during same-format gapless upsampling by skipping `DspPipeline::flush()` when transitioning between matching stream formats; added `PartitionedConvolver::flush()` to emit full IR decay tails; enabled PCM → DSD via DoP v1.1 on WASAPI Exclusive (with safe PCM fallback warning) and upgraded `SigmaDeltaModulator` with an 8× windowed-sinc pre-upsampling stage (`352.8 / 384 kHz`); added live decoder reopen on `dsd_pcm` changes, zero-alloc WASAPI `drain_before_exit` hardware padding drain, and seek-boundary recovery during the final gapless ring-buffer tail.
+- **Library Performance & I/O:** Eliminated N+1 SQLite queries with chunked `get_tracks_by_ids()`, stopped continuous `config.json` writes while dragging volume sliders (`onValueCommit` persistence), cached `inspect_audio_file` across `.cue` tracks, added orphan cover-cache pruning (with a 60s preview guard), and added **`Force Full Rescan`** (`Shift+Click` Sidebar Rescan & Command Palette).
+- **State Sync & UI Architecture:** Immediately syncs active track, SMTC, and queue after single or album tag/cover edits; preserves `QueueOrigin` (`User` vs `AutoDj`) in `LastSessionState`; split `MainView.tsx` into `AlbumDetailView`, `FocusFilterBar`, and `HistoryStatsView`.
 
 ### v0.4.16 — DSP/Gapless Hardening, Incremental Library Scaling & Session Restore
 - **Audio & DSP Fixes:** Corrected BS2B crossfeed high-shelf transfer function to exact complementary form (`H_hi(z) = 1 - H_lo(z)`); fixed gapless same-format transitions to refresh ReplayGain, preserve Memory Play `ram_cached_bytes` across preloads, and synchronize `TrackFinished` / `position_ms` with actual ring-buffer playback drain; fixed UTF-8 mojibake (`â€”` → `—`) in engine status strings.

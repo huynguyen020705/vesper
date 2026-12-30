@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioConfig;
 use crate::library::auto_dj::AutoDjConfig;
 use crate::platform::taskbar_island::TaskbarIslandConfig;
-use crate::state::RepeatMode;
+use crate::state::{QueueOrigin, RepeatMode};
 
 /// Maximum number of queue track IDs persisted in `last_session`.
 pub const MAX_SESSION_QUEUE_IDS: usize = 200;
@@ -18,6 +18,10 @@ pub const MAX_SESSION_QUEUE_IDS: usize = 200;
 #[serde(rename_all = "camelCase")]
 pub struct LastSessionState {
     pub track_ids: Vec<i64>,
+    /// Queue provenance (`User` vs `AutoDj`) aligned 1:1 with `track_ids`.
+    /// Defaults to empty for v0.4.16 configs (treated as `QueueOrigin::User`).
+    #[serde(default)]
+    pub origins: Vec<QueueOrigin>,
     pub current_index: usize,
     pub position_ms: u64,
     #[serde(default)]
@@ -36,39 +40,71 @@ impl LastSessionState {
         shuffle: bool,
         repeat: RepeatMode,
     ) -> Option<Self> {
+        let entries: Vec<(i64, QueueOrigin)> = track_ids
+            .iter()
+            .copied()
+            .map(|id| (id, QueueOrigin::User))
+            .collect();
+        Self::from_entries(&entries, current_index, position_ms, shuffle, repeat)
+    }
+
+    /// Builds a bounded session snapshot preserving per-track [`QueueOrigin`] provenance.
+    pub fn from_entries(
+        entries: &[(i64, QueueOrigin)],
+        current_index: usize,
+        position_ms: u64,
+        shuffle: bool,
+        repeat: RepeatMode,
+    ) -> Option<Self> {
         // Filter out negative temporary IDs from unindexed external files.
-        let mut filtered = Vec::with_capacity(track_ids.len().min(MAX_SESSION_QUEUE_IDS));
+        let mut filtered_ids = Vec::with_capacity(entries.len().min(MAX_SESSION_QUEUE_IDS));
+        let mut filtered_origins = Vec::with_capacity(entries.len().min(MAX_SESSION_QUEUE_IDS));
         let mut mapped_cur: Option<usize> = None;
-        for (i, &id) in track_ids.iter().enumerate() {
+        for (i, &(id, origin)) in entries.iter().enumerate() {
             if id <= 0 {
                 continue;
             }
             if i == current_index {
-                mapped_cur = Some(filtered.len());
+                mapped_cur = Some(filtered_ids.len());
             }
-            filtered.push(id);
+            filtered_ids.push(id);
+            filtered_origins.push(origin);
         }
-        if filtered.is_empty() {
+        if filtered_ids.is_empty() {
             return None;
         }
-        let cur = mapped_cur.unwrap_or(0).min(filtered.len() - 1);
-        let (slice, new_cur) = if filtered.len() <= MAX_SESSION_QUEUE_IDS {
-            (filtered, cur)
+        let cur = mapped_cur.unwrap_or(0).min(filtered_ids.len() - 1);
+        let (slice_ids, slice_origins, new_cur) = if filtered_ids.len() <= MAX_SESSION_QUEUE_IDS {
+            (filtered_ids, filtered_origins, cur)
         } else {
             let half = MAX_SESSION_QUEUE_IDS / 2;
             let start = cur
                 .saturating_sub(half)
-                .min(filtered.len() - MAX_SESSION_QUEUE_IDS);
+                .min(filtered_ids.len() - MAX_SESSION_QUEUE_IDS);
             let end = start + MAX_SESSION_QUEUE_IDS;
-            (filtered[start..end].to_vec(), cur - start)
+            (
+                filtered_ids[start..end].to_vec(),
+                filtered_origins[start..end].to_vec(),
+                cur - start,
+            )
         };
         Some(Self {
-            track_ids: slice,
+            track_ids: slice_ids,
+            origins: slice_origins,
             current_index: new_cur,
             position_ms,
             shuffle,
             repeat,
         })
+    }
+
+    /// Returns the persisted origin at `index`, falling back to `QueueOrigin::User` when
+    /// `origins` is absent or mismatched (e.g. legacy v0.4.16 `config.json`).
+    pub fn origin_at(&self, index: usize) -> QueueOrigin {
+        if self.origins.len() != self.track_ids.len() {
+            return QueueOrigin::User;
+        }
+        self.origins.get(index).copied().unwrap_or(QueueOrigin::User)
     }
 }
 
@@ -149,5 +185,40 @@ mod tests {
         assert_eq!(sess2.current_index, 1);
 
         assert!(LastSessionState::from_queue(&[-1, -2], 0, 0, false, RepeatMode::Off).is_none());
+    }
+
+    #[test]
+    fn last_session_preserves_origins_and_defaults_legacy_json() {
+        // Round-trip mixed User / AutoDj origins across negative ID filtering.
+        let entries = vec![
+            (10, QueueOrigin::User),
+            (-1, QueueOrigin::User),
+            (20, QueueOrigin::AutoDj),
+            (30, QueueOrigin::AutoDj),
+        ];
+        let sess = LastSessionState::from_entries(&entries, 2, 12_345, false, RepeatMode::Off)
+            .expect("session with origins");
+        assert_eq!(sess.track_ids, vec![10, 20, 30]);
+        assert_eq!(
+            sess.origins,
+            vec![QueueOrigin::User, QueueOrigin::AutoDj, QueueOrigin::AutoDj]
+        );
+        assert_eq!(sess.current_index, 1);
+        assert_eq!(sess.origin_at(0), QueueOrigin::User);
+        assert_eq!(sess.origin_at(1), QueueOrigin::AutoDj);
+
+        // Legacy v0.4.16 JSON without `origins` must parse cleanly and default to User.
+        let legacy = r#"{
+            "trackIds": [10, 20, 30],
+            "currentIndex": 1,
+            "positionMs": 5000,
+            "shuffle": false,
+            "repeat": "off"
+        }"#;
+        let parsed: LastSessionState =
+            serde_json::from_str(legacy).expect("parse legacy lastSession");
+        assert!(parsed.origins.is_empty());
+        assert_eq!(parsed.origin_at(0), QueueOrigin::User);
+        assert_eq!(parsed.origin_at(1), QueueOrigin::User);
     }
 }

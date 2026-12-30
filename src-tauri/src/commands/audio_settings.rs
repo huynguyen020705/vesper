@@ -179,9 +179,11 @@ pub fn set_volume_mode(
 pub fn set_exclusive_volume(
     state: State<'_, AppState>,
     volume_linear: f32,
+    persist: Option<bool>,
 ) -> Result<AudioConfig, String> {
     let clamped = volume_linear.clamp(0.0, 1.0);
     let mut cfg = state.engine.config();
+    let should_persist = persist.unwrap_or(true);
     match cfg.volume_mode {
         VolumeMode::FixedFullScale => Ok(cfg),
         VolumeMode::HardwareEndpoint => {
@@ -189,7 +191,9 @@ pub fn set_exclusive_volume(
                 .map_err(|e| e.to_string())?;
             cfg.exclusive_volume_linear = clamped;
             state.engine.set_exclusive_volume_live(clamped);
-            state.save_config();
+            if should_persist {
+                state.save_config();
+            }
             Ok(cfg)
         }
         VolumeMode::Software64BitDithered => {
@@ -203,7 +207,9 @@ pub fn set_exclusive_volume(
                     .update_config(cfg.clone())
                     .map_err(|e| e.to_string())?;
             }
-            state.save_config();
+            if should_persist {
+                state.save_config();
+            }
             Ok(cfg)
         }
     }

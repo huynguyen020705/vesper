@@ -109,6 +109,14 @@ impl PlayQueue {
         self.entries.iter().map(|e| e.track.clone()).collect()
     }
 
+    /// Replaces the entire queue with explicit [`QueueEntry`] provenance starting at `start_index`.
+    pub fn set_entries(&mut self, entries: Vec<QueueEntry>, start_index: usize) {
+        let len = entries.len();
+        self.entries = entries;
+        self.current_index = (len > 0).then(|| start_index.min(len - 1));
+        self.shuffle_next = None;
+    }
+
     /// Replaces the entire queue with user-selected tracks starting at `start_index`.
     pub fn set_user_queue(&mut self, tracks: Vec<TrackRecord>, start_index: usize) {
         let len = tracks.len();
@@ -395,11 +403,12 @@ pub struct AppState {
 impl AppState {
     /// Builds a bounded `LastSessionState` snapshot of the current queue and position.
     pub fn build_last_session(&self) -> Option<LastSessionState> {
-        let (track_ids, current_index, shuffle, repeat) = {
+        let (entries, current_index, shuffle, repeat) = {
             let q = self.queue.lock();
-            let ids: Vec<i64> = q.entries.iter().map(|e| e.track.id).collect();
+            let list: Vec<(i64, QueueOrigin)> =
+                q.entries.iter().map(|e| (e.track.id, e.origin)).collect();
             let cur = q.current_index.unwrap_or(0);
-            (ids, cur, q.shuffle, q.repeat)
+            (list, cur, q.shuffle, q.repeat)
         };
         let position_ms = if self.engine.state() == PlaybackState::Stopped
             && self.has_restored_session.load(Ordering::Acquire)
@@ -408,7 +417,47 @@ impl AppState {
         } else {
             self.engine.position_ms()
         };
-        LastSessionState::from_queue(&track_ids, current_index, position_ms, shuffle, repeat)
+        LastSessionState::from_entries(&entries, current_index, position_ms, shuffle, repeat)
+    }
+
+    /// Reloads updated metadata/cover paths from SQLite into matching entries in `self.queue`,
+    /// refreshing SMTC and emitting `player://track-changed` / `player://queue-updated`.
+    pub fn refresh_queue_tracks_from_db(&self, app: &AppHandle, updated_ids: &[i64]) {
+        if updated_ids.is_empty() {
+            return;
+        }
+        let Ok(fresh_list) = self.db.get_tracks_by_ids(updated_ids) else {
+            return;
+        };
+        let fresh_map: HashMap<i64, TrackRecord> =
+            fresh_list.into_iter().map(|t| (t.id, t)).collect();
+        if fresh_map.is_empty() {
+            return;
+        }
+
+        let mut any_changed = false;
+        let mut current_updated: Option<TrackRecord> = None;
+        {
+            let mut q = self.queue.lock();
+            let cur_idx = q.current_index;
+            for (idx, entry) in q.entries.iter_mut().enumerate() {
+                if let Some(fresh) = fresh_map.get(&entry.track.id) {
+                    entry.track = fresh.clone();
+                    any_changed = true;
+                    if cur_idx == Some(idx) {
+                        current_updated = Some(fresh.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(cur) = current_updated {
+            self.smtc.set_track(&cur);
+            let _ = app.emit("player://track-changed", &cur);
+        }
+        if any_changed {
+            self.emit_queue_updated(app);
+        }
     }
 
     /// Clears the lazy restored-session marker once live playback begins or replaces the queue.

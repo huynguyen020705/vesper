@@ -491,13 +491,23 @@ export function CommandPalette() {
               )}
               <Command.Item
                 onSelect={() => {
-                  void rescan();
+                  void rescan(false);
                   toast.info("Rescanning library...");
                   close();
                 }}
               >
                 <RefreshCw className="h-4 w-4" strokeWidth={1.5} />
                 <span>Rescan Music Library</span>
+              </Command.Item>
+              <Command.Item
+                onSelect={() => {
+                  void rescan(true);
+                  toast.info("Force full rescanning library...");
+                  close();
+                }}
+              >
+                <RefreshCw className="h-4 w-4 text-[#818CF8]" strokeWidth={1.5} />
+                <span>Force Full Rescan Library</span>
               </Command.Item>
             </Command.Group>
 

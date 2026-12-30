@@ -164,39 +164,78 @@ pub(super) fn run_decoder_orchestrator(
                 }
                 EngineCommand::SeekMs(ms) => {
                     if let Some(mut old) = session.take() {
-                        let req = old.req.clone();
-                        let sr = old.decoder.format().sample_rate;
                         let _ = old.stop_render(&telemetry.rt);
-                        let mut dec = old.decoder;
-                        let cached_bytes = old.ram_cached_bytes;
-                        let target_frame = (ms * sr as u64) / 1000;
-                        let landed = dec.seek(target_frame).unwrap_or(target_frame);
-                        let landed_ms = (landed * 1000) / sr.max(1) as u64;
-                        telemetry
-                            .position_offset_ms
-                            .store(landed_ms, Ordering::Relaxed);
-                        telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
-                        telemetry.rt.played_frames.store(0, Ordering::Relaxed);
-                        match open_session(
-                            req,
-                            Some(dec),
-                            cached_bytes,
-                            0,
-                            &config,
-                            &telemetry,
-                            &event_tx,
-                        ) {
-                            Ok(s) => {
-                                session = Some(s);
-                                if !telemetry.rt.paused.load(Ordering::Acquire) {
-                                    set_state(&telemetry, &event_tx, PlaybackState::Playing);
+                        // Commit any gapless boundary already crossed before stopping render.
+                        poll_pending_boundaries(&mut old, &telemetry, &event_tx, false);
+                        let played = telemetry.rt.played_frames.load(Ordering::Acquire);
+                        if let Some(audible_req) =
+                            resolve_seek_boundary(&mut old.pending_boundaries, played)
+                        {
+                            // User sought during the final ringbuf tail of the previous track:
+                            // reopen that audible track at `ms` and keep the already-swapped next
+                            // decoder stashed as `preloaded_next` so gapless isn't broken.
+                            let mut next_dec = old.decoder;
+                            let _ = next_dec.seek(0);
+                            preloaded_next = Some((old.req, next_dec, old.ram_cached_bytes));
+                            telemetry.position_offset_ms.store(ms, Ordering::Release);
+                            telemetry.track_start_wire_frame.store(0, Ordering::Release);
+                            telemetry.rt.played_frames.store(0, Ordering::Release);
+                            match open_session(
+                                audible_req,
+                                None,
+                                None,
+                                ms,
+                                &config,
+                                &telemetry,
+                                &event_tx,
+                            ) {
+                                Ok(s) => {
+                                    session = Some(s);
+                                    if !telemetry.rt.paused.load(Ordering::Acquire) {
+                                        set_state(&telemetry, &event_tx, PlaybackState::Playing);
+                                    }
+                                }
+                                Err(e) => {
+                                    set_state(&telemetry, &event_tx, PlaybackState::Stopped);
+                                    let _ = event_tx.try_send(AudioEngineEvent::Error {
+                                        message: e.to_string(),
+                                    });
                                 }
                             }
-                            Err(e) => {
-                                set_state(&telemetry, &event_tx, PlaybackState::Stopped);
-                                let _ = event_tx.try_send(AudioEngineEvent::Error {
-                                    message: e.to_string(),
-                                });
+                        } else {
+                            let req = old.req.clone();
+                            let sr = old.decoder.format().sample_rate;
+                            let mut dec = old.decoder;
+                            let cached_bytes = old.ram_cached_bytes;
+                            let target_frame = (ms * sr as u64) / 1000;
+                            let landed = dec.seek(target_frame).unwrap_or(target_frame);
+                            let landed_ms = (landed * 1000) / sr.max(1) as u64;
+                            telemetry
+                                .position_offset_ms
+                                .store(landed_ms, Ordering::Relaxed);
+                            telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
+                            telemetry.rt.played_frames.store(0, Ordering::Relaxed);
+                            match open_session(
+                                req,
+                                Some(dec),
+                                cached_bytes,
+                                0,
+                                &config,
+                                &telemetry,
+                                &event_tx,
+                            ) {
+                                Ok(s) => {
+                                    session = Some(s);
+                                    if !telemetry.rt.paused.load(Ordering::Acquire) {
+                                        set_state(&telemetry, &event_tx, PlaybackState::Playing);
+                                    }
+                                }
+                                Err(e) => {
+                                    set_state(&telemetry, &event_tx, PlaybackState::Stopped);
+                                    let _ = event_tx.try_send(AudioEngineEvent::Error {
+                                        message: e.to_string(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -230,19 +269,22 @@ pub(super) fn run_decoder_orchestrator(
                             .position_offset_ms
                             .store(cur_ms, Ordering::Relaxed);
                         telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
-                        let (existing_dec, cached_bytes) = if old_cfg.dsd_mode == config.dsd_mode {
+                        let (existing_dec, cached_bytes, reopen_start_ms) = if old_cfg.dsd_mode
+                            == config.dsd_mode
+                            && old_cfg.dsp.dsd_pcm == config.dsp.dsd_pcm
+                        {
                             let mut dec = active.decoder;
                             let target_frame = (cur_ms * dec.format().sample_rate as u64) / 1000;
                             let _ = dec.seek(target_frame);
-                            (Some(dec), active.ram_cached_bytes)
+                            (Some(dec), active.ram_cached_bytes, 0)
                         } else {
-                            (None, None)
+                            (None, None, cur_ms)
                         };
                         match open_session(
                             req,
                             existing_dec,
                             cached_bytes,
-                            0,
+                            reopen_start_ms,
                             &config,
                             &telemetry,
                             &event_tx,
@@ -333,78 +375,85 @@ pub(super) fn run_decoder_orchestrator(
 
         match active.decoder.decode_next(&mut pcm_f64, &mut pcm_i32) {
             Ok(0) => {
-                // Flush resampler tail and account for pushed wire frames.
-                if active.dsp.flush(&mut wire_bytes, &mut fft_mono).is_ok()
-                    && !wire_bytes.is_empty()
-                {
-                    let pushed = push_all_blocking(
-                        &mut active.audio_prod,
-                        &wire_bytes,
-                        frame_bytes,
-                        &telemetry.rt,
-                    );
-                    active.pushed_wire_frames = active
-                        .pushed_wire_frames
-                        .saturating_add((pushed / frame_bytes) as u64);
-                    let _ = fft_prod.push_slice(&fft_mono);
-                }
+                let finished_req = active.req.clone();
+                let finished_path = finished_req.path.clone();
 
-                let finished_path = active.req.path.clone();
-
-                // Gapless transition to pre-loaded next track if available.
-                if let Some((next_req, next_dec, next_cached_bytes)) = preloaded_next.take() {
-                    let same_format = next_dec.format().sample_rate
-                        == active.decoder.format().sample_rate
+                // Check whether a preloaded track matches the active stream format BEFORE flushing,
+                // so same-format gapless transitions never pump zero blocks into the resampler or
+                // convolver.
+                let next_is_same_format = preloaded_next.as_ref().is_some_and(|(_, next_dec, _)| {
+                    next_dec.format().sample_rate == active.decoder.format().sample_rate
                         && next_dec.format().channels == active.decoder.format().channels
                         && next_dec.format().bit_depth == active.decoder.format().bit_depth
                         && next_dec.is_dop() == active.decoder.is_dop()
-                        && next_dec.is_native_dsd() == active.decoder.is_native_dsd();
+                        && next_dec.is_native_dsd() == active.decoder.is_native_dsd()
+                });
 
-                    if same_format {
-                        // True zero-gap transition: keep output stream open, swap decoder & DSP gain
-                        // immediately, and defer TrackFinished / position reset until the DAC actually
-                        // reaches `boundary_wire_frame` in the ring buffer.
-                        let next_fmt = next_dec.format().clone();
-                        let boundary_wire_frame = active.pushed_wire_frames;
-                        active
-                            .dsp
-                            .update_replay_gain(config.dsp.replay_gain, &next_req);
-                        active.ram_cached_bytes = next_cached_bytes;
-                        let wire_fmt = active.dsp.wire_format();
-                        let next_signal_path = SignalPath::build_with_memory(
-                            &next_fmt,
-                            &config,
-                            wire_fmt.sample_rate,
-                            wire_fmt,
-                            &active.device_name,
-                            active.actual_mode,
-                            active.dsp.is_bypass_active(),
-                            next_cached_bytes,
+                if next_is_same_format
+                    && let Some((next_req, next_dec, next_cached_bytes)) = preloaded_next.take()
+                {
+                    // True zero-gap transition: keep output stream & DSP state continuous, swap
+                    // decoder & ReplayGain immediately, and defer TrackFinished / position reset
+                    // until the DAC actually reaches `boundary_wire_frame` in the ring buffer.
+                    let next_fmt = next_dec.format().clone();
+                    let boundary_wire_frame = active.pushed_wire_frames;
+                    active
+                        .dsp
+                        .update_replay_gain(config.dsp.replay_gain, &next_req);
+                    active.ram_cached_bytes = next_cached_bytes;
+                    let wire_fmt = active.dsp.wire_format();
+                    let next_signal_path = SignalPath::build_with_memory(
+                        &next_fmt,
+                        &config,
+                        wire_fmt.sample_rate,
+                        wire_fmt,
+                        &active.device_name,
+                        active.actual_mode,
+                        active.dsp.is_bypass_active(),
+                        next_cached_bytes,
+                    );
+                    active.req = next_req.clone();
+                    active.decoder = next_dec;
+                    active.pending_boundaries.push_back(PendingGaplessBoundary {
+                        boundary_wire_frame,
+                        finished_req,
+                        finished_path,
+                        next_path: next_req.path,
+                        next_format: next_fmt,
+                        next_signal_path,
+                    });
+                    poll_pending_boundaries(active, &telemetry, &event_tx, false);
+                } else {
+                    // Format change or end of queue: flush convolver/resampler/modulator tails
+                    // cleanly before draining the hardware buffer.
+                    if active.dsp.flush(&mut wire_bytes, &mut fft_mono).is_ok()
+                        && !wire_bytes.is_empty()
+                    {
+                        let pushed = push_all_blocking(
+                            &mut active.audio_prod,
+                            &wire_bytes,
+                            frame_bytes,
+                            &telemetry.rt,
                         );
-                        active.req = next_req.clone();
-                        active.decoder = next_dec;
-                        active.pending_boundaries.push_back(PendingGaplessBoundary {
-                            boundary_wire_frame,
-                            finished_path,
-                            next_path: next_req.path,
-                            next_format: next_fmt,
-                            next_signal_path,
-                        });
-                        poll_pending_boundaries(active, &telemetry, &event_tx, false);
-                    } else {
-                        // Different sample rate / bit depth: drain current output buffer cleanly,
-                        // flush pending boundary events, emit TrackFinished, then re-open natively.
-                        telemetry.rt.drain_before_exit.store(true, Ordering::Release);
-                        if let Some(mut old) = session.take() {
-                            if let Some(j) = old.render_join.take() {
-                                let _ = j.join();
-                            }
-                            poll_pending_boundaries(&mut old, &telemetry, &event_tx, true);
+                        active.pushed_wire_frames = active
+                            .pushed_wire_frames
+                            .saturating_add((pushed / frame_bytes) as u64);
+                        let _ = fft_prod.push_slice(&fft_mono);
+                    }
+
+                    telemetry.rt.drain_before_exit.store(true, Ordering::Release);
+                    if let Some(mut old) = session.take() {
+                        if let Some(j) = old.render_join.take() {
+                            let _ = j.join();
                         }
-                        telemetry.rt.drain_before_exit.store(false, Ordering::Release);
-                        let _ = event_tx.try_send(AudioEngineEvent::TrackFinished {
-                            path: finished_path,
-                        });
+                        poll_pending_boundaries(&mut old, &telemetry, &event_tx, true);
+                    }
+                    telemetry.rt.drain_before_exit.store(false, Ordering::Release);
+                    let _ = event_tx.try_send(AudioEngineEvent::TrackFinished {
+                        path: finished_path,
+                    });
+
+                    if let Some((next_req, next_dec, next_cached_bytes)) = preloaded_next.take() {
                         telemetry.position_offset_ms.store(0, Ordering::Release);
                         telemetry
                             .track_start_wire_frame
@@ -427,21 +476,9 @@ pub(super) fn run_decoder_orchestrator(
                                 });
                             }
                         }
+                    } else {
+                        set_state(&telemetry, &event_tx, PlaybackState::Stopped);
                     }
-                } else {
-                    // No next track: drain hardware buffer completely before emitting TrackFinished.
-                    telemetry.rt.drain_before_exit.store(true, Ordering::Release);
-                    if let Some(mut old) = session.take() {
-                        if let Some(j) = old.render_join.take() {
-                            let _ = j.join();
-                        }
-                        poll_pending_boundaries(&mut old, &telemetry, &event_tx, true);
-                    }
-                    telemetry.rt.drain_before_exit.store(false, Ordering::Release);
-                    let _ = event_tx.try_send(AudioEngineEvent::TrackFinished {
-                        path: finished_path,
-                    });
-                    set_state(&telemetry, &event_tx, PlaybackState::Stopped);
                 }
             }
             Ok(_frames) => {
@@ -523,6 +560,20 @@ fn commit_reached_boundaries(
             signal_path: b.next_signal_path,
         });
     }
+}
+
+fn resolve_seek_boundary(
+    pending: &mut std::collections::VecDeque<PendingGaplessBoundary>,
+    played_frames: u64,
+) -> Option<TrackRequest> {
+    if let Some(front) = pending.front()
+        && played_frames < front.boundary_wire_frame
+    {
+        let req = front.finished_req.clone();
+        pending.clear();
+        return Some(req);
+    }
+    None
 }
 
 fn poll_pending_boundaries(
@@ -672,6 +723,7 @@ mod tests {
         let mut pending = VecDeque::new();
         pending.push_back(PendingGaplessBoundary {
             boundary_wire_frame: 48_000,
+            finished_req: TrackRequest::from_path("track1.flac"),
             finished_path: PathBuf::from("track1.flac"),
             next_path: PathBuf::from("track2.flac"),
             next_format: fmt,
@@ -692,5 +744,142 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(AudioEngineEvent::TrackFinished { path }) if path == std::path::Path::new("track1.flac")));
         assert!(matches!(rx.try_recv(), Ok(AudioEngineEvent::TrackStarted { path, .. }) if path == std::path::Path::new("track2.flac")));
         assert!(matches!(rx.try_recv(), Ok(AudioEngineEvent::SignalPathUpdated { signal_path }) if signal_path.ram_cached));
+    }
+
+    #[test]
+    fn resolve_seek_boundary_recovers_previous_track_before_drain() {
+        let fmt = AudioFormat {
+            codec: CodecKind::Flac,
+            sample_rate: 48_000,
+            bit_depth: 16,
+            channels: 2,
+            total_frames: Some(48_000),
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        };
+        let wire = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            valid_bits_per_sample: 16,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let sp = SignalPath::build_with_memory(
+            &fmt,
+            &AudioConfig::default(),
+            48_000,
+            wire,
+            "Test DAC",
+            OutputMode::WasapiExclusive,
+            true,
+            None,
+        );
+        let mut pending = VecDeque::new();
+        pending.push_back(PendingGaplessBoundary {
+            boundary_wire_frame: 48_000,
+            finished_req: TrackRequest::from_path("track1.flac"),
+            finished_path: PathBuf::from("track1.flac"),
+            next_path: PathBuf::from("track2.flac"),
+            next_format: fmt,
+            next_signal_path: sp,
+        });
+
+        let recovered = resolve_seek_boundary(&mut pending, 30_000);
+        assert_eq!(
+            recovered.as_ref().map(|r| r.path.as_path()),
+            Some(std::path::Path::new("track1.flac"))
+        );
+        assert!(pending.is_empty());
+        assert!(resolve_seek_boundary(&mut pending, 50_000).is_none());
+    }
+
+    #[test]
+    fn gapless_upsampling_without_flush_has_no_zero_silence_gap() {
+        use crate::audio::types::{FilterPhase, FilterRollOff, UpsamplingMode};
+        use std::f64::consts::PI;
+
+        for phase in [FilterPhase::LinearPhase, FilterPhase::MinimumPhase] {
+            let fmt = AudioFormat {
+                codec: CodecKind::Flac,
+                sample_rate: 44_100,
+                bit_depth: 24,
+                channels: 2,
+                total_frames: None,
+                bitrate_kbps: None,
+                is_dop: false,
+                is_native_dsd: false,
+                dsd_rate: None,
+            };
+            let wire = StreamFormatDescriptor {
+                sample_rate: 88_200,
+                channels: 2,
+                bits_per_sample: 32,
+                valid_bits_per_sample: 24,
+                is_float: false,
+                is_dop: false,
+                is_native_dsd: false,
+            };
+            let mut cfg = AudioConfig::default();
+            cfg.dsp.hard_bypass = false;
+            cfg.dsp.upsampling = UpsamplingMode::Integer2x;
+            cfg.dsp.filter_phase = phase;
+            cfg.dsp.filter_roll_off = FilterRollOff::Steep;
+
+            let req = TrackRequest::from_path("tone.flac");
+            let mut dsp =
+                DspPipeline::new(&fmt, &req, &cfg, 88_200, wire, OutputMode::WasapiExclusive)
+                    .expect("dsp");
+
+            let frames_per_track = 4096usize;
+            let make_chunk = |start_frame: usize, count: usize| -> Vec<f64> {
+                let mut v = Vec::with_capacity(count * 2);
+                for i in 0..count {
+                    let s = 0.5 * (2.0 * PI * 440.0 * (start_frame + i) as f64 / 44_100.0).sin();
+                    v.push(s);
+                    v.push(s);
+                }
+                v
+            };
+
+            let dummy_i32 = vec![0i32; frames_per_track * 2];
+            let mut wire_bytes = Vec::new();
+            let mut fft_a = Vec::new();
+            let mut fft_b = Vec::new();
+            let mut all_fft = Vec::new();
+
+            // Feed track 1, then seamlessly feed track 2 WITHOUT calling flush() (matching same-format gapless).
+            let t1 = make_chunk(0, frames_per_track);
+            dsp.process(&t1, &dummy_i32, &mut wire_bytes, &mut fft_a)
+                .expect("process t1");
+            all_fft.extend_from_slice(&fft_a);
+
+            let t2 = make_chunk(frames_per_track, frames_per_track);
+            dsp.process(&t2, &dummy_i32, &mut wire_bytes, &mut fft_b)
+                .expect("process t2");
+            all_fft.extend_from_slice(&fft_b);
+
+            // Around the middle splice zone (skip initial startup latency), there must be no
+            // run of near-zero silence (>= 16 consecutive frames below 1e-4).
+            let start_check = all_fft.len() / 4;
+            let end_check = (all_fft.len() * 3) / 4;
+            let mut silent_run = 0usize;
+            let mut max_silent_run = 0usize;
+            for &s in &all_fft[start_check..end_check] {
+                if s.abs() < 1e-4 {
+                    silent_run += 1;
+                    max_silent_run = max_silent_run.max(silent_run);
+                } else {
+                    silent_run = 0;
+                }
+            }
+            assert!(
+                max_silent_run < 16,
+                "phase {phase:?}: unexpected silence run of {max_silent_run} frames across gapless splice"
+            );
+        }
     }
 }

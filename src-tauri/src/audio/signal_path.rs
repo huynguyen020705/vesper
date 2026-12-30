@@ -278,19 +278,33 @@ impl SignalPath {
             }
         }
 
+        let pcm_to_dsd_active = !bit_perfect_bypass
+            && config.dsp.pcm_to_dsd.rate != PcmToDsdRate::Off
+            && (wire.is_native_dsd || wire.is_dop)
+            && !source.is_native_dsd
+            && !source.is_dop;
+
         // 5d. Optional PCM → DSD Sigma-Delta Modulator
-        if !bit_perfect_bypass && config.dsp.pcm_to_dsd.rate != PcmToDsdRate::Off {
+        if pcm_to_dsd_active {
             any_dsp_active = true;
+            let transport = if wire.is_native_dsd {
+                "Native DSD"
+            } else {
+                "DoP v1.1"
+            };
             nodes.push(SignalNode {
                 stage: "Modulator".to_owned(),
                 label: "PCM -> DSD Sigma-Delta".to_owned(),
-                detail: format!("{:?} · {:?}", config.dsp.pcm_to_dsd.rate, config.dsp.pcm_to_dsd.order),
+                detail: format!(
+                    "{:?} · {:?} · {transport}",
+                    config.dsp.pcm_to_dsd.rate, config.dsp.pcm_to_dsd.order
+                ),
                 status: NodeStatus::Enhanced,
             });
         }
 
-        // 6. Resampler
-        if !bit_perfect_bypass && target_rate != source.sample_rate {
+        // 6. Resampler (skipped when PCM→DSD modulator handles sinc pre-upsampling)
+        if !bit_perfect_bypass && !pcm_to_dsd_active && target_rate != source.sample_rate {
             any_dsp_active = true;
             let mode_str = match config.dsp.upsampling {
                 UpsamplingMode::Off => "Rate Match",
@@ -354,7 +368,12 @@ impl SignalPath {
         }
 
         // 8. Dither / Quantization
-        if !bit_perfect_bypass && !wire.is_float && !wire.is_native_dsd && config.dsp.dither == DitherMode::Tpdf {
+        if !bit_perfect_bypass
+            && !wire.is_float
+            && !wire.is_native_dsd
+            && !wire.is_dop
+            && config.dsp.dither == DitherMode::Tpdf
+        {
             any_dsp_active = true;
             nodes.push(SignalNode {
                 stage: "Dither".to_owned(),
@@ -366,6 +385,9 @@ impl SignalPath {
 
         // 9. Output
         let (out_label, out_status) = match actual_output_mode {
+            OutputMode::WasapiExclusive if wire.is_dop => {
+                ("WASAPI Exclusive (DoP)", NodeStatus::BitPerfect)
+            }
             OutputMode::WasapiExclusive => ("WASAPI Exclusive", NodeStatus::BitPerfect),
             OutputMode::Asio if wire.is_native_dsd => ("ASIO Native DSD", NodeStatus::BitPerfect),
             OutputMode::Asio => ("ASIO PCM", NodeStatus::BitPerfect),

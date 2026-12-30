@@ -78,12 +78,10 @@ pub fn play_queue(
     let active = if let Some(track) = preserved {
         track
     } else {
-        let mut tracks = Vec::with_capacity(track_ids.len());
-        for id in track_ids {
-            if let Ok(Some(t)) = state.db.get_track_by_id(id) {
-                tracks.push(t);
-            }
-        }
+        let tracks = state
+            .db
+            .get_tracks_by_ids(&track_ids)
+            .map_err(|e| e.to_string())?;
         if tracks.is_empty() {
             return Err("no valid tracks to play".to_owned());
         }
@@ -201,11 +199,16 @@ pub fn prev_track(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
 }
 
 #[tauri::command]
-pub fn set_shared_volume(state: State<'_, AppState>, linear: f32) -> Result<(), String> {
-    let mut cfg = state.engine.config();
-    cfg.shared_volume_linear = linear.clamp(0.0, 1.0);
-    state.engine.update_config(cfg).map_err(|e| e.to_string())?;
-    state.save_config();
+pub fn set_shared_volume(
+    state: State<'_, AppState>,
+    linear: f32,
+    persist: Option<bool>,
+) -> Result<(), String> {
+    let clamped = linear.clamp(0.0, 1.0);
+    state.engine.set_shared_volume_live(clamped);
+    if persist.unwrap_or(true) {
+        state.save_config();
+    }
     Ok(())
 }
 

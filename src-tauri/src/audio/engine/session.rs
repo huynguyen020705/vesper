@@ -18,13 +18,14 @@ use crate::audio::dsp::DspPipeline;
 use crate::audio::memory_play::{try_preload_track, MemoryPreloadResult};
 use crate::audio::output::asio_out::{list_asio_devices, run_asio_render_loop};
 use crate::audio::output::wasapi_out::{
-    negotiate_format, open_device, probe_device_exclusive_rates, run_wasapi_render_loop,
+    negotiate_exclusive_dop, negotiate_format, open_device, probe_device_exclusive_rates,
+    run_wasapi_render_loop,
 };
 use crate::audio::output::StreamExitReason;
 use crate::audio::signal_path::SignalPath;
 use crate::audio::types::{
-    AudioConfig, AudioEngineEvent, AudioError, NoticeLevel, OutputMode, StreamFormatDescriptor,
-    TrackRequest, UpsamplingMode,
+    AudioConfig, AudioEngineEvent, AudioError, NoticeLevel, OutputMode, PcmToDsdRate,
+    StreamFormatDescriptor, TrackRequest, UpsamplingMode,
 };
 
 use super::{ActiveSession, SharedTelemetry};
@@ -198,35 +199,74 @@ pub(super) fn open_session(
         }
     } else {
         let (device, dev_id, dev_name) = open_device(config.device_id.as_deref())?;
-        // Only probe the active DAC's exclusive rates when upsampling is enabled.
-        let (target_rate, rate_notice) = if is_dop || is_native_dsd || config.dsp.upsampling == UpsamplingMode::Off {
-            (source_fmt.sample_rate, None)
+
+        // Attempt PCM -> DSD via DoP v1.1 on WASAPI Exclusive when enabled by user.
+        let mut dop_negotiated = None;
+        if config.output_mode == OutputMode::WasapiExclusive
+            && !config.dsp.hard_bypass
+            && !is_dop
+            && !is_native_dsd
+            && config.dsp.pcm_to_dsd.rate != PcmToDsdRate::Off
+            && let Some(mod_dsd_rate) = SigmaDeltaModulator::target_dsd_rate_hz(
+                config.dsp.pcm_to_dsd.rate,
+                source_fmt.sample_rate,
+            )
+        {
+            let dop_rate = mod_dsd_rate / 16;
+            match negotiate_exclusive_dop(&device, &dev_id, &dev_name, dop_rate, source_fmt.channels)? {
+                Some(neg) => dop_negotiated = Some(neg),
+                None => {
+                    let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        message: format!(
+                            "DAC does not support DoP at {:.1} kHz ({:?}) in WASAPI Exclusive — falling back to PCM",
+                            dop_rate as f64 / 1000.0,
+                            config.dsp.pcm_to_dsd.rate
+                        ),
+                    });
+                }
+            }
+        }
+
+        let neg = if let Some(neg) = dop_negotiated {
+            neg
         } else {
-            let device_rates = probe_device_exclusive_rates(&device);
-            resolve_target_sample_rate(source_fmt.sample_rate, config.dsp.upsampling, &device_rates)
+            // Only probe the active DAC's exclusive rates when upsampling is enabled.
+            let (target_rate, rate_notice) =
+                if is_dop || is_native_dsd || config.dsp.upsampling == UpsamplingMode::Off {
+                    (source_fmt.sample_rate, None)
+                } else {
+                    let device_rates = probe_device_exclusive_rates(&device);
+                    resolve_target_sample_rate(
+                        source_fmt.sample_rate,
+                        config.dsp.upsampling,
+                        &device_rates,
+                    )
+                };
+            if let Some(msg) = rate_notice {
+                let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    message: msg,
+                });
+            }
+            let neg = negotiate_format(
+                &device,
+                &dev_id,
+                &dev_name,
+                target_rate,
+                source_fmt.bit_depth,
+                source_fmt.channels,
+                is_dop,
+                config.output_mode,
+            )?;
+            if let Some(msg) = &neg.notice {
+                let _ = event_tx.try_send(AudioEngineEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    message: msg.clone(),
+                });
+            }
+            neg
         };
-        if let Some(msg) = rate_notice {
-            let _ = event_tx.try_send(AudioEngineEvent::Notice {
-                level: NoticeLevel::Warning,
-                message: msg,
-            });
-        }
-        let neg = negotiate_format(
-            &device,
-            &dev_id,
-            &dev_name,
-            target_rate,
-            source_fmt.bit_depth,
-            source_fmt.channels,
-            is_dop,
-            config.output_mode,
-        )?;
-        if let Some(msg) = &neg.notice {
-            let _ = event_tx.try_send(AudioEngineEvent::Notice {
-                level: NoticeLevel::Warning,
-                message: msg.clone(),
-            });
-        }
         (neg.device_id.clone(), neg.device_name.clone(), neg.actual_mode, neg.wire, Some(neg))
     };
 

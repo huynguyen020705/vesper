@@ -42,7 +42,7 @@ interface AudioConfigState {
   openAsioControlPanel: (deviceId: string | null) => Promise<void>;
   setMemoryPlay: (memoryPlay: MemoryPlayConfig) => Promise<void>;
   setVolumeMode: (mode: VolumeMode) => Promise<void>;
-  setExclusiveVolume: (linear: number) => Promise<void>;
+  setExclusiveVolume: (linear: number, persist?: boolean) => Promise<void>;
   setHeadroomDb: (headroomDb: number) => Promise<void>;
   resetClipCounter: () => Promise<void>;
   setClipTelemetry: (telemetry: ClipTelemetry) => void;
@@ -55,7 +55,7 @@ interface AudioConfigState {
   setConvolutionConfig: (enabled: boolean, gainDb: number) => Promise<void>;
   clearConvolutionIr: () => Promise<void>;
   setCrossfeedConfig: (crossfeed: CrossfeedConfig) => Promise<void>;
-  setSharedVolume: (linear: number) => Promise<void>;
+  setSharedVolume: (linear: number, persist?: boolean) => Promise<void>;
   importAutoEq: (path: string) => Promise<void>;
   exportAutoEq: (path: string) => Promise<void>;
   setSignalPath: (sp: SignalPath | null) => void;
@@ -127,13 +127,13 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
     set({ config });
   },
 
-  setExclusiveVolume: async (linear) => {
+  setExclusiveVolume: async (linear, persist = true) => {
     set((prev) =>
       prev.config
         ? { config: { ...prev.config, exclusive_volume_linear: linear } }
         : prev,
     );
-    const config = await api.setExclusiveVolume(linear);
+    const config = await api.setExclusiveVolume(linear, persist);
     set({ config });
   },
 
@@ -194,13 +194,13 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
     set({ config });
   },
 
-  setSharedVolume: async (linear) => {
+  setSharedVolume: async (linear, persist = true) => {
     set((prev) =>
       prev.config
         ? { config: { ...prev.config, shared_volume_linear: linear } }
         : prev,
     );
-    await api.setSharedVolume(linear);
+    await api.setSharedVolume(linear, persist);
   },
 
   importAutoEq: async (path) => {

@@ -31,7 +31,7 @@ interface LibraryState {
   refreshAll: () => Promise<void>;
   addFolder: (path: string) => Promise<void>;
   removeFolder: (path: string) => Promise<void>;
-  rescan: () => Promise<void>;
+  rescan: (force?: boolean) => Promise<void>;
   toggleFavorite: (trackId: number) => Promise<boolean>;
   createPlaylist: (name: string) => Promise<PlaylistSummary>;
   deletePlaylist: (id: number) => Promise<void>;
@@ -111,9 +111,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     await get().refreshAll();
   },
 
-  rescan: async () => {
+  rescan: async (force = false) => {
     set({ scanning: true });
-    await api.rescanLibrary();
+    await api.rescanLibrary(force);
   },
 
   toggleFavorite: async (trackId) => {

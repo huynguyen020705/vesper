@@ -205,6 +205,32 @@ pub fn open_device(device_id: Option<&str>) -> Result<(Device, String, String), 
     Ok((device, id, name))
 }
 
+/// Probes whether `device` accepts bit-exact 24/32-bit integer DoP v1.1 in WASAPI Exclusive mode
+/// at `dop_rate`. Returns `Ok(None)` cleanly (without Shared fallback) when unsupported.
+pub fn negotiate_exclusive_dop(
+    device: &Device,
+    device_id: &str,
+    device_name: &str,
+    dop_rate: u32,
+    channels: u16,
+) -> Result<Option<NegotiatedFormat>, AudioError> {
+    let client = device
+        .get_iaudioclient()
+        .map_err(|e| AudioError::Output(format!("failed to activate IAudioClient: {e}")))?;
+    let Some(fmt) = try_find_exclusive_format(&client, dop_rate, 24, channels, true) else {
+        return Ok(None);
+    };
+    let wire = wave_format_to_descriptor(&fmt, true);
+    Ok(Some(NegotiatedFormat {
+        device_id: device_id.to_owned(),
+        device_name: device_name.to_owned(),
+        actual_mode: OutputMode::WasapiExclusive,
+        wire,
+        wave_format: fmt,
+        notice: None,
+    }))
+}
+
 /// Negotiates the best supported wire format for the requested sample rate, bit depth, and mode.
 #[allow(clippy::too_many_arguments)]
 pub fn negotiate_format(
@@ -478,6 +504,10 @@ pub fn run_wasapi_render_loop(
     }
 
     // ---- REAL-TIME RENDER LOOP (ZERO ALLOCATION, ZERO MUTEX) ----
+    let mut draining_hw = false;
+    let mut drain_started: Option<std::time::Instant> = None;
+    let mut drain_remaining_frames: u64 = 0;
+
     let exit_reason = loop {
         if rt.stop.load(Ordering::Acquire) {
             break StreamExitReason::Stopped;
@@ -485,10 +515,19 @@ pub fn run_wasapi_render_loop(
         if rt.reconfigure.load(Ordering::Acquire) {
             break StreamExitReason::Reconfigure;
         }
+        if draining_hw
+            && drain_started.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(250))
+        {
+            break StreamExitReason::Stopped;
+        }
 
-        if let Err(e) = event_handle.wait_for_event(250) {
-            // Timeouts are benign when idle or paused; only fail on real wait errors.
+        let wait_ms = if draining_hw { 50 } else { 250 };
+        if let Err(e) = event_handle.wait_for_event(wait_ms) {
+            // Timeouts are benign when idle, paused, or draining tail; only fail on real wait errors.
             if matches!(e, wasapi::WasapiError::EventTimeout) {
+                if draining_hw && client.get_current_padding().unwrap_or(0) == 0 {
+                    break StreamExitReason::Stopped;
+                }
                 continue;
             }
             break classify_wasapi_error(&negotiated.device_id, &e);
@@ -515,6 +554,19 @@ pub fn run_wasapi_render_loop(
             continue;
         }
 
+        if draining_hw {
+            drain_remaining_frames = drain_remaining_frames.saturating_sub(avail_frames as u64);
+            let padding = client.get_current_padding().unwrap_or(0);
+            if drain_remaining_frames == 0 || padding == 0 {
+                break StreamExitReason::Stopped;
+            }
+            staging[..bytes_needed].fill(0);
+            if let Err(e) = render_client.write_to_device(&staging[..bytes_needed], None) {
+                break classify_wasapi_error(&negotiated.device_id, &e);
+            }
+            continue;
+        }
+
         if rt.paused.load(Ordering::Acquire) {
             staging[..bytes_needed].fill(0);
             if let Err(e) = render_client.write_to_device(&staging[..bytes_needed], None) {
@@ -529,10 +581,27 @@ pub fn run_wasapi_render_loop(
         if read_bytes < bytes_needed {
             staging[read_bytes..bytes_needed].fill(0);
             if rt.drain_before_exit.load(Ordering::Acquire) && cons.is_empty() {
+                if is_shared {
+                    let vol = f32::from_bits(rt.shared_volume_bits.load(Ordering::Relaxed));
+                    apply_shared_volume_in_place(&mut staging[..bytes_needed], wire_desc, vol);
+                }
                 let _ = render_client.write_to_device(&staging[..bytes_needed], None);
                 let real_frames = (read_bytes / block_align.max(1)) as u64;
                 rt.played_frames.fetch_add(real_frames, Ordering::Relaxed);
-                break StreamExitReason::Stopped;
+                // Keep feeding silence until the hardware clocks out the final queued frames
+                // (bounded at 250 ms) instead of truncating the last 10–50 ms via `stop_stream()`.
+                draining_hw = true;
+                drain_started = Some(std::time::Instant::now());
+                drain_remaining_frames = client
+                    .get_current_padding()
+                    .map(|p| p as u64)
+                    .unwrap_or(hw_buffer_frames as u64)
+                    .max(real_frames)
+                    .min(hw_buffer_frames as u64 * 2);
+                if drain_remaining_frames == 0 {
+                    break StreamExitReason::Stopped;
+                }
+                continue;
             }
             let missing_frames = ((bytes_needed - read_bytes) / block_align.max(1)) as u64;
             if missing_frames > 0 {

@@ -248,6 +248,17 @@ impl AudioEngine {
             .map_err(|_| AudioError::InvalidState("audio engine thread stopped".to_owned()))
     }
 
+    /// Updates live shared-mode software volume atomic without rewriting `config.json` or
+    /// sending an `UpdateConfig` command to the decoder thread.
+    pub fn set_shared_volume_live(&self, linear: f32) {
+        let clamped = linear.clamp(0.0, 1.0);
+        self.telemetry
+            .rt
+            .shared_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        self.telemetry.config.lock().shared_volume_linear = clamped;
+    }
+
     /// Updates live 64-bit exclusive software volume atomic without disturbing playback.
     pub fn set_exclusive_volume_live(&self, linear: f32) {
         let clamped = linear.clamp(0.0, 1.0);
@@ -380,6 +391,7 @@ impl Drop for AudioEngine {
 /// Deferred gapless boundary emitted when the render thread actually reaches `boundary_wire_frame`.
 pub(super) struct PendingGaplessBoundary {
     pub(super) boundary_wire_frame: u64,
+    pub(super) finished_req: TrackRequest,
     pub(super) finished_path: PathBuf,
     pub(super) next_path: PathBuf,
     pub(super) next_format: AudioFormat,
