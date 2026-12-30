@@ -21,6 +21,7 @@ pub fn subscribe_fft(
         .entry(window.label().to_owned())
         .or_default()
         .subscribe(generation, channel);
+    state.fft_wake.notify_all();
 }
 
 #[tauri::command]
@@ -38,15 +39,11 @@ pub fn unsubscribe_fft(window: WebviewWindow, state: State<'_, AppState>, genera
 pub async fn inspect_spectrogram(
     state: State<'_, AppState>,
     track_id: i64,
+    path: Option<String>,
 ) -> Result<SpectrogramData, String> {
-    let track = state
-        .db
-        .get_track_by_id(track_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "track not found".to_owned())?;
-    let path = PathBuf::from(track.path);
+    let resolved: PathBuf = state.resolve_track_path(track_id, path.as_deref())?;
 
-    tokio::task::spawn_blocking(move || compute_offline_spectrogram(&path, 256, 128))
+    tokio::task::spawn_blocking(move || compute_offline_spectrogram(&resolved, 256, 128))
         .await
         .map_err(|e| format!("spectrogram task panicked: {e}"))?
         .map_err(|e| e.to_string())

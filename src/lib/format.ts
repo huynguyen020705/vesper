@@ -81,3 +81,26 @@ export function formatUpsamplingLabel(mode: UpsamplingMode): string {
 export function isHiRes(bitDepth: number, sampleRate: number): boolean {
   return bitDepth > 16 || sampleRate > 48_000;
 }
+
+export function pluralize(count: number, singular: string): string {
+  return `${count} ${count === 1 ? singular : `${singular}s`}`;
+}
+
+const ARTIST_SPLIT_RE =
+  /\s+(?:featuring|feat\.?|ft\.?|with|vs\.?|×|x|&|\+|\/)\s+|[;,]/i;
+
+/**
+ * Matches a track's artist / albumArtist tag against a consolidated Artist row
+ * so solo and featured tracks (e.g. `"Wren Evans"` & `"Wren Evans; itsnk"`) all appear.
+ */
+export function matchesArtistName(raw: string, selectedArtist: string): boolean {
+  const target = selectedArtist.trim().toLowerCase();
+  if (!target) return false;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === target) return true;
+  const tokens = raw
+    .split(ARTIST_SPLIT_RE)
+    .map((p) => p.trim().replace(/^[\[(]+|[\])]+$/g, "").trim().toLowerCase())
+    .filter(Boolean);
+  return tokens.includes(target);
+}

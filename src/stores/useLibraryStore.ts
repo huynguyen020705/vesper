@@ -20,6 +20,7 @@ interface LibraryState {
   favorites: TrackRecord[];
   favoriteIds: ReadonlySet<number>;
   favoritesLoaded: boolean;
+  libraryVersion: number;
   folderTree: FolderNode[];
   playlists: PlaylistSummary[];
   smartPlaylists: SmartPlaylist[];
@@ -49,6 +50,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   favorites: [],
   favoriteIds: new Set<number>(),
   favoritesLoaded: false,
+  libraryVersion: 0,
   folderTree: [],
   playlists: [],
   smartPlaylists: [],
@@ -80,7 +82,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       api.getPlaylists(),
       api.getSmartPlaylists().catch(() => [] as SmartPlaylist[]),
     ]);
-    set({
+    set((s) => ({
       watchedFolders,
       albums,
       artists,
@@ -88,12 +90,13 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       favorites,
       favoriteIds: new Set(favorites.map((t) => t.id)),
       favoritesLoaded: true,
+      libraryVersion: s.libraryVersion + 1,
       folderTree,
       playlists,
       smartPlaylists,
       scanning: false,
       scanProgress: null,
-    });
+    }));
   },
 
   addFolder: async (path) => {
@@ -139,33 +142,33 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   createPlaylist: async (name) => {
     const created = await api.createPlaylist(name);
     const playlists = await api.getPlaylists();
-    set({ playlists });
+    set((s) => ({ playlists, libraryVersion: s.libraryVersion + 1 }));
     return created;
   },
 
   deletePlaylist: async (id) => {
     await api.deletePlaylist(id);
     const playlists = await api.getPlaylists();
-    set({ playlists });
+    set((s) => ({ playlists, libraryVersion: s.libraryVersion + 1 }));
   },
 
   addTrackToPlaylist: async (playlistId, trackId) => {
     await api.addTrackToPlaylist(playlistId, trackId);
     const playlists = await api.getPlaylists();
-    set({ playlists });
+    set((s) => ({ playlists, libraryVersion: s.libraryVersion + 1 }));
   },
 
   createSmartPlaylist: async (name, filter) => {
     const created = await api.createSmartPlaylist(name, filter);
     const smartPlaylists = await api.getSmartPlaylists();
-    set({ smartPlaylists });
+    set((s) => ({ smartPlaylists, libraryVersion: s.libraryVersion + 1 }));
     return created;
   },
 
   deleteSmartPlaylist: async (id) => {
     await api.deleteSmartPlaylist(id);
     const smartPlaylists = await api.getSmartPlaylists();
-    set({ smartPlaylists });
+    set((s) => ({ smartPlaylists, libraryVersion: s.libraryVersion + 1 }));
   },
 
   setScanProgress: (scanProgress) =>

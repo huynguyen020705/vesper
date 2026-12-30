@@ -229,12 +229,12 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.15_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.15_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.15_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.16_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.16_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.16_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
-> **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v3 with a `.bak-v<N>` backup saved alongside the database.
+> **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v4 with a `.bak-v<N>` backup saved alongside the database.
 
 ---
 
@@ -261,6 +261,11 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.16 — DSP/Gapless Hardening, Incremental Library Scaling & Session Restore
+- **Audio & DSP Fixes:** Corrected BS2B crossfeed high-shelf transfer function to exact complementary form (`H_hi(z) = 1 - H_lo(z)`); fixed gapless same-format transitions to refresh ReplayGain, preserve Memory Play `ram_cached_bytes` across preloads, and synchronize `TrackFinished` / `position_ms` with actual ring-buffer playback drain; fixed UTF-8 mojibake (`â€”` → `—`) in engine status strings.
+- **Library Performance & Idle Power:** Added incremental folder scanning (skipping unchanged standalone files by `mtime` + per-directory cover caching), migrated SQLite to `v4` with an indexed Unicode `album_norm` column (`O(log N)` album track lookup, automatic `.bak-v3` backup), unified featured-artist consolidation across Rust & UI, and converted progress/FFT background threads to `Condvar`-based deep sleep when idle.
+- **UX & Polish:** Preloaded existing embedded lyrics in `TagEditorDrawer` and added batch **`Edit Album Tags`** for full albums; enabled Lyrics & Offline Spectrogram for external `Open With` / drag-and-drop files; added **`Session Restore`** (restores previous queue in **`Paused`** state at saved `position_ms` on startup); added live detail-view refresh on library edits, React StrictMode listener cleanup, and singular/plural label fixes.
 
 ### v0.4.15 — Instant Favorite Sync in Detail Views
 - Fixed favorite heart state failing to update immediately in **Album Detail**, **Folder**, **Playlist**, **Smart Playlist**, and **Focus Filter** views by backing `TrackListVirtual` with a reactive `favoriteIds` set in `useLibraryStore`.

@@ -39,6 +39,11 @@ pub trait AudioSourceDecoder: Send {
     fn is_native_dsd(&self) -> bool {
         false
     }
+
+    /// True if this decoder is already backed by an in-memory RAM cache (`MemoryTrackDecoder`).
+    fn is_memory_cached(&self) -> bool {
+        false
+    }
 }
 
 /// Opens the appropriate decoder for a [`TrackRequest`] using default [`DsdPcmConfig`].

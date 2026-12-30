@@ -806,7 +806,9 @@ pub fn restore_main_window(app: &AppHandle, open_island_settings: bool) {
 /// Cleanly exits both `main` and `taskbar-island` windows and stops the watcher thread.
 pub fn exit_app(app: &AppHandle) {
     let state = app.state::<AppState>();
+    state.save_config();
     state.app_exiting.store(true, Ordering::Relaxed);
+    state.fft_wake.notify_all();
     state.island_controller.shutdown();
     if let Some(island) = app.get_webview_window(ISLAND_WINDOW_LABEL) {
         let _ = island.hide();

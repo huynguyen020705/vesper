@@ -1,5 +1,7 @@
 //! Playback, queue, and local Auto-DJ IPC commands.
 
+use std::sync::atomic::Ordering;
+
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -25,9 +27,20 @@ pub struct PlayerSnapshot {
 #[tauri::command]
 pub fn get_player_snapshot(state: State<'_, AppState>) -> PlayerSnapshot {
     let auto_dj_enabled = state.auto_dj.lock().enabled;
+    let engine_state = state.engine.state();
+    let restored =
+        engine_state == PlaybackState::Stopped && state.has_restored_session.load(Ordering::Acquire);
+    let (ui_state, position_ms) = if restored {
+        (
+            PlaybackState::Paused,
+            state.restored_position_ms.load(Ordering::Acquire),
+        )
+    } else {
+        (engine_state, state.engine.position_ms())
+    };
     let q = state.queue.lock();
     PlayerSnapshot {
-        state: state.engine.state(),
+        state: ui_state,
         current_track: q.current().cloned(),
         queue: q.tracks(),
         queue_entries: q.entries.clone(),
@@ -35,7 +48,7 @@ pub fn get_player_snapshot(state: State<'_, AppState>) -> PlayerSnapshot {
         shuffle: q.shuffle,
         repeat: q.repeat,
         auto_dj_enabled,
-        position_ms: state.engine.position_ms(),
+        position_ms,
     }
 }
 
@@ -80,6 +93,7 @@ pub fn play_queue(
         active
     };
 
+    state.clear_restored_session();
     state
         .engine
         .play_track(track_to_request(&active))
@@ -91,6 +105,7 @@ pub fn play_queue(
     let _ = app.emit("player://progress", 0_u64);
     let _ = app.emit("player://track-changed", &active);
     state.emit_queue_updated(&app);
+    state.save_config();
     Ok(())
 }
 
@@ -151,21 +166,22 @@ pub fn remove_from_queue(
 
 #[tauri::command]
 pub fn toggle_play(state: State<'_, AppState>) {
-    match state.engine.state() {
-        PlaybackState::Playing => state.engine.pause(),
-        PlaybackState::Paused => state.engine.resume(),
-        PlaybackState::Stopped => {
-            let maybe = state.queue.lock().current().cloned();
-            if let Some(track) = maybe {
-                let _ = state.engine.play_track(track_to_request(&track));
-                state.sync_gapless_preload();
-            }
-        }
-    }
+    state.toggle_play_or_restore();
 }
 
 #[tauri::command]
 pub fn seek_track(state: State<'_, AppState>, position_ms: u64) {
+    if state.engine.state() == PlaybackState::Stopped
+        && state.has_restored_session.load(Ordering::Acquire)
+    {
+        state
+            .restored_position_ms
+            .store(position_ms, Ordering::Release);
+        if let Some(track) = state.queue.lock().current() {
+            state.smtc.set_timeline(position_ms, track.duration_ms);
+        }
+        return;
+    }
     state.engine.seek(position_ms);
     if let Some(track) = state.queue.lock().current() {
         state.smtc.set_timeline(position_ms, track.duration_ms);
@@ -281,6 +297,7 @@ pub fn toggle_auto_dj(
                 q.entries.first().map(|e| e.track.clone())
             };
             if let Some(track) = first {
+                state.clear_restored_session();
                 state
                     .engine
                     .play_track(track_to_request(&track))
@@ -341,6 +358,7 @@ pub fn seed_auto_dj_from_track(
         q.shuffle = false;
         q.set_user_queue(vec![track.clone()], 0);
     }
+    state.clear_restored_session();
     state.save_config();
 
     state
@@ -355,5 +373,6 @@ pub fn seed_auto_dj_from_track(
     let _ = app.emit("player://track-changed", &track);
     let snap = state.queue_snapshot();
     let _ = app.emit("player://queue-updated", &snap);
+    state.save_config();
     Ok(snap)
 }

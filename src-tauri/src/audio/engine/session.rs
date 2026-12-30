@@ -2,6 +2,7 @@
 //! Memory Play RAM caching, DSP pipeline construction, ringbuf pre-fill, and
 //! real-time render thread spawning.
 
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -32,17 +33,19 @@ pub(super) fn open_session(
     req: TrackRequest,
     existing_decoder: Option<Box<dyn AudioSourceDecoder>>,
     mut ram_cached_bytes: Option<usize>,
+    start_ms: u64,
     config: &AudioConfig,
     telemetry: &Arc<SharedTelemetry>,
     event_tx: &Sender<AudioEngineEvent>,
 ) -> Result<ActiveSession, AudioError> {
+    let is_fresh_decoder = existing_decoder.is_none();
     let mut decoder = match existing_decoder {
         Some(d) => d,
         None => open_decoder_with_config(&req, config.dsd_mode, config.dsp.dsd_pcm)?,
     };
 
-    // Memory Play: pre-decode full track into RAM when enabled and within budget.
-    if config.memory_play.enabled && ram_cached_bytes.is_none() {
+    // Memory Play: pre-decode full track into RAM when enabled and not already cached.
+    if config.memory_play.enabled && ram_cached_bytes.is_none() && !decoder.is_memory_cached() {
         let budget_bytes = (config.memory_play.max_budget_mb as usize).saturating_mul(1024 * 1024);
         match try_preload_track(decoder.as_mut(), budget_bytes) {
             Ok(MemoryPreloadResult::Cached {
@@ -56,7 +59,7 @@ pub(super) fn open_session(
                 let _ = event_tx.try_send(AudioEngineEvent::Notice {
                     level: NoticeLevel::Info,
                     message: format!(
-                        "Track exceeds RAM budget ({:.0} MB > {} MB) â€” using streaming buffer",
+                        "Track exceeds RAM budget ({:.0} MB > {} MB) — using streaming buffer",
                         estimated_bytes as f64 / (1024.0 * 1024.0),
                         config.memory_play.max_budget_mb
                     ),
@@ -65,10 +68,21 @@ pub(super) fn open_session(
             Err(e) => {
                 let _ = event_tx.try_send(AudioEngineEvent::Notice {
                     level: NoticeLevel::Warning,
-                    message: format!("Memory Play preload failed ({e}) â€” using streaming buffer"),
+                    message: format!("Memory Play preload failed ({e}) — using streaming buffer"),
                 });
             }
         }
+    }
+
+    // Apply initial seek offset before ringbuf pre-fill when resuming a restored session.
+    if is_fresh_decoder && start_ms > 0 {
+        let sr = decoder.format().sample_rate.max(1);
+        let target_frame = (start_ms * sr as u64) / 1000;
+        let landed = decoder.seek(target_frame).unwrap_or(target_frame);
+        let landed_ms = (landed * 1000) / sr as u64;
+        telemetry
+            .position_offset_ms
+            .store(landed_ms, Ordering::Release);
     }
 
     let source_fmt = decoder.format().clone();
@@ -167,7 +181,7 @@ pub(super) fn open_session(
         } else {
             let _ = event_tx.try_send(AudioEngineEvent::Notice {
                 level: NoticeLevel::Warning,
-                message: "No ASIO driver detected â€” falling back to WASAPI Shared mode".to_owned(),
+                message: "No ASIO driver detected — falling back to WASAPI Shared mode".to_owned(),
             });
             let (device, dev_id, dev_name) = open_device(config.device_id.as_deref())?;
             let neg = negotiate_format(
@@ -280,6 +294,9 @@ pub(super) fn open_session(
     telemetry.rt.drain_before_exit.store(false, Ordering::Release);
     telemetry.rt.played_frames.store(0, Ordering::Relaxed);
     telemetry
+        .track_start_wire_frame
+        .store(0, Ordering::Release);
+    telemetry
         .active_sample_rate
         .store(wire.sample_rate, Ordering::Relaxed);
     telemetry.device_lost.store(false, Ordering::Release);
@@ -327,6 +344,10 @@ pub(super) fn open_session(
         audio_prod,
         render_join: Some(render_join),
         device_id,
+        device_name,
+        actual_mode,
         ram_cached_bytes,
+        pushed_wire_frames: (prefilled / block_align) as u64,
+        pending_boundaries: VecDeque::new(),
     })
 }

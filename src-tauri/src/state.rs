@@ -2,17 +2,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter};
 
-use crate::audio::types::TrackRequest;
+use crate::audio::types::{PlaybackState, TrackRequest};
 use crate::audio::AudioEngine;
-use crate::config::PersistedConfig;
+use crate::config::{LastSessionState, PersistedConfig};
 use crate::library::auto_dj::{
     resolve_source_pool, select_upcoming_tracks, unix_now_secs, AutoDjConfig, SplitMix64,
 };
@@ -381,6 +381,9 @@ pub struct AppState {
     pub app_exiting: AtomicBool,
     pub watcher: Mutex<Option<LibraryWatcher>>,
     pub fft_channels: Arc<Mutex<HashMap<String, FftChannelSlot>>>,
+    pub fft_wake: Arc<Condvar>,
+    pub restored_position_ms: AtomicU64,
+    pub has_restored_session: AtomicBool,
     pub is_scanning: Arc<AtomicBool>,
     pub is_analyzing: Arc<AtomicBool>,
     pub cancel_analysis: Arc<AtomicBool>,
@@ -390,13 +393,98 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Persists the current audio config, watched folders, Auto-DJ, and Taskbar Island config.
+    /// Builds a bounded `LastSessionState` snapshot of the current queue and position.
+    pub fn build_last_session(&self) -> Option<LastSessionState> {
+        let (track_ids, current_index, shuffle, repeat) = {
+            let q = self.queue.lock();
+            let ids: Vec<i64> = q.entries.iter().map(|e| e.track.id).collect();
+            let cur = q.current_index.unwrap_or(0);
+            (ids, cur, q.shuffle, q.repeat)
+        };
+        let position_ms = if self.engine.state() == PlaybackState::Stopped
+            && self.has_restored_session.load(Ordering::Acquire)
+        {
+            self.restored_position_ms.load(Ordering::Acquire)
+        } else {
+            self.engine.position_ms()
+        };
+        LastSessionState::from_queue(&track_ids, current_index, position_ms, shuffle, repeat)
+    }
+
+    /// Clears the lazy restored-session marker once live playback begins or replaces the queue.
+    pub fn clear_restored_session(&self) {
+        self.has_restored_session.store(false, Ordering::Release);
+        self.restored_position_ms.store(0, Ordering::Release);
+    }
+
+    /// Takes the restored position in ms (if a restored session is waiting to start).
+    pub fn take_restored_position_ms(&self) -> u64 {
+        if self.has_restored_session.swap(false, Ordering::AcqRel) {
+            self.restored_position_ms.swap(0, Ordering::AcqRel)
+        } else {
+            0
+        }
+    }
+
+    /// Resolves a filesystem path for lyrics/spectrogram requests, supporting unindexed
+    /// external files (Open With / drag-drop) via explicit `path` or negative temp IDs in `PlayQueue`.
+    pub fn resolve_track_path(
+        &self,
+        track_id: i64,
+        explicit_path: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        if let Some(p) = explicit_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                let pb = PathBuf::from(trimmed);
+                if pb.exists() {
+                    return Ok(pb);
+                }
+            }
+        }
+        if track_id > 0
+            && let Ok(Some(t)) = self.db.get_track_by_id(track_id)
+        {
+            return Ok(PathBuf::from(t.path));
+        }
+        if let Some(found) = self
+            .queue
+            .lock()
+            .entries
+            .iter()
+            .find(|e| e.track.id == track_id)
+            .map(|e| PathBuf::from(&e.track.path))
+            && found.exists()
+        {
+            return Ok(found);
+        }
+        Err("track not found".to_owned())
+    }
+
+    /// Resumes playback, or starts a lazily restored paused session from its saved timestamp.
+    pub fn toggle_play_or_restore(&self) {
+        match self.engine.state() {
+            PlaybackState::Playing => self.engine.pause(),
+            PlaybackState::Paused => self.engine.resume(),
+            PlaybackState::Stopped => {
+                let start_ms = self.take_restored_position_ms();
+                let maybe = self.queue.lock().current().cloned();
+                if let Some(track) = maybe {
+                    let _ = self.engine.play_track_at(track_to_request(&track), start_ms);
+                    self.sync_gapless_preload();
+                }
+            }
+        }
+    }
+
+    /// Persists the current audio config, watched folders, Auto-DJ, Island, and last session.
     pub fn save_config(&self) {
         let cfg = PersistedConfig {
             audio: self.engine.config(),
             watched_folders: self.db.get_watched_folders().unwrap_or_default(),
             auto_dj: self.auto_dj.lock().clone(),
             taskbar_island: self.taskbar_island_config.lock().clone(),
+            last_session: self.build_last_session(),
         };
         let _ = cfg.save(&self.config_path);
     }
@@ -507,6 +595,7 @@ impl AppState {
 
         let _ = self.maintain_auto_dj_queue(None);
         self.sync_gapless_preload();
+        self.clear_restored_session();
 
         if let Some(track) = next_track {
             self.smtc.set_track(&track);
@@ -514,6 +603,7 @@ impl AppState {
             let _ = app.emit("player://track-changed", &track);
         }
         self.emit_queue_updated(app);
+        self.save_config();
     }
 
     /// Centralized skip-to-next used by IPC, tray menu, and SMTC hardware media keys.
@@ -535,6 +625,7 @@ impl AppState {
             return Ok(None);
         };
 
+        self.clear_restored_session();
         self.engine
             .play_track(track_to_request(&track))
             .map_err(|e| e.to_string())?;
@@ -545,6 +636,7 @@ impl AppState {
         let _ = app.emit("player://progress", 0_u64);
         let _ = app.emit("player://track-changed", &track);
         self.emit_queue_updated(app);
+        self.save_config();
         Ok(Some(track))
     }
 
@@ -565,6 +657,7 @@ impl AppState {
             q.entries.get(idx).map(|e| e.track.clone())
         };
         if let Some(track) = prev_track {
+            self.clear_restored_session();
             self.engine
                 .play_track(track_to_request(&track))
                 .map_err(|e| e.to_string())?;
@@ -574,6 +667,7 @@ impl AppState {
             let _ = app.emit("player://progress", 0_u64);
             let _ = app.emit("player://track-changed", &track);
             self.emit_queue_updated(app);
+            self.save_config();
             return Ok(Some(track));
         }
         Ok(None)

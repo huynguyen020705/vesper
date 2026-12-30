@@ -181,7 +181,10 @@ export const api = {
     invoke<void>("remove_track_from_playlist", { playlistId, trackId }),
   getPlaylistTracks: (playlistId: number) =>
     invoke<TrackRecord[]>("get_playlist_tracks", { playlistId }),
-  getLyrics: (trackId: number) => invoke<LyricsPayload>("get_lyrics", { trackId }),
+  getLyrics: (trackId: number, path?: string | null) =>
+    invoke<LyricsPayload>("get_lyrics", { trackId, path: path ?? null }),
+  getEmbeddedLyrics: (trackId: number) =>
+    invoke<string | null>("get_embedded_lyrics", { trackId }),
   startLoudnessScan: (force = false) =>
     invoke<void>("start_loudness_scan", { force }),
   cancelLoudnessScan: () => invoke<void>("cancel_loudness_scan"),
@@ -189,6 +192,8 @@ export const api = {
     invoke<TrackRecord>("analyze_single_track", { trackId }),
   editTrackTags: (trackId: number, payload: TagEditPayload) =>
     invoke<TrackRecord>("edit_track_tags", { trackId, payload }),
+  editAlbumTags: (trackIds: number[], payload: import("./types").AlbumTagEditPayload) =>
+    invoke<import("./types").BatchTagEditResult>("edit_album_tags", { trackIds, payload }),
   getAlbumEditions: (canonicalKey: string) =>
     invoke<AlbumSummary[]>("get_album_editions", { canonicalKey }),
   queryFocusTracks: (filter: FocusFilter) =>
@@ -225,6 +230,6 @@ export const api = {
   },
   unsubscribeFft: (generation: number) =>
     invoke<void>("unsubscribe_fft", { generation }),
-  inspectSpectrogram: (trackId: number) =>
-    invoke<SpectrogramData>("inspect_spectrogram", { trackId }),
+  inspectSpectrogram: (trackId: number, path?: string | null) =>
+    invoke<SpectrogramData>("inspect_spectrogram", { trackId, path: path ?? null }),
 };

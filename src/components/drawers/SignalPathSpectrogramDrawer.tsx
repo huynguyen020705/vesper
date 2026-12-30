@@ -28,6 +28,8 @@ export function SignalPathSpectrogramDrawer() {
   const [specError, setSpecError] = useState<string | null>(null);
 
   const targetId = inspectTrackId ?? currentTrack?.id ?? null;
+  const targetPath =
+    currentTrack && currentTrack.id === targetId ? currentTrack.path : null;
 
   useEffect(() => {
     if (!open || signalTab !== "spectrogram" || targetId === null) return;
@@ -35,7 +37,7 @@ export function SignalPathSpectrogramDrawer() {
     setLoadingSpec(true);
     setSpecError(null);
     api
-      .inspectSpectrogram(targetId)
+      .inspectSpectrogram(targetId, targetPath)
       .then((res) => {
         if (!cancelled) setSpecData(res);
       })
@@ -48,7 +50,7 @@ export function SignalPathSpectrogramDrawer() {
     return () => {
       cancelled = true;
     };
-  }, [open, signalTab, targetId]);
+  }, [open, signalTab, targetId, targetPath]);
 
   const badgeVariant =
     signalPath?.classification === "BitPerfect"

@@ -13,6 +13,13 @@ interface SelectedAlbum {
   albumArtist: string;
 }
 
+export interface AlbumTagEditorTarget {
+  album: string;
+  albumArtist: string;
+  tracks: TrackRecord[];
+  coverPath: string | null;
+}
+
 const VALID_NAV_VIEWS: readonly NavView[] = [
   "albums",
   "artists",
@@ -75,6 +82,7 @@ interface UiState {
   signalTab: "path" | "spectrogram";
   inspectTrackId: number | null;
   tagEditorTrack: TrackRecord | null;
+  albumTagEditor: AlbumTagEditorTarget | null;
   nowPlayingOpen: boolean;
   mainVisible: boolean;
   cmdkOpen: boolean;
@@ -95,6 +103,7 @@ interface UiState {
   openLyricsQueueTab: (tab: LyricsQueueTab) => void;
   openSpectrogram: (trackId: number) => void;
   openTagEditor: (track: TrackRecord | null) => void;
+  openAlbumTagEditor: (target: AlbumTagEditorTarget | null) => void;
   setSignalTab: (tab: "path" | "spectrogram") => void;
   setNowPlayingOpen: (open: boolean) => void;
   toggleNowPlaying: () => void;
@@ -119,6 +128,7 @@ export const useUiStore = create<UiState>((set) => ({
   signalTab: "path",
   inspectTrackId: null,
   tagEditorTrack: null,
+  albumTagEditor: null,
   nowPlayingOpen: false,
   mainVisible: true,
   cmdkOpen: false,
@@ -165,6 +175,7 @@ export const useUiStore = create<UiState>((set) => ({
   openSpectrogram: (inspectTrackId) =>
     set({ activeDrawer: "signal", signalTab: "spectrogram", inspectTrackId }),
   openTagEditor: (tagEditorTrack) => set({ tagEditorTrack }),
+  openAlbumTagEditor: (albumTagEditor) => set({ albumTagEditor }),
   setSignalTab: (signalTab) => set({ signalTab }),
   setNowPlayingOpen: (nowPlayingOpen) => set({ nowPlayingOpen }),
   toggleNowPlaying: () => set((s) => ({ nowPlayingOpen: !s.nowPlayingOpen })),

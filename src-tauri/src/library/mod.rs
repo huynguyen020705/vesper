@@ -238,6 +238,30 @@ pub struct TagEditPayload {
     pub remove_cover: bool,
 }
 
+/// Payload for batch-editing shared album-level metadata across non-virtual tracks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumTagEditPayload {
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub composer: Option<String>,
+    pub year: Option<u32>,
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub cover_image_path: Option<String>,
+    #[serde(default)]
+    pub remove_cover: bool,
+}
+
+/// Summary returned after batch-editing album tags.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchTagEditResult {
+    pub updated: usize,
+    pub skipped_virtual: usize,
+    pub failed: usize,
+}
+
 /// Result of importing a `.m3u` / `.m3u8` playlist file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

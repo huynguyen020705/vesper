@@ -5,12 +5,14 @@ mod orchestrator;
 mod session;
 
 use self::orchestrator::run_decoder_orchestrator;
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use ringbuf::traits::Split;
 use ringbuf::{HeapCons, HeapRb};
 
@@ -21,8 +23,8 @@ use crate::audio::output::wasapi_out::{list_output_devices, RtControl};
 use crate::audio::output::AudioDeviceInfo;
 use crate::audio::signal_path::SignalPath;
 use crate::audio::types::{
-    AudioConfig, AudioEngineEvent, AudioError, AudioFormat, ClipTelemetry, PlaybackState,
-    TrackRequest,
+    AudioConfig, AudioEngineEvent, AudioError, AudioFormat, ClipTelemetry, OutputMode,
+    PlaybackState, TrackRequest,
 };
 
 /// Size of the drop-oldest mono `f32` FFT tap buffer (~0.35s @ 48 kHz).
@@ -30,7 +32,11 @@ const FFT_RING_CAPACITY: usize = 16_384;
 
 /// Commands sent lock-free from IPC/UI threads to the Decoder/DSP worker thread.
 pub(super) enum EngineCommand {
-    Play { req: TrackRequest, generation: u64 },
+    Play {
+        req: TrackRequest,
+        generation: u64,
+        start_ms: u64,
+    },
     PreloadNext(Option<TrackRequest>),
     Pause,
     Resume,
@@ -54,6 +60,10 @@ pub struct EngineSnapshot {
 /// Shared read-only state mirrored for low-overhead polling from Tauri commands.
 pub(super) struct SharedTelemetry {
     pub(super) state: Mutex<PlaybackState>,
+    /// Condition variable signaled whenever `state` or `shutdown` changes (for idle-sleeping threads).
+    pub(super) state_cvar: Condvar,
+    /// Set during `AudioEngine::drop` so idle-sleeping observers exit cleanly.
+    pub(super) shutdown: AtomicBool,
     /// Lock-free mirror of playback state (`0 = Stopped`, `1 = Playing`, `2 = Paused`).
     pub(super) state_atomic: AtomicU8,
     pub(super) config: Mutex<AudioConfig>,
@@ -62,6 +72,8 @@ pub(super) struct SharedTelemetry {
     pub(super) active_sample_rate: AtomicU32,
     /// Seek offset in milliseconds (independent of upsampling ratio!).
     pub(super) position_offset_ms: AtomicU64,
+    /// Wire frame index at which the currently audible track began (for ringbuf-aligned gapless transitions).
+    pub(super) track_start_wire_frame: AtomicU64,
     /// Monotonic counter incremented synchronously on every `play_track` request.
     pub(super) playback_generation: AtomicU64,
     /// Generation currently bound to the live render thread / telemetry counters.
@@ -83,12 +95,15 @@ impl SharedTelemetry {
             .store(ex_vol_bits, Ordering::Relaxed);
         Self {
             state: Mutex::new(PlaybackState::Stopped),
+            state_cvar: Condvar::new(),
+            shutdown: AtomicBool::new(false),
             state_atomic: AtomicU8::new(0),
             config: Mutex::new(config),
             current_format: Mutex::new(None),
             signal_path: Mutex::new(None),
             active_sample_rate: AtomicU32::new(44_100),
             position_offset_ms: AtomicU64::new(0),
+            track_start_wire_frame: AtomicU64::new(0),
             playback_generation: AtomicU64::new(0),
             active_generation: AtomicU64::new(0),
             rt,
@@ -146,18 +161,45 @@ impl AudioEngine {
         }
     }
 
-    /// Starts playback of the given track immediately.
+    /// Starts playback of the given track immediately from frame 0.
     pub fn play_track(&self, req: TrackRequest) -> Result<(), AudioError> {
+        self.play_track_at(req, 0)
+    }
+
+    /// Starts playback of the given track starting at `start_ms` (seeking before ringbuf pre-fill).
+    pub fn play_track_at(&self, req: TrackRequest, start_ms: u64) -> Result<(), AudioError> {
         let generation = self
             .telemetry
             .playback_generation
             .fetch_add(1, Ordering::AcqRel)
             + 1;
-        self.telemetry.position_offset_ms.store(0, Ordering::Release);
+        self.telemetry
+            .position_offset_ms
+            .store(start_ms, Ordering::Release);
+        self.telemetry
+            .track_start_wire_frame
+            .store(0, Ordering::Release);
         self.telemetry.rt.played_frames.store(0, Ordering::Release);
         self.cmd_tx
-            .send(EngineCommand::Play { req, generation })
+            .send(EngineCommand::Play {
+                req,
+                generation,
+                start_ms,
+            })
             .map_err(|_| AudioError::InvalidState("audio engine thread stopped".to_owned()))
+    }
+
+    /// Blocks on the engine state condition variable while playback is not active.
+    /// Returns `false` if the engine is shutting down, or `true` once state is `Playing`.
+    pub fn wait_while_not_playing(&self) -> bool {
+        let mut guard = self.telemetry.state.lock();
+        while *guard != PlaybackState::Playing {
+            if self.telemetry.shutdown.load(Ordering::Acquire) {
+                return false;
+            }
+            self.telemetry.state_cvar.wait(&mut guard);
+        }
+        !self.telemetry.shutdown.load(Ordering::Acquire)
     }
 
     /// Pre-loads the next track for seamless gapless transitions.
@@ -291,7 +333,8 @@ impl AudioEngine {
         self.telemetry.signal_path.lock().clone()
     }
 
-    /// Current playback position in milliseconds (accurate across all upsampling ratios).
+    /// Current playback position in milliseconds (accurate across all upsampling ratios
+    /// and ringbuf-aligned gapless transitions).
     pub fn position_ms(&self) -> u64 {
         if self.telemetry.active_generation.load(Ordering::Acquire)
             != self.telemetry.playback_generation.load(Ordering::Acquire)
@@ -300,8 +343,9 @@ impl AudioEngine {
         }
         let sr = self.telemetry.active_sample_rate.load(Ordering::Relaxed).max(1) as u64;
         let offset_ms = self.telemetry.position_offset_ms.load(Ordering::Acquire);
+        let start_frame = self.telemetry.track_start_wire_frame.load(Ordering::Acquire);
         let played = self.telemetry.rt.played_frames.load(Ordering::Acquire);
-        offset_ms.saturating_add((played * 1000) / sr)
+        offset_ms.saturating_add((played.saturating_sub(start_frame) * 1000) / sr)
     }
 
     /// Number of hardware buffer underruns observed since engine start.
@@ -324,11 +368,22 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        self.telemetry.shutdown.store(true, Ordering::Release);
+        self.telemetry.state_cvar.notify_all();
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
         if let Some(handle) = self.worker_join.take() {
             let _ = handle.join();
         }
     }
+}
+
+/// Deferred gapless boundary emitted when the render thread actually reaches `boundary_wire_frame`.
+pub(super) struct PendingGaplessBoundary {
+    pub(super) boundary_wire_frame: u64,
+    pub(super) finished_path: PathBuf,
+    pub(super) next_path: PathBuf,
+    pub(super) next_format: AudioFormat,
+    pub(super) next_signal_path: SignalPath,
 }
 
 /// Active decoding + output backend session owned exclusively by the Decoder/DSP thread.
@@ -339,7 +394,13 @@ pub(super) struct ActiveSession {
     pub(super) audio_prod: ringbuf::HeapProd<u8>,
     pub(super) render_join: Option<JoinHandle<crate::audio::output::StreamExitReason>>,
     pub(super) device_id: String,
+    pub(super) device_name: String,
+    pub(super) actual_mode: OutputMode,
     pub(super) ram_cached_bytes: Option<usize>,
+    /// Cumulative wire frames pushed into `audio_prod` for this render session.
+    pub(super) pushed_wire_frames: u64,
+    /// Queued same-format gapless boundaries awaiting playback by the render thread.
+    pub(super) pending_boundaries: VecDeque<PendingGaplessBoundary>,
 }
 
 impl ActiveSession {
@@ -363,6 +424,9 @@ pub(super) fn set_state(
         PlaybackState::Paused => 2,
     };
     telemetry.state_atomic.store(code, Ordering::Release);
-    *telemetry.state.lock() = state;
+    {
+        *telemetry.state.lock() = state;
+    }
+    telemetry.state_cvar.notify_all();
     let _ = event_tx.try_send(AudioEngineEvent::StateChanged { state });
 }

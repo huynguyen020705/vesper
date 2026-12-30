@@ -159,7 +159,7 @@ impl SmtcController {
 fn dispatch_smtc_button(app: &AppHandle, button: SystemMediaTransportControlsButton) {
     let state = app.state::<AppState>();
     match button {
-        SystemMediaTransportControlsButton::Play => state.engine.resume(),
+        SystemMediaTransportControlsButton::Play => state.toggle_play_or_restore(),
         SystemMediaTransportControlsButton::Pause => state.engine.pause(),
         SystemMediaTransportControlsButton::Stop => state.engine.stop(),
         SystemMediaTransportControlsButton::Next => {

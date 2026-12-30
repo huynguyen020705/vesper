@@ -253,6 +253,9 @@ export function SyncedLyricsPanel({
 }) {
   const [fetchedLyrics, setFetchedLyrics] = useState<LyricsPayload | null>(null);
   const lyrics = preloadedLyrics !== undefined ? preloadedLyrics : fetchedLyrics;
+  const currentTrackPath = usePlayerStore((s) =>
+    s.currentTrack && s.currentTrack.id === trackId ? s.currentTrack.path : null,
+  );
   const seek = usePlayerStore((s) => s.seek);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const activeRef = useRef<HTMLButtonElement | null>(null);
@@ -267,7 +270,7 @@ export function SyncedLyricsPanel({
     let cancelled = false;
     setFetchedLyrics(null);
     void api
-      .getLyrics(trackId)
+      .getLyrics(trackId, currentTrackPath)
       .then((res) => {
         if (!cancelled) setFetchedLyrics(res);
       })
@@ -277,7 +280,7 @@ export function SyncedLyricsPanel({
     return () => {
       cancelled = true;
     };
-  }, [trackId, preloadedLyrics]);
+  }, [trackId, currentTrackPath, preloadedLyrics]);
 
   useEffect(() => {
     containerRef.current?.scrollTo({ top: 0, behavior: "auto" });

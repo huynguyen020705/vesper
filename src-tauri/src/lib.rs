@@ -11,12 +11,12 @@ pub mod platform;
 pub mod state;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use ringbuf::traits::Consumer;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -110,9 +110,42 @@ pub fn run() {
             let engine = Arc::new(AudioEngine::new(persisted.audio));
             let queue = Arc::new(Mutex::new(PlayQueue::default()));
             let fft_channels = Arc::new(Mutex::new(HashMap::<String, state::FftChannelSlot>::new()));
+            let fft_wake = Arc::new(Condvar::new());
             let is_scanning = Arc::new(AtomicBool::new(false));
             let is_analyzing = Arc::new(AtomicBool::new(false));
             let cancel_analysis = Arc::new(AtomicBool::new(false));
+
+            // Handle cold-start File Association / Open With CLI arguments.
+            let startup_args: Vec<String> = std::env::args().skip(1).collect();
+
+            // Restore the previous listening session lazily in Paused state when no CLI file was launched.
+            let mut restored_pos_ms = 0_u64;
+            let mut has_restored = false;
+            if startup_args.is_empty()
+                && let Some(ref sess) = persisted.last_session
+            {
+                let mut restored_tracks = Vec::with_capacity(sess.track_ids.len());
+                let mut mapped_cur: Option<usize> = None;
+                for (i, &id) in sess.track_ids.iter().enumerate() {
+                    if let Ok(Some(t)) = db.get_track_by_id(id) {
+                        if i == sess.current_index {
+                            mapped_cur = Some(restored_tracks.len());
+                        }
+                        restored_tracks.push(t);
+                    }
+                }
+                if !restored_tracks.is_empty() {
+                    let cur = mapped_cur.unwrap_or(0).min(restored_tracks.len() - 1);
+                    let dur = restored_tracks[cur].duration_ms;
+                    let pos = sess.position_ms.min(dur);
+                    let mut q = queue.lock();
+                    q.set_user_queue(restored_tracks, cur);
+                    q.shuffle = sess.shuffle;
+                    q.repeat = sess.repeat;
+                    restored_pos_ms = pos;
+                    has_restored = true;
+                }
+            }
 
             // Start filesystem watcher for automatic incremental library updates.
             let watcher_app = app_handle.clone();
@@ -142,6 +175,9 @@ pub fn run() {
                 app_exiting: AtomicBool::new(false),
                 watcher: Mutex::new(watcher),
                 fft_channels: Arc::clone(&fft_channels),
+                fft_wake: Arc::clone(&fft_wake),
+                restored_position_ms: AtomicU64::new(restored_pos_ms),
+                has_restored_session: AtomicBool::new(has_restored),
                 is_scanning,
                 is_analyzing,
                 cancel_analysis,
@@ -149,6 +185,14 @@ pub fn run() {
                 covers_dir,
                 smtc: smtc.clone(),
             };
+
+            if has_restored
+                && let Some(track) = app_state.queue.lock().current().cloned()
+            {
+                smtc.set_track(&track);
+                smtc.set_state(PlaybackState::Paused);
+                smtc.set_timeline(restored_pos_ms, track.duration_ms);
+            }
 
             app.manage(app_state);
 
@@ -161,12 +205,15 @@ pub fn run() {
             setup_tray(&app_handle)?;
 
             // Spawn background bridge threads.
-            spawn_event_bridge(app_handle.clone(), Arc::clone(&engine), smtc);
+            spawn_event_bridge(
+                app_handle.clone(),
+                Arc::clone(&engine),
+                smtc,
+                Arc::clone(&fft_wake),
+            );
             spawn_progress_ticker(app_handle.clone(), Arc::clone(&engine));
-            spawn_fft_streamer(Arc::clone(&engine), fft_channels);
+            spawn_fft_streamer(Arc::clone(&engine), fft_channels, fft_wake);
 
-            // Handle cold-start File Association / Open With CLI arguments.
-            let startup_args: Vec<String> = std::env::args().skip(1).collect();
             if !startup_args.is_empty() {
                 let app_open = app_handle.clone();
                 let _ = thread::spawn(move || {
@@ -253,10 +300,12 @@ pub fn run() {
             commands::library::remove_track_from_playlist,
             commands::library::get_playlist_tracks,
             commands::library::get_lyrics,
+            commands::library::get_embedded_lyrics,
             commands::library::start_loudness_scan,
             commands::library::cancel_loudness_scan,
             commands::library::analyze_single_track,
             commands::library::edit_track_tags,
+            commands::library::edit_album_tags,
             commands::library::get_album_editions,
             commands::library::query_focus_tracks,
             commands::library::get_smart_playlists,
@@ -299,11 +348,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 "show" => {
                     platform::taskbar_island::restore_main_window(app, false);
                 }
-                "toggle" => match state.engine.state() {
-                    PlaybackState::Playing => state.engine.pause(),
-                    PlaybackState::Paused => state.engine.resume(),
-                    PlaybackState::Stopped => {}
-                },
+                "toggle" => state.toggle_play_or_restore(),
                 "next" => {
                     let _ = state.advance_next_track(app);
                 }
@@ -329,6 +374,7 @@ fn spawn_event_bridge(
     app: AppHandle,
     engine: Arc<AudioEngine>,
     smtc: platform::smtc::SmtcController,
+    fft_wake: Arc<Condvar>,
 ) {
     let rx = engine.subscribe_events();
     let _ = thread::Builder::new()
@@ -338,6 +384,7 @@ fn spawn_event_bridge(
                 match &evt {
                     AudioEngineEvent::StateChanged { state } => {
                         smtc.set_state(*state);
+                        fft_wake.notify_all();
                         let _ = app.emit("player://state-changed", state);
                     }
                     AudioEngineEvent::SignalPathUpdated { signal_path } => {
@@ -382,26 +429,30 @@ fn spawn_progress_ticker(app: AppHandle, engine: Arc<AudioEngine>) {
             let mut last_peak_bits = (-120.0_f32).to_bits();
             let mut clip_tick = 0u8;
             loop {
-                thread::sleep(Duration::from_millis(100));
-                if engine.is_playing() {
-                    let pos = engine.position_ms();
-                    if pos != last_ms {
-                        last_ms = pos;
-                        let _ = app.emit("player://progress", pos);
-                    }
-                    clip_tick = clip_tick.wrapping_add(1);
-                    if clip_tick.is_multiple_of(3) {
-                        let t = engine.clip_telemetry();
-                        let pb = t.peak_dbfs.to_bits();
-                        if t.clip_count != last_clip_count || pb != last_peak_bits {
-                            last_clip_count = t.clip_count;
-                            last_peak_bits = pb;
-                            let _ = app.emit("audio://clip-telemetry", t);
-                        }
-                    }
-                } else {
+                if !engine.is_playing() {
                     last_ms = u64::MAX;
+                    // Sleep completely on Condvar while Stopped/Paused (zero idle CPU wakeups).
+                    if !engine.wait_while_not_playing() {
+                        break;
+                    }
+                    continue;
                 }
+                let pos = engine.position_ms();
+                if pos != last_ms {
+                    last_ms = pos;
+                    let _ = app.emit("player://progress", pos);
+                }
+                clip_tick = clip_tick.wrapping_add(1);
+                if clip_tick.is_multiple_of(3) {
+                    let t = engine.clip_telemetry();
+                    let pb = t.peak_dbfs.to_bits();
+                    if t.clip_count != last_clip_count || pb != last_peak_bits {
+                        last_clip_count = t.clip_count;
+                        last_peak_bits = pb;
+                        let _ = app.emit("audio://clip-telemetry", t);
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
             }
         });
 }
@@ -409,6 +460,7 @@ fn spawn_progress_ticker(app: AppHandle, engine: Arc<AudioEngine>) {
 fn spawn_fft_streamer(
     engine: Arc<AudioEngine>,
     channels_map: Arc<Mutex<HashMap<String, state::FftChannelSlot>>>,
+    fft_wake: Arc<Condvar>,
 ) {
     let Some(mut cons) = engine.take_fft_consumer() else {
         return;
@@ -420,23 +472,26 @@ fn spawn_fft_streamer(
             let mut bars = [0u8; FFT_BANDS];
             let mut drain = [0.0f32; 512];
             loop {
-                if !engine.is_playing() {
-                    while cons.pop_slice(&mut drain) > 0 {}
-                    thread::sleep(Duration::from_millis(120));
-                    continue;
-                }
-                let active_channels: Vec<tauri::ipc::Channel<Vec<u8>>> = channels_map
-                    .lock()
-                    .values()
-                    .filter_map(|slot| slot.channel.clone())
-                    .collect();
-                if active_channels.is_empty() {
-                    while cons.pop_slice(&mut drain) > 0 {}
-                    thread::sleep(Duration::from_millis(120));
-                    continue;
-                }
+                let active_channels: Vec<tauri::ipc::Channel<Vec<u8>>> = {
+                    let mut map = channels_map.lock();
+                    loop {
+                        let channels: Vec<tauri::ipc::Channel<Vec<u8>>> = map
+                            .values()
+                            .filter_map(|slot| slot.channel.clone())
+                            .collect();
+                        if engine.is_playing() && !channels.is_empty() {
+                            break channels;
+                        }
+                        while cons.pop_slice(&mut drain) > 0 {}
+                        // Park deeply until playback starts or a window subscribes to FFT.
+                        fft_wake.wait_for(&mut map, Duration::from_secs(5));
+                    }
+                };
                 // ~45 fps binary fan-out to subscribed windows (`main` / `taskbar-island`).
                 thread::sleep(Duration::from_millis(22));
+                if !engine.is_playing() {
+                    continue;
+                }
                 let sr = engine.active_sample_rate();
                 if sr > 0 {
                     analyzer.set_sample_rate(sr);

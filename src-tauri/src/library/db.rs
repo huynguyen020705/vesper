@@ -12,13 +12,13 @@ use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::library::{
-    AlbumSummary, ArtistSummary, CodecListeningStat, FocusFilter, FolderNode, LibraryError,
-    ListeningStats, PlayHistoryEntry, PlaylistSummary, SmartPlaylist, TagEditPayload, TrackRecord,
+    AlbumSummary, AlbumTagEditPayload, ArtistSummary, CodecListeningStat, FocusFilter, FolderNode,
+    LibraryError, ListeningStats, PlayHistoryEntry, PlaylistSummary, SmartPlaylist, TagEditPayload,
+    TrackRecord,
 };
 
-/// Current SQLite library schema version (`v3` adds EBU R128/DR, composer, multi-version grouping,
-/// booklet paths, local play history, and smart playlists).
-pub const LIBRARY_SCHEMA_VERSION: i64 = 3;
+/// Current SQLite library schema version (`v4` adds indexed Unicode `album_norm`).
+pub const LIBRARY_SCHEMA_VERSION: i64 = 4;
 
 /// Thread-safe SQLite database wrapper for Vesper's library index.
 pub struct LibraryDb {
@@ -53,7 +53,7 @@ impl LibraryDb {
         )?;
 
         if !has_tracks_table {
-            conn.execute_batch(FRESH_V3_SCHEMA_SQL)?;
+            conn.execute_batch(FRESH_V4_SCHEMA_SQL)?;
         } else if current_ver < LIBRARY_SCHEMA_VERSION {
             if is_file && path.exists() {
                 let bak = path.with_extension(format!("sqlite.bak-v{current_ver}"));
@@ -69,6 +69,33 @@ impl LibraryDb {
             if current_ver < 3 {
                 let tx = conn.transaction()?;
                 tx.execute_batch(MIGRATE_V2_TO_V3_SQL)?;
+                tx.commit()?;
+            }
+
+            if current_ver < 4 {
+                let tx = conn.transaction()?;
+                tx.execute_batch(
+                    "ALTER TABLE tracks ADD COLUMN album_norm TEXT NOT NULL DEFAULT '';",
+                )?;
+                let rows: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare("SELECT id, album FROM tracks")?;
+                    let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    let mut list = Vec::new();
+                    for item in mapped {
+                        list.push(item?);
+                    }
+                    list
+                };
+                {
+                    let mut upd = tx.prepare("UPDATE tracks SET album_norm = ?2 WHERE id = ?1")?;
+                    for (id, album) in rows {
+                        upd.execute(params![id, normalize_album_key(&album)])?;
+                    }
+                }
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_tracks_album_norm ON tracks(album_norm);
+                     PRAGMA user_version = 4;",
+                )?;
                 tx.commit()?;
             }
         }
@@ -112,7 +139,7 @@ impl LibraryDb {
                 "INSERT INTO tracks (
                     path, cue_start_frame, cue_end_frame,
                     iso_area, iso_track_index, iso_start_lsn, iso_end_lsn,
-                    title, artist, album_artist, album, composer,
+                    title, artist, album_artist, album, album_norm, composer,
                     track_number, disc_number, year, genre, codec, sample_rate, bit_depth,
                     channels, bitrate_kbps, duration_ms, cover_path, replay_gain_track_db,
                     replay_gain_album_db, replay_gain_peak, canonical_album_key, edition_label,
@@ -120,11 +147,11 @@ impl LibraryDb {
                 ) VALUES (
                     ?1, ?2, ?3,
                     ?4, ?5, ?6, ?7,
-                    ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-                    ?20, ?21, ?22, ?23, ?24,
-                    ?25, ?26, ?27, ?28,
-                    ?29, ?30
+                    ?8, ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24, ?25,
+                    ?26, ?27, ?28, ?29,
+                    ?30, ?31
                 )
                 ON CONFLICT(path, COALESCE(cue_start_frame, -1), COALESCE(iso_area, ''), COALESCE(iso_track_index, -1))
                 DO UPDATE SET
@@ -135,6 +162,7 @@ impl LibraryDb {
                     artist = excluded.artist,
                     album_artist = excluded.album_artist,
                     album = excluded.album,
+                    album_norm = excluded.album_norm,
                     composer = COALESCE(excluded.composer, tracks.composer),
                     track_number = excluded.track_number,
                     disc_number = excluded.disc_number,
@@ -169,6 +197,7 @@ impl LibraryDb {
                     t.artist,
                     t.album_artist,
                     t.album,
+                    normalize_album_key(&t.album),
                     t.composer,
                     t.track_number,
                     t.disc_number,
@@ -193,6 +222,23 @@ impl LibraryDb {
         }
         tx.commit()?;
         Ok(tracks.len())
+    }
+
+    /// Returns a `path -> modified_secs` map for standalone (non-CUE, non-ISO) tracks
+    /// so incremental scans can skip unchanged audio files completely.
+    pub fn get_standalone_modified_map(&self) -> Result<HashMap<String, i64>, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path, modified_secs FROM tracks
+             WHERE cue_start_frame IS NULL AND iso_track_index IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (p, m) = r?;
+            map.insert(p, m);
+        }
+        Ok(map)
     }
 
     pub fn prune_missing_files(&self) -> Result<usize, LibraryError> {
@@ -299,17 +345,14 @@ impl LibraryDb {
         album_artist: &str,
     ) -> Result<Vec<TrackRecord>, LibraryError> {
         let watched_roots = self.normalized_watched_roots()?;
-        let norm_target_album = album.trim().to_lowercase();
+        let norm_target_album = normalize_album_key(album);
         let norm_target_artist = album_artist.trim().to_lowercase();
 
         let all_matching: Vec<TrackRecord> = {
             let conn = self.conn.lock();
-            let mut stmt = conn.prepare(TRACK_SELECT)?;
-            let rows = stmt.query_map([], map_track_row)?;
-            let all = collect_rows(rows)?;
-            all.into_iter()
-                .filter(|t| t.album.trim().to_lowercase() == norm_target_album)
-                .collect()
+            let mut stmt = conn.prepare(&format!("{TRACK_SELECT} WHERE album_norm = ?1"))?;
+            let rows = stmt.query_map(params![norm_target_album], map_track_row)?;
+            collect_rows(rows)?
         };
 
         if all_matching.is_empty() {
@@ -461,22 +504,71 @@ impl LibraryDb {
 
     pub fn get_artists(&self) -> Result<Vec<ArtistSummary>, LibraryError> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT
-                album_artist, COUNT(DISTINCT album), COUNT(*), MAX(cover_path)
-             FROM tracks
-             GROUP BY album_artist
-             ORDER BY album_artist COLLATE NOCASE",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ArtistSummary {
-                artist: r.get(0)?,
-                album_count: r.get::<_, i64>(1)? as u32,
-                track_count: r.get::<_, i64>(2)? as u32,
-                cover_path: r.get(3)?,
-            })
+        let mut stmt = conn.prepare("SELECT album_artist, album_norm, cover_path FROM tracks")?;
+        let raw_rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
         })?;
-        collect_rows(rows)
+
+        struct ArtistBucket {
+            names: BTreeMap<String, usize>,
+            albums: BTreeSet<String>,
+            track_count: u32,
+            cover_path: Option<String>,
+        }
+
+        let mut buckets: BTreeMap<String, ArtistBucket> = BTreeMap::new();
+        for item in raw_rows {
+            let (album_artist, album_norm, cover_path) = item?;
+            let trimmed = album_artist.trim();
+            let primary_opt = extract_artist_tokens(trimmed).into_iter().next();
+            let (key, display) = match primary_opt {
+                Some((k, orig)) => (k, orig),
+                None => {
+                    let fallback = if trimmed.is_empty() {
+                        "Unknown Artist"
+                    } else {
+                        trimmed
+                    };
+                    (fallback.to_lowercase(), fallback.to_owned())
+                }
+            };
+            let entry = buckets.entry(key).or_insert_with(|| ArtistBucket {
+                names: BTreeMap::new(),
+                albums: BTreeSet::new(),
+                track_count: 0,
+                cover_path: None,
+            });
+            *entry.names.entry(display).or_insert(0) += 1;
+            entry.albums.insert(album_norm);
+            entry.track_count += 1;
+            if entry.cover_path.is_none() && cover_path.is_some() {
+                entry.cover_path = cover_path;
+            }
+        }
+
+        let mut out: Vec<ArtistSummary> = buckets
+            .into_values()
+            .map(|b| {
+                let artist = b
+                    .names
+                    .into_iter()
+                    .max_by(|(na, ca), (nb, cb)| ca.cmp(cb).then_with(|| nb.cmp(na)))
+                    .map(|(n, _)| n)
+                    .unwrap_or_else(|| "Unknown Artist".to_owned());
+                ArtistSummary {
+                    artist,
+                    album_count: b.albums.len() as u32,
+                    track_count: b.track_count,
+                    cover_path: b.cover_path,
+                }
+            })
+            .collect();
+        out.sort_by_key(|a| a.artist.to_lowercase());
+        Ok(out)
     }
 
     pub fn search_tracks(&self, query: &str) -> Result<Vec<TrackRecord>, LibraryError> {
@@ -722,14 +814,16 @@ impl LibraryDb {
         new_cover_path: Option<Option<String>>,
         canonical_album_key: &str,
     ) -> Result<(), LibraryError> {
+        let album_norm = normalize_album_key(&payload.album);
         let conn = self.conn.lock();
         match new_cover_path {
             Some(cover_opt) => {
                 conn.execute(
                     "UPDATE tracks SET
                         title = ?2, artist = ?3, album_artist = ?4, album = ?5,
-                        composer = ?6, year = ?7, genre = ?8, track_number = ?9,
-                        disc_number = ?10, cover_path = ?11, canonical_album_key = ?12
+                        album_norm = ?6, composer = ?7, year = ?8, genre = ?9,
+                        track_number = ?10, disc_number = ?11, cover_path = ?12,
+                        canonical_album_key = ?13
                      WHERE id = ?1",
                     params![
                         track_id,
@@ -737,6 +831,7 @@ impl LibraryDb {
                         payload.artist,
                         payload.album_artist,
                         payload.album,
+                        album_norm,
                         payload.composer,
                         payload.year,
                         payload.genre,
@@ -751,8 +846,8 @@ impl LibraryDb {
                 conn.execute(
                     "UPDATE tracks SET
                         title = ?2, artist = ?3, album_artist = ?4, album = ?5,
-                        composer = ?6, year = ?7, genre = ?8, track_number = ?9,
-                        disc_number = ?10, canonical_album_key = ?11
+                        album_norm = ?6, composer = ?7, year = ?8, genre = ?9,
+                        track_number = ?10, disc_number = ?11, canonical_album_key = ?12
                      WHERE id = ?1",
                     params![
                         track_id,
@@ -760,6 +855,7 @@ impl LibraryDb {
                         payload.artist,
                         payload.album_artist,
                         payload.album,
+                        album_norm,
                         payload.composer,
                         payload.year,
                         payload.genre,
@@ -769,6 +865,67 @@ impl LibraryDb {
                     ],
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    /// Updates only shared album-level fields on a track after a batch album tag write.
+    pub fn update_track_album_fields(
+        &self,
+        track_id: i64,
+        album: &str,
+        album_artist: &str,
+        payload: &AlbumTagEditPayload,
+        new_cover_path: Option<Option<String>>,
+        canonical_album_key: &str,
+    ) -> Result<(), LibraryError> {
+        let album_norm = normalize_album_key(album);
+        let conn = self.conn.lock();
+        if let Some(ref cover_opt) = new_cover_path {
+            conn.execute(
+                "UPDATE tracks SET
+                    album = ?2, album_norm = ?3, album_artist = ?4,
+                    canonical_album_key = ?5, cover_path = ?6
+                 WHERE id = ?1",
+                params![
+                    track_id,
+                    album,
+                    album_norm,
+                    album_artist,
+                    canonical_album_key,
+                    cover_opt,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE tracks SET
+                    album = ?2, album_norm = ?3, album_artist = ?4,
+                    canonical_album_key = ?5
+                 WHERE id = ?1",
+                params![track_id, album, album_norm, album_artist, canonical_album_key],
+            )?;
+        }
+        if let Some(ref composer) = payload.composer {
+            let trimmed = composer.trim();
+            let val = (!trimmed.is_empty()).then_some(trimmed);
+            conn.execute(
+                "UPDATE tracks SET composer = ?2 WHERE id = ?1",
+                params![track_id, val],
+            )?;
+        }
+        if let Some(year) = payload.year {
+            conn.execute(
+                "UPDATE tracks SET year = ?2 WHERE id = ?1",
+                params![track_id, year],
+            )?;
+        }
+        if let Some(ref genre) = payload.genre {
+            let trimmed = genre.trim();
+            let val = (!trimmed.is_empty()).then_some(trimmed);
+            conn.execute(
+                "UPDATE tracks SET genre = ?2 WHERE id = ?1",
+                params![track_id, val],
+            )?;
         }
         Ok(())
     }
@@ -1162,7 +1319,7 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-const FRESH_V3_SCHEMA_SQL: &str = "
+const FRESH_V4_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS watched_folders (
         path TEXT PRIMARY KEY
     );
@@ -1180,6 +1337,7 @@ const FRESH_V3_SCHEMA_SQL: &str = "
         artist TEXT NOT NULL,
         album_artist TEXT NOT NULL,
         album TEXT NOT NULL,
+        album_norm TEXT NOT NULL DEFAULT '',
         composer TEXT,
         track_number INTEGER,
         disc_number INTEGER,
@@ -1211,6 +1369,7 @@ const FRESH_V3_SCHEMA_SQL: &str = "
     CREATE UNIQUE INDEX IF NOT EXISTS idx_tracks_unique_key
         ON tracks(path, COALESCE(cue_start_frame, -1), COALESCE(iso_area, ''), COALESCE(iso_track_index, -1));
     CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album_artist, album);
+    CREATE INDEX IF NOT EXISTS idx_tracks_album_norm ON tracks(album_norm);
     CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
     CREATE INDEX IF NOT EXISTS idx_tracks_favorite ON tracks(is_favorite);
     CREATE INDEX IF NOT EXISTS idx_tracks_canonical_album ON tracks(canonical_album_key);
@@ -1248,7 +1407,7 @@ const FRESH_V3_SCHEMA_SQL: &str = "
         updated_at INTEGER NOT NULL
     );
 
-    PRAGMA user_version = 3;
+    PRAGMA user_version = 4;
 ";
 
 const MIGRATE_TO_V2_SQL: &str = "
@@ -1402,6 +1561,10 @@ impl DisjointSet {
             self.rank[ra] += 1;
         }
     }
+}
+
+fn normalize_album_key(album: &str) -> String {
+    album.trim().to_lowercase()
 }
 
 fn normalize_dir_key(path: &str) -> String {
@@ -1978,5 +2141,110 @@ mod tests {
                 "BONUS TRACK",
             ]
         );
+    }
+
+    #[test]
+    fn sqlite_v3_to_v4_migration_creates_backup_and_backfills_unicode_album_norm() {
+        let dir = std::env::temp_dir().join(format!("vesper_v3_v4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("library.sqlite");
+
+        // Seed a realistic v3 database (without `album_norm`).
+        {
+            let conn = Connection::open(&db_path).expect("open raw v3");
+            conn.execute_batch(
+                "CREATE TABLE watched_folders (path TEXT PRIMARY KEY);
+                 CREATE TABLE tracks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     path TEXT NOT NULL, cue_start_frame INTEGER, cue_end_frame INTEGER,
+                     iso_area TEXT, iso_track_index INTEGER, iso_start_lsn INTEGER, iso_end_lsn INTEGER,
+                     title TEXT NOT NULL, artist TEXT NOT NULL, album_artist TEXT NOT NULL, album TEXT NOT NULL,
+                     composer TEXT, track_number INTEGER, disc_number INTEGER, year INTEGER, genre TEXT,
+                     codec TEXT NOT NULL, sample_rate INTEGER NOT NULL, bit_depth INTEGER NOT NULL,
+                     channels INTEGER NOT NULL, bitrate_kbps INTEGER, duration_ms INTEGER NOT NULL,
+                     cover_path TEXT, is_favorite INTEGER NOT NULL DEFAULT 0,
+                     replay_gain_track_db REAL, replay_gain_album_db REAL, replay_gain_peak REAL,
+                     true_peak_dbtp REAL, dr_score INTEGER, album_dr_score INTEGER, analyzed_at INTEGER,
+                     canonical_album_key TEXT, edition_label TEXT, play_count INTEGER NOT NULL DEFAULT 0,
+                     last_played_at INTEGER, booklet_path TEXT, modified_secs INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE UNIQUE INDEX idx_tracks_unique_key
+                     ON tracks(path, COALESCE(cue_start_frame, -1), COALESCE(iso_area, ''), COALESCE(iso_track_index, -1));
+                 INSERT INTO tracks (path, title, artist, album_artist, album, codec, sample_rate, bit_depth, channels, duration_ms)
+                 VALUES ('D:\\Music\\no.flac', 'Thu Doi', 'Wren Evans', 'Wren Evans', '  NỔ  ', 'FLAC', 48000, 16, 2, 200000);
+                 PRAGMA user_version = 3;",
+            )
+            .expect("seed v3 schema");
+        }
+
+        let db = LibraryDb::open(&db_path).expect("migrate v3 -> v4");
+        let bak_path = dir.join("library.sqlite.bak-v3");
+        assert!(bak_path.exists(), "must create .bak-v3 backup before migrating");
+
+        let ver: i64 = db
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("read user_version");
+        assert_eq!(ver, 4);
+
+        let norm: String = db
+            .conn
+            .lock()
+            .query_row("SELECT album_norm FROM tracks WHERE path = 'D:\\Music\\no.flac'", [], |r| {
+                r.get(0)
+            })
+            .expect("read album_norm");
+        assert_eq!(norm, "nổ");
+
+        // Indexed Unicode lookup matches regardless of case (`Nổ` vs `NỔ`).
+        let found = db
+            .get_album_tracks("Nổ", "Wren Evans")
+            .expect("lookup unicode album");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Thu Doi");
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_artists_consolidates_featured_artists() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        let t1 = make_track(
+            r"D:\Music\Wren\1.flac",
+            "Track 1",
+            "Wren Evans",
+            "Wren Evans",
+            "NỔ",
+            1,
+            None,
+        );
+        let t2 = make_track(
+            r"D:\Music\Wren\2.flac",
+            "Track 2",
+            "Wren Evans; itsnk",
+            "Wren Evans; itsnk",
+            "NỔ",
+            2,
+            None,
+        );
+        let t3 = make_track(
+            r"D:\Music\Wren\3.flac",
+            "Track 3",
+            "Wren Evans feat. Guest",
+            "Wren Evans feat. Guest",
+            "LOI CHOI",
+            1,
+            None,
+        );
+        db.upsert_tracks(&[t1, t2, t3]).expect("insert");
+
+        let artists = db.get_artists().expect("get artists");
+        assert_eq!(artists.len(), 1, "featured variants should consolidate under Wren Evans");
+        assert_eq!(artists[0].artist, "Wren Evans");
+        assert_eq!(artists[0].album_count, 2);
+        assert_eq!(artists[0].track_count, 3);
     }
 }

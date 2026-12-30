@@ -127,6 +127,10 @@ impl AudioSourceDecoder for MemoryTrackDecoder {
     fn is_native_dsd(&self) -> bool {
         self.is_native_dsd
     }
+
+    fn is_memory_cached(&self) -> bool {
+        true
+    }
 }
 
 /// Returns the compact RAM storage size (in bytes per interleaved sample) for `format`.

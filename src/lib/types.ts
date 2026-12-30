@@ -366,6 +366,22 @@ export interface TagEditPayload {
   removeCover: boolean;
 }
 
+export interface AlbumTagEditPayload {
+  album?: string | null;
+  albumArtist?: string | null;
+  composer?: string | null;
+  year?: number | null;
+  genre?: string | null;
+  coverImagePath?: string | null;
+  removeCover: boolean;
+}
+
+export interface BatchTagEditResult {
+  updated: number;
+  skippedVirtual: number;
+  failed: number;
+}
+
 export interface M3uImportResult {
   playlist: PlaylistSummary;
   matched: number;

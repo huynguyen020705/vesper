@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { pluralize } from "@/lib/format";
 import { getSavedScroll, saveScroll } from "@/lib/scrollMemory";
 import { api, coverUrl } from "@/lib/tauri";
 import type { ArtistSummary, FolderNode, PlaylistSummary, SmartPlaylist } from "@/lib/types";
@@ -146,7 +147,7 @@ export function ArtistList({
                     {a.artist}
                   </div>
                   <div className="text-[11.5px] tabular-mono text-[#8A8F98]">
-                    {a.albumCount} albums · {a.trackCount} tracks
+                    {pluralize(a.albumCount, "album")} · {pluralize(a.trackCount, "track")}
                   </div>
                 </div>
               </button>
@@ -202,7 +203,7 @@ export function FolderTree({
                 <span className="truncate">{root.name}</span>
               </span>
               <span className="text-[11px] tabular-mono text-[#8A8F98]">
-                {root.trackCount} tracks
+                {pluralize(root.trackCount, "track")}
               </span>
             </button>
             {root.children.length > 0 && (
@@ -342,7 +343,7 @@ export function PlaylistsView({
                   {pl.name}
                 </div>
                 <div className="text-[11px] tabular-mono text-[#8A8F98]">
-                  {pl.trackCount} tracks
+                  {pluralize(pl.trackCount, "track")}
                 </div>
               </div>
             </div>

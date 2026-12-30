@@ -217,13 +217,119 @@ pub fn get_playlist_tracks(
 }
 
 #[tauri::command]
-pub fn get_lyrics(state: State<'_, AppState>, track_id: i64) -> Result<LyricsPayload, String> {
+pub fn get_lyrics(
+    state: State<'_, AppState>,
+    track_id: i64,
+    path: Option<String>,
+) -> Result<LyricsPayload, String> {
+    let resolved = state.resolve_track_path(track_id, path.as_deref())?;
+    Ok(load_lyrics_for_track(&resolved))
+}
+
+#[tauri::command]
+pub fn get_embedded_lyrics(
+    state: State<'_, AppState>,
+    track_id: i64,
+) -> Result<Option<String>, String> {
     let track = state
         .db
         .get_track_by_id(track_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "track not found".to_owned())?;
-    Ok(load_lyrics_for_track(Path::new(&track.path)))
+    if track.cue_start_frame.is_some() || track.iso_track_index.is_some() {
+        return Ok(None);
+    }
+    crate::library::tag_editor::read_embedded_lyrics(Path::new(&track.path))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn edit_album_tags(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track_ids: Vec<i64>,
+    payload: crate::library::AlbumTagEditPayload,
+) -> Result<crate::library::BatchTagEditResult, String> {
+    let db = Arc::clone(&state.db);
+    let covers_dir = state.covers_dir.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let prepared_cover = if !payload.remove_cover
+            && let Some(ref img_path) = payload.cover_image_path
+        {
+            Some(
+                crate::library::tag_editor::prepare_cover_asset(img_path, &covers_dir)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+
+        let mut updated = 0usize;
+        let mut skipped_virtual = 0usize;
+        let mut failed = 0usize;
+
+        for id in track_ids {
+            let Ok(Some(track)) = db.get_track_by_id(id) else {
+                failed += 1;
+                continue;
+            };
+            if track.cue_start_frame.is_some() || track.iso_track_index.is_some() {
+                skipped_virtual += 1;
+                continue;
+            }
+            let cover_ref = prepared_cover
+                .as_ref()
+                .map(|(b, m, p)| (b.as_slice(), m.clone(), p.as_str()));
+            match crate::library::tag_editor::write_album_track_tags(&track, &payload, cover_ref) {
+                Ok(cover_change) => {
+                    let next_album = payload
+                        .album
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&track.album);
+                    let next_aa = payload
+                        .album_artist
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&track.album_artist);
+                    let canonical =
+                        crate::library::scanner::canonical_album_key(next_aa, next_album);
+                    if db
+                        .update_track_album_fields(
+                            id,
+                            next_album,
+                            next_aa,
+                            &payload,
+                            cover_change,
+                            &canonical,
+                        )
+                        .is_ok()
+                    {
+                        updated += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                Err(_) => {
+                    failed += 1;
+                }
+            }
+        }
+
+        Ok::<_, String>(crate::library::BatchTagEditResult {
+            updated,
+            skipped_virtual,
+            failed,
+        })
+    })
+    .await
+    .map_err(|e| format!("album tag edit task failed: {e}"))??;
+
+    let _ = app.emit("library://updated", 0usize);
+    Ok(result)
 }
 
 #[tauri::command]

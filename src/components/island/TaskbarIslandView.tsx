@@ -486,6 +486,8 @@ export function TaskbarIslandView() {
     };
   }, [isPlaying, islandVisible, draggingSeekMs, durationMs]);
 
+  const currentTrackPath = currentTrack?.path ?? null;
+
   // Fetch synced lyrics whenever track changes (if syncedLyrics mode is active).
   useEffect(() => {
     if (trackId === null) {
@@ -494,7 +496,7 @@ export function TaskbarIslandView() {
     }
     let cancelled = false;
     void api
-      .getLyrics(trackId)
+      .getLyrics(trackId, currentTrackPath)
       .then((payload) => {
         if (!cancelled) setLyricsState({ trackId, payload });
       })
@@ -504,7 +506,7 @@ export function TaskbarIslandView() {
     return () => {
       cancelled = true;
     };
-  }, [trackId]);
+  }, [trackId, currentTrackPath]);
 
   const activeLyrics =
     lyricsState !== null && lyricsState.trackId === trackId

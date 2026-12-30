@@ -8,6 +8,69 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioConfig;
 use crate::library::auto_dj::AutoDjConfig;
 use crate::platform::taskbar_island::TaskbarIslandConfig;
+use crate::state::RepeatMode;
+
+/// Maximum number of queue track IDs persisted in `last_session`.
+pub const MAX_SESSION_QUEUE_IDS: usize = 200;
+
+/// Compact snapshot of the user's previous listening session restored in `Paused` state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastSessionState {
+    pub track_ids: Vec<i64>,
+    pub current_index: usize,
+    pub position_ms: u64,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: RepeatMode,
+}
+
+impl LastSessionState {
+    /// Builds a bounded session snapshot anchored around `current_index` so large queues
+    /// stay compact inside `config.json` (at most [`MAX_SESSION_QUEUE_IDS`] entries).
+    pub fn from_queue(
+        track_ids: &[i64],
+        current_index: usize,
+        position_ms: u64,
+        shuffle: bool,
+        repeat: RepeatMode,
+    ) -> Option<Self> {
+        // Filter out negative temporary IDs from unindexed external files.
+        let mut filtered = Vec::with_capacity(track_ids.len().min(MAX_SESSION_QUEUE_IDS));
+        let mut mapped_cur: Option<usize> = None;
+        for (i, &id) in track_ids.iter().enumerate() {
+            if id <= 0 {
+                continue;
+            }
+            if i == current_index {
+                mapped_cur = Some(filtered.len());
+            }
+            filtered.push(id);
+        }
+        if filtered.is_empty() {
+            return None;
+        }
+        let cur = mapped_cur.unwrap_or(0).min(filtered.len() - 1);
+        let (slice, new_cur) = if filtered.len() <= MAX_SESSION_QUEUE_IDS {
+            (filtered, cur)
+        } else {
+            let half = MAX_SESSION_QUEUE_IDS / 2;
+            let start = cur
+                .saturating_sub(half)
+                .min(filtered.len() - MAX_SESSION_QUEUE_IDS);
+            let end = start + MAX_SESSION_QUEUE_IDS;
+            (filtered[start..end].to_vec(), cur - start)
+        };
+        Some(Self {
+            track_ids: slice,
+            current_index: new_cur,
+            position_ms,
+            shuffle,
+            repeat,
+        })
+    }
+}
 
 /// Root configuration persisted inside the OS app config directory.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -19,6 +82,8 @@ pub struct PersistedConfig {
     pub auto_dj: AutoDjConfig,
     #[serde(default)]
     pub taskbar_island: TaskbarIslandConfig,
+    #[serde(default)]
+    pub last_session: Option<LastSessionState>,
 }
 
 impl PersistedConfig {
@@ -41,5 +106,48 @@ impl PersistedConfig {
         fs::write(&tmp, json).map_err(|e| format!("write temp config failed: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("commit config failed: {e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_config_defaults_last_session_for_old_json() {
+        let mut value = serde_json::to_value(PersistedConfig {
+            watched_folders: vec!["D:\\MusicFLAC".to_owned()],
+            ..Default::default()
+        })
+        .expect("default config should serialize");
+        value
+            .as_object_mut()
+            .expect("root should be object")
+            .remove("lastSession");
+        let old = serde_json::to_string(&value).expect("stringify legacy config");
+        let parsed: PersistedConfig = serde_json::from_str(&old).expect("deserialize old config");
+        assert!(parsed.last_session.is_none());
+        assert_eq!(parsed.watched_folders, vec!["D:\\MusicFLAC"]);
+    }
+
+    #[test]
+    fn last_session_windows_large_queues_and_skips_negative_ids() {
+        let ids: Vec<i64> = (1..=350).collect();
+        let sess = LastSessionState::from_queue(&ids, 250, 42_500, true, RepeatMode::All)
+            .expect("should produce session");
+        assert_eq!(sess.track_ids.len(), MAX_SESSION_QUEUE_IDS);
+        assert_eq!(sess.track_ids[sess.current_index], 251);
+        assert_eq!(sess.position_ms, 42_500);
+        assert!(sess.shuffle);
+        assert_eq!(sess.repeat, RepeatMode::All);
+
+        // External negative IDs are omitted cleanly.
+        let mixed = vec![-1, 10, -2, 20, 30];
+        let sess2 = LastSessionState::from_queue(&mixed, 3, 1_000, false, RepeatMode::Off)
+            .expect("mixed session");
+        assert_eq!(sess2.track_ids, vec![10, 20, 30]);
+        assert_eq!(sess2.current_index, 1);
+
+        assert!(LastSessionState::from_queue(&[-1, -2], 0, 0, false, RepeatMode::Off).is_none());
     }
 }

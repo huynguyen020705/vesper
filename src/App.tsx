@@ -27,7 +27,7 @@ import { AudioOutputDrawer } from "@/components/drawers/AudioOutputDrawer";
 import { EqDrawer } from "@/components/drawers/EqDrawer";
 import { LyricsQueueDrawer } from "@/components/drawers/LyricsQueueDrawer";
 import { SignalPathSpectrogramDrawer } from "@/components/drawers/SignalPathSpectrogramDrawer";
-import { TagEditorDrawer } from "@/components/drawers/TagEditorDrawer";
+import { AlbumTagEditorDrawer, TagEditorDrawer } from "@/components/drawers/TagEditorDrawer";
 import { MainView } from "@/components/layout/MainView";
 import { NowPlayingView } from "@/components/layout/NowPlayingView";
 import { PlayerBar } from "@/components/layout/PlayerBar";
@@ -58,7 +58,7 @@ function AboutModal() {
           Vesper
         </h2>
         <p className="mt-1 text-xs tabular-mono text-[#8A8F98]">
-          v0.4.15 · com.vesper.audio
+          v0.4.16 · com.vesper.audio
         </p>
         <p className="mt-3 text-[12.5px] leading-relaxed text-[#8A8F98]">
           100% local audiophile music player powered by native Rust Symphonia, WavPack,
@@ -119,14 +119,22 @@ export function App() {
 
     const unsubShortcuts = registerVesperShortcuts();
     const unlisteners: Array<() => void> = [];
+    let cancelled = false;
+    const register = (unsub: () => void) => {
+      if (cancelled) {
+        unsub();
+      } else {
+        unlisteners.push(unsub);
+      }
+    };
 
     const setupListeners = async () => {
-      unlisteners.push(
+      register(
         await listen<ClipTelemetry>("audio://clip-telemetry", (e) => {
           useAudioConfigStore.getState().setClipTelemetry(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await getCurrentWebview().onDragDropEvent((event) => {
           if (event.payload.type === "over" || event.payload.type === "enter") {
             setDraggingFiles(true);
@@ -150,47 +158,47 @@ export function App() {
           }
         }),
       );
-      unlisteners.push(
+      register(
         await listen<PlaybackState>("player://state-changed", (e) => {
           usePlayerStore.getState().setPlaybackState(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<TrackRecord>("player://track-changed", (e) => {
           usePlayerStore.getState().setCurrentTrack(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<QueueSnapshot>("player://queue-updated", (e) => {
           usePlayerStore.getState().applyQueueSnapshot(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<number>("player://progress", (e) => {
           useProgressStore.getState().setPositionMs(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<SignalPath>("audio://signal-path", (e) => {
           useAudioConfigStore.getState().setSignalPath(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<TaskbarIslandConfig>("ui://taskbar-island-config", (e) => {
           useAudioConfigStore.getState().setTaskbarIslandConfig(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<boolean>("ui://main-visibility", (e) => {
           useUiStore.getState().setMainVisible(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen("ui://open-island-settings", () => {
           useUiStore.getState().openOutputTab("island");
         }),
       );
-      unlisteners.push(
+      register(
         await listen<{ deviceId: string; reason: string }>(
           "audio://device-lost",
           (e) => {
@@ -199,12 +207,12 @@ export function App() {
           },
         ),
       );
-      unlisteners.push(
+      register(
         await listen("audio://devices-changed", () => {
           void useAudioConfigStore.getState().refreshDevices();
         }),
       );
-      unlisteners.push(
+      register(
         await listen<{ level: string; message: string }>("audio://notice", (e) => {
           if (e.payload.level === "Warning") {
             toast.warning(e.payload.message);
@@ -215,7 +223,7 @@ export function App() {
           }
         }),
       );
-      unlisteners.push(
+      register(
         await listen<string>("audio://error", (e) => {
           if (e.payload.includes("DST-compressed SACD")) {
             toast.error("DST-compressed SACD is not supported yet", {
@@ -227,17 +235,17 @@ export function App() {
           }
         }),
       );
-      unlisteners.push(
+      register(
         await listen<ScanProgress>("library://scan-progress", (e) => {
           useLibraryStore.getState().setScanProgress(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<AnalysisProgress>("library://analysis-progress", (e) => {
           useLibraryStore.getState().setAnalysisProgress(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<number>("library://updated", (e) => {
           void useLibraryStore.getState().refreshAll();
           if (e.payload > 0) {
@@ -250,6 +258,7 @@ export function App() {
     void setupListeners();
 
     return () => {
+      cancelled = true;
       unsubShortcuts();
       for (const unsub of unlisteners) unsub();
     };
@@ -275,6 +284,7 @@ export function App() {
       <SignalPathSpectrogramDrawer />
       <LyricsQueueDrawer />
       <TagEditorDrawer />
+      <AlbumTagEditorDrawer />
 
       {/* cmdk Command Palette (Ctrl+K) */}
       <CommandPalette />

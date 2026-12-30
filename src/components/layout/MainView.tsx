@@ -7,6 +7,7 @@ import {
   Clock,
   Disc3,
   Filter,
+  Pencil,
   Play,
   Save,
   Search,
@@ -19,6 +20,8 @@ import {
   formatDurationMs,
   formatKhzShort,
   isHiRes,
+  matchesArtistName,
+  pluralize,
   resolveTrackDiscNumber,
 } from "@/lib/format";
 import type {
@@ -84,12 +87,14 @@ export function MainView() {
   const goBack = useUiStore((s) => s.goBack);
   const setSearchQuery = useUiStore((s) => s.setSearchQuery);
   const setTrackSort = useUiStore((s) => s.setTrackSort);
+  const openAlbumTagEditor = useUiStore((s) => s.openAlbumTagEditor);
 
   const watchedFolders = useLibraryStore((s) => s.watchedFolders);
   const albums = useLibraryStore((s) => s.albums);
   const artists = useLibraryStore((s) => s.artists);
   const tracks = useLibraryStore((s) => s.tracks);
   const favorites = useLibraryStore((s) => s.favorites);
+  const libraryVersion = useLibraryStore((s) => s.libraryVersion);
   const folderTree = useLibraryStore((s) => s.folderTree);
   const playlists = useLibraryStore((s) => s.playlists);
   const smartPlaylists = useLibraryStore((s) => s.smartPlaylists);
@@ -159,6 +164,7 @@ export function MainView() {
     selectedPlaylistId,
     selectedSmartPlaylistId,
     albumMeta?.canonicalAlbumKey,
+    libraryVersion,
   ]);
 
   useEffect(() => {
@@ -166,7 +172,7 @@ export function MainView() {
       void api.getPlayHistory(100).then(setHistoryEntries).catch(() => {});
       void api.getListeningStats().then(setStats).catch(() => {});
     }
-  }, [activeNav, tracks.length]);
+  }, [activeNav, tracks.length, libraryVersion]);
 
   useEffect(() => {
     if (!hasActiveFocus(focus)) {
@@ -177,7 +183,7 @@ export function MainView() {
       .queryFocusTracks(focus)
       .then(setFocusedTracks)
       .catch(() => setFocusedTracks(null));
-  }, [focus]);
+  }, [focus, libraryVersion]);
 
   const filteredAlbums = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -239,7 +245,9 @@ export function MainView() {
   const artistTracks = useMemo(() => {
     if (!selectedArtist) return [];
     return tracks.filter(
-      (t) => t.albumArtist === selectedArtist || t.artist === selectedArtist,
+      (t) =>
+        matchesArtistName(t.albumArtist, selectedArtist) ||
+        matchesArtistName(t.artist, selectedArtist),
     );
   }, [selectedArtist, tracks]);
 
@@ -510,7 +518,7 @@ export function MainView() {
                 {albumMeta?.year ? ` · ${albumMeta.year}` : ""}
                 {discGroups.length > 1 ? ` · ${discGroups.length} CDs` : ""}
                 {albumMeta
-                  ? ` · ${albumMeta.trackCount} tracks · ${formatDurationMs(albumMeta.totalDurationMs)}`
+                  ? ` · ${pluralize(albumMeta.trackCount, "track")} · ${formatDurationMs(albumMeta.totalDurationMs)}`
                   : ""}
               </p>
 
@@ -618,6 +626,22 @@ export function MainView() {
                 >
                   <BarChart3 className="h-3.5 w-3.5 text-[#34D399]" strokeWidth={1.5} />
                   <span>Analyze DR</span>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={detailTracks.length === 0}
+                  onClick={() =>
+                    openAlbumTagEditor({
+                      album: selectedAlbum.album,
+                      albumArtist: selectedAlbum.albumArtist,
+                      tracks: detailTracks,
+                      coverPath: albumMeta?.coverPath ?? null,
+                    })
+                  }
+                >
+                  <Pencil className="h-3.5 w-3.5 text-[#8A8F98]" strokeWidth={1.5} />
+                  <span>Edit Album Tags</span>
                 </Button>
               </div>
             </div>

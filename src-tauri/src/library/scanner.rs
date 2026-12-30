@@ -1,6 +1,6 @@
 //! Fast recursive music folder scanner using `walkdir`, `lofty`, and `.cue` parsing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -32,15 +32,41 @@ pub fn is_indexable_audio_path(path: &Path) -> bool {
         .is_some_and(|ext| ext == "iso" || AUDIO_EXTENSIONS.contains(&ext.as_str()))
 }
 
-/// Scans all given folders, parses tags, caches embedded cover art, expands `.cue` sheets,
-/// upserts tracks into SQLite, and returns the total number of tracks indexed.
+/// Scans all given folders incrementally, skipping unchanged standalone audio files whose
+/// `modified_secs` matches SQLite, caching per-directory folder cover art lookups, expanding
+/// `.cue`/SACD `.iso` sheets, upserting changes, and returning the total indexed track count.
 pub fn scan_folders(
     folders: &[String],
     db: &LibraryDb,
     covers_dir: &Path,
+    on_progress: impl FnMut(ScanProgress),
+) -> Result<usize, LibraryError> {
+    scan_folders_with_options(folders, db, covers_dir, false, on_progress)
+}
+
+/// Scans `folders` with optional `force_rescan` bypassing `modified_secs` incremental skipping.
+pub fn scan_folders_with_options(
+    folders: &[String],
+    db: &LibraryDb,
+    covers_dir: &Path,
+    force_rescan: bool,
     mut on_progress: impl FnMut(ScanProgress),
 ) -> Result<usize, LibraryError> {
     let _ = fs::create_dir_all(covers_dir);
+    let existing_mtime = if force_rescan {
+        HashMap::new()
+    } else {
+        db.get_standalone_modified_map().unwrap_or_default()
+    };
+    let mut cover_cache = HashMap::<PathBuf, Option<String>>::new();
+    let mut get_folder_cover = |dir: &Path| -> Option<String> {
+        if let Some(cached) = cover_cache.get(dir) {
+            return cached.clone();
+        }
+        let found = find_folder_cover(dir, covers_dir);
+        cover_cache.insert(dir.to_path_buf(), found.clone());
+        found
+    };
 
     let mut cue_files = Vec::<PathBuf>::new();
     let mut iso_files = Vec::<PathBuf>::new();
@@ -87,9 +113,7 @@ pub fn scan_folders(
         let Ok(sheet) = parse_cue_file(cue_path) else {
             continue;
         };
-        let folder_cover = cue_path
-            .parent()
-            .and_then(|dir| find_folder_cover(dir, covers_dir));
+        let folder_cover = cue_path.parent().and_then(&mut get_folder_cover);
 
         for ct in sheet.tracks {
             if !ct.audio_file.exists() {
@@ -138,9 +162,7 @@ pub fn scan_folders(
         let Ok(iso_tracks) = parse_sacd_iso_tracks(iso_path) else {
             continue;
         };
-        let folder_cover = iso_path
-            .parent()
-            .and_then(|dir| find_folder_cover(dir, covers_dir));
+        let folder_cover = iso_path.parent().and_then(&mut get_folder_cover);
         let modified_secs = fs::metadata(iso_path)
             .and_then(|m| m.modified())
             .ok()
@@ -195,6 +217,21 @@ pub fn scan_folders(
         if cue_referenced.contains(path) {
             continue;
         }
+        // Incremental scan: skip standalone files whose on-disk mtime matches SQLite.
+        if !force_rescan {
+            let path_key = path.to_string_lossy();
+            let modified_secs = fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if modified_secs > 0
+                && existing_mtime.get(path_key.as_ref()) == Some(&modified_secs)
+            {
+                continue;
+            }
+        }
         // Skip video-only `.webm` files (e.g. animated covers/clips with no audio stream).
         if path
             .extension()
@@ -204,9 +241,7 @@ pub fn scan_folders(
         {
             continue;
         }
-        let folder_cover = path
-            .parent()
-            .and_then(|dir| find_folder_cover(dir, covers_dir));
+        let folder_cover = path.parent().and_then(&mut get_folder_cover);
         let track = inspect_audio_file(path, covers_dir, folder_cover.as_deref());
         batch.push(track);
 
@@ -732,5 +767,85 @@ mod tests {
             infer_disc_number_from_path(Path::new(r"D:\MusicFLAC\Artist\Album\01.flac")),
             None
         );
+    }
+
+    #[test]
+    fn incremental_scan_skips_unchanged_and_reindexes_modified_or_new() {
+        let dir = std::env::temp_dir().join(format!("vesper_inc_scan_{}", std::process::id()));
+        let covers = dir.join("covers");
+        let music = dir.join("music");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&music).expect("create music dir");
+
+        // Write a tiny valid 44.1 kHz 16-bit mono WAV file.
+        fn write_wav(path: &Path, sample_count: usize) {
+            let mut spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            spec.channels = 1;
+            let mut w = hound::WavWriter::create(path, spec).expect("create wav");
+            for i in 0..sample_count {
+                let s = ((i as f32 * 0.05).sin() * 12_000.0) as i16;
+                w.write_sample(s).expect("write sample");
+            }
+            w.finalize().expect("finalize wav");
+        }
+
+        let wav1 = music.join("one.wav");
+        write_wav(&wav1, 4410);
+
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        let folder = music.to_string_lossy().into_owned();
+        db.add_watched_folder(&folder).expect("add folder");
+
+        let count1 = scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {})
+            .expect("first scan");
+        assert_eq!(count1, 1);
+
+        // Mutate stored title in DB; an incremental rescan with identical mtime must skip
+        // re-parsing `one.wav` and therefore preserve our sentinel title.
+        let t1 = db.get_all_tracks().expect("tracks")[0].clone();
+        db.update_track_metadata(
+            t1.id,
+            &crate::library::TagEditPayload {
+                title: "SENTINEL_CACHED".to_owned(),
+                artist: t1.artist.clone(),
+                album_artist: t1.album_artist.clone(),
+                album: t1.album.clone(),
+                ..Default::default()
+            },
+            None,
+            "artist::album",
+        )
+        .expect("set sentinel");
+
+        // Add a brand-new second WAV file; rescan must index `two.wav` while skipping `one.wav`.
+        let wav2 = music.join("two.wav");
+        write_wav(&wav2, 4410);
+        let count2 = scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {})
+            .expect("second scan");
+        assert_eq!(count2, 2);
+
+        let tracks = db.get_all_tracks().expect("tracks after rescan");
+        assert!(tracks.iter().any(|t| t.title == "SENTINEL_CACHED"));
+        assert!(tracks.iter().any(|t| t.path.ends_with("two.wav")));
+
+        // Force rescan re-parses `one.wav` and restores filename-derived title.
+        let count3 = scan_folders_with_options(
+            std::slice::from_ref(&folder),
+            &db,
+            &covers,
+            true,
+            |_| {},
+        )
+        .expect("forced scan");
+        assert_eq!(count3, 2);
+        let tracks_after_force = db.get_all_tracks().expect("tracks after force");
+        assert!(tracks_after_force.iter().all(|t| t.title != "SENTINEL_CACHED"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -262,6 +262,7 @@ export function NowPlayingView() {
   const idleTimerRef = useRef<number | null>(null);
 
   const trackId = currentTrack?.id ?? null;
+  const trackPath = currentTrack?.path ?? null;
 
   useEffect(() => {
     if (!open || trackId === null) {
@@ -270,7 +271,7 @@ export function NowPlayingView() {
     }
     let cancelled = false;
     void api
-      .getLyrics(trackId)
+      .getLyrics(trackId, trackPath)
       .then((res) => {
         if (!cancelled) setLyricsState({ trackId, payload: res });
       })
@@ -280,7 +281,7 @@ export function NowPlayingView() {
     return () => {
       cancelled = true;
     };
-  }, [open, trackId]);
+  }, [open, trackId, trackPath]);
 
   const isLyricsForCurrent = lyricsState !== null && lyricsState.trackId === trackId;
   const currentLyrics = isLyricsForCurrent ? lyricsState.payload : null;
@@ -639,7 +640,8 @@ export function NowPlayingView() {
                         .fetchAndSaveLyrics(currentTrack.id, true)
                         .then((res) => {
                           const targetId = currentTrack.id;
-                          void api.getLyrics(targetId).then((reloaded) => {
+                          const targetPath = currentTrack.path;
+                          void api.getLyrics(targetId, targetPath).then((reloaded) => {
                             setLyricsState({ trackId: targetId, payload: reloaded });
                           });
                           toast.success(

@@ -13,10 +13,11 @@ use crate::audio::decoder::{open_decoder_with_config, AudioSourceDecoder};
 use crate::audio::memory_play::{try_preload_track, MemoryPreloadResult};
 use crate::audio::output::device_monitor::DeviceNotification;
 use crate::audio::output::StreamExitReason;
+use crate::audio::signal_path::SignalPath;
 use crate::audio::types::{AudioEngineEvent, PlaybackState, TrackRequest, VolumeMode};
 
 use super::session::open_session;
-use super::{set_state, ActiveSession, EngineCommand, SharedTelemetry};
+use super::{set_state, ActiveSession, EngineCommand, PendingGaplessBoundary, SharedTelemetry};
 
 pub(super) fn run_decoder_orchestrator(
     cmd_rx: Receiver<EngineCommand>,
@@ -27,7 +28,8 @@ pub(super) fn run_decoder_orchestrator(
 ) {
     let mut config = telemetry.config.lock().clone();
     let mut session: Option<ActiveSession> = None;
-    let mut preloaded_next: Option<(TrackRequest, Box<dyn AudioSourceDecoder>)> = None;
+    let mut preloaded_next: Option<(TrackRequest, Box<dyn AudioSourceDecoder>, Option<usize>)> =
+        None;
     let mut pcm_f64 = Vec::<f64>::with_capacity(8192);
     let mut pcm_i32 = Vec::<i32>::with_capacity(8192);
     let mut wire_bytes = Vec::<u8>::with_capacity(32_768);
@@ -52,7 +54,7 @@ pub(super) fn run_decoder_orchestrator(
                 set_state(&telemetry, &event_tx, PlaybackState::Paused);
                 let _ = event_tx.try_send(AudioEngineEvent::DeviceLost {
                     device_id,
-                    reason: "DAC disconnected â€” playback paused".to_owned(),
+                    reason: "DAC disconnected — playback paused".to_owned(),
                 });
             }
         }
@@ -82,7 +84,11 @@ pub(super) fn run_decoder_orchestrator(
                     }
                     break;
                 }
-                EngineCommand::Play { req, generation } => {
+                EngineCommand::Play {
+                    req,
+                    generation,
+                    start_ms,
+                } => {
                     if let Some(mut s) = session.take() {
                         let _ = s.stop_render(&telemetry.rt);
                     }
@@ -91,9 +97,14 @@ pub(super) fn run_decoder_orchestrator(
                         continue;
                     }
                     telemetry.rt.paused.store(false, Ordering::Release);
-                    telemetry.position_offset_ms.store(0, Ordering::Release);
+                    telemetry
+                        .position_offset_ms
+                        .store(start_ms, Ordering::Release);
+                    telemetry
+                        .track_start_wire_frame
+                        .store(0, Ordering::Release);
                     telemetry.rt.played_frames.store(0, Ordering::Release);
-                    match open_session(req, None, None, &config, &telemetry, &event_tx) {
+                    match open_session(req, None, None, start_ms, &config, &telemetry, &event_tx) {
                         Ok(s) => {
                             telemetry
                                 .active_generation
@@ -116,7 +127,7 @@ pub(super) fn run_decoder_orchestrator(
                     preloaded_next = maybe_req.and_then(|r| {
                         let mut dec = open_decoder_with_config(&r, config.dsd_mode, config.dsp.dsd_pcm).ok()?;
                         let mut cached_bytes = None;
-                        if config.memory_play.enabled {
+                        if config.memory_play.enabled && !dec.is_memory_cached() {
                             let budget = (config.memory_play.max_budget_mb as usize)
                                 .saturating_mul(1024 * 1024);
                             if let Ok(MemoryPreloadResult::Cached { decoder, bytes_used }) =
@@ -126,8 +137,7 @@ pub(super) fn run_decoder_orchestrator(
                                 cached_bytes = Some(bytes_used);
                             }
                         }
-                        let _ = cached_bytes;
-                        Some((r, dec))
+                        Some((r, dec, cached_bytes))
                     });
                 }
                 EngineCommand::Pause => {
@@ -148,25 +158,16 @@ pub(super) fn run_decoder_orchestrator(
                     }
                     preloaded_next = None;
                     telemetry.position_offset_ms.store(0, Ordering::Relaxed);
+                    telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
                     telemetry.rt.played_frames.store(0, Ordering::Relaxed);
                     set_state(&telemetry, &event_tx, PlaybackState::Stopped);
                 }
                 EngineCommand::SeekMs(ms) => {
-                    if let Some(active) = session.take() {
-                        let req = active.req.clone();
-                        let sr = active.decoder.format().sample_rate;
-                        let mut dec = active.decoder;
-                        let mut old = ActiveSession {
-                            req: req.clone(),
-                            decoder: dec,
-                            dsp: active.dsp,
-                            audio_prod: active.audio_prod,
-                            render_join: active.render_join,
-                            device_id: active.device_id,
-                            ram_cached_bytes: active.ram_cached_bytes,
-                        };
+                    if let Some(mut old) = session.take() {
+                        let req = old.req.clone();
+                        let sr = old.decoder.format().sample_rate;
                         let _ = old.stop_render(&telemetry.rt);
-                        dec = old.decoder;
+                        let mut dec = old.decoder;
                         let cached_bytes = old.ram_cached_bytes;
                         let target_frame = (ms * sr as u64) / 1000;
                         let landed = dec.seek(target_frame).unwrap_or(target_frame);
@@ -174,8 +175,17 @@ pub(super) fn run_decoder_orchestrator(
                         telemetry
                             .position_offset_ms
                             .store(landed_ms, Ordering::Relaxed);
+                        telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
                         telemetry.rt.played_frames.store(0, Ordering::Relaxed);
-                        match open_session(req, Some(dec), cached_bytes, &config, &telemetry, &event_tx) {
+                        match open_session(
+                            req,
+                            Some(dec),
+                            cached_bytes,
+                            0,
+                            &config,
+                            &telemetry,
+                            &event_tx,
+                        ) {
                             Ok(s) => {
                                 session = Some(s);
                                 if !telemetry.rt.paused.load(Ordering::Acquire) {
@@ -212,19 +222,14 @@ pub(super) fn run_decoder_orchestrator(
                         && let Some(mut active) = session.take()
                     {
                         let _ = active.stop_render(&telemetry.rt);
+                        // Commit any boundary already reached before stopping render.
+                        poll_pending_boundaries(&mut active, &telemetry, &event_tx, false);
                         let req = active.req.clone();
-                        let cur_ms = {
-                            let sr = telemetry
-                                .active_sample_rate
-                                .load(Ordering::Relaxed)
-                                .max(1) as u64;
-                            let off_ms = telemetry.position_offset_ms.load(Ordering::Relaxed);
-                            let played = telemetry.rt.played_frames.load(Ordering::Relaxed);
-                            off_ms.saturating_add((played * 1000) / sr)
-                        };
+                        let cur_ms = current_session_position_ms(&telemetry);
                         telemetry
                             .position_offset_ms
                             .store(cur_ms, Ordering::Relaxed);
+                        telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
                         let (existing_dec, cached_bytes) = if old_cfg.dsd_mode == config.dsd_mode {
                             let mut dec = active.decoder;
                             let target_frame = (cur_ms * dec.format().sample_rate as u64) / 1000;
@@ -237,6 +242,7 @@ pub(super) fn run_decoder_orchestrator(
                             req,
                             existing_dec,
                             cached_bytes,
+                            0,
                             &config,
                             &telemetry,
                             &event_tx,
@@ -269,17 +275,11 @@ pub(super) fn run_decoder_orchestrator(
             let reason = finished.render_join.take().and_then(|j| j.join().ok());
             match reason {
                 Some(StreamExitReason::Reconfigure) => {
+                    poll_pending_boundaries(&mut finished, &telemetry, &event_tx, false);
                     let req = finished.req.clone();
-                    let cur_ms = {
-                        let sr = telemetry
-                            .active_sample_rate
-                            .load(Ordering::Relaxed)
-                            .max(1) as u64;
-                        let off_ms = telemetry.position_offset_ms.load(Ordering::Relaxed);
-                        let played = telemetry.rt.played_frames.load(Ordering::Relaxed);
-                        off_ms.saturating_add((played * 1000) / sr)
-                    };
+                    let cur_ms = current_session_position_ms(&telemetry);
                     telemetry.position_offset_ms.store(cur_ms, Ordering::Relaxed);
+                    telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
                     let mut dec = finished.decoder;
                     let target_frame = (cur_ms * dec.format().sample_rate as u64) / 1000;
                     let _ = dec.seek(target_frame);
@@ -287,6 +287,7 @@ pub(super) fn run_decoder_orchestrator(
                         req,
                         Some(dec),
                         finished.ram_cached_bytes,
+                        0,
                         &config,
                         &telemetry,
                         &event_tx,
@@ -317,6 +318,9 @@ pub(super) fn run_decoder_orchestrator(
             continue;
         };
 
+        // Fire deferred same-format gapless events right when the DAC crosses the ringbuf boundary.
+        poll_pending_boundaries(active, &telemetry, &event_tx, false);
+
         // Scale backpressure threshold to ringbuf capacity so high sample rates (192/384 kHz)
         // never starve the real-time thread while waiting to decode the next chunk.
         let frame_bytes = active.dsp.wire_format().block_align().max(1);
@@ -329,21 +333,26 @@ pub(super) fn run_decoder_orchestrator(
 
         match active.decoder.decode_next(&mut pcm_f64, &mut pcm_i32) {
             Ok(0) => {
-                // Flush resampler tail.
+                // Flush resampler tail and account for pushed wire frames.
                 if active.dsp.flush(&mut wire_bytes, &mut fft_mono).is_ok()
                     && !wire_bytes.is_empty()
                 {
-                    push_all_blocking(&mut active.audio_prod, &wire_bytes, frame_bytes, &telemetry.rt);
+                    let pushed = push_all_blocking(
+                        &mut active.audio_prod,
+                        &wire_bytes,
+                        frame_bytes,
+                        &telemetry.rt,
+                    );
+                    active.pushed_wire_frames = active
+                        .pushed_wire_frames
+                        .saturating_add((pushed / frame_bytes) as u64);
                     let _ = fft_prod.push_slice(&fft_mono);
                 }
 
                 let finished_path = active.req.path.clone();
-                let _ = event_tx.try_send(AudioEngineEvent::TrackFinished {
-                    path: finished_path,
-                });
 
                 // Gapless transition to pre-loaded next track if available.
-                if let Some((next_req, next_dec)) = preloaded_next.take() {
+                if let Some((next_req, next_dec, next_cached_bytes)) = preloaded_next.take() {
                     let same_format = next_dec.format().sample_rate
                         == active.decoder.format().sample_rate
                         && next_dec.format().channels == active.decoder.format().channels
@@ -352,31 +361,64 @@ pub(super) fn run_decoder_orchestrator(
                         && next_dec.is_native_dsd() == active.decoder.is_native_dsd();
 
                     if same_format {
-                        // True zero-gap transition: keep WASAPI stream open and swap decoder in place!
+                        // True zero-gap transition: keep output stream open, swap decoder & DSP gain
+                        // immediately, and defer TrackFinished / position reset until the DAC actually
+                        // reaches `boundary_wire_frame` in the ring buffer.
                         let next_fmt = next_dec.format().clone();
+                        let boundary_wire_frame = active.pushed_wire_frames;
+                        active
+                            .dsp
+                            .update_replay_gain(config.dsp.replay_gain, &next_req);
+                        active.ram_cached_bytes = next_cached_bytes;
+                        let wire_fmt = active.dsp.wire_format();
+                        let next_signal_path = SignalPath::build_with_memory(
+                            &next_fmt,
+                            &config,
+                            wire_fmt.sample_rate,
+                            wire_fmt,
+                            &active.device_name,
+                            active.actual_mode,
+                            active.dsp.is_bypass_active(),
+                            next_cached_bytes,
+                        );
                         active.req = next_req.clone();
                         active.decoder = next_dec;
-                        telemetry.position_offset_ms.store(0, Ordering::Relaxed);
-                        telemetry.rt.played_frames.store(0, Ordering::Relaxed);
-                        *telemetry.current_format.lock() = Some(next_fmt.clone());
-                        let _ = event_tx.try_send(AudioEngineEvent::TrackStarted {
-                            path: next_req.path,
-                            format: next_fmt,
+                        active.pending_boundaries.push_back(PendingGaplessBoundary {
+                            boundary_wire_frame,
+                            finished_path,
+                            next_path: next_req.path,
+                            next_format: next_fmt,
+                            next_signal_path,
                         });
+                        poll_pending_boundaries(active, &telemetry, &event_tx, false);
                     } else {
-                        // Different sample rate / bit depth: drain current WASAPI buffer cleanly,
-                        // close stream, and re-open at the new native rate without glitching.
+                        // Different sample rate / bit depth: drain current output buffer cleanly,
+                        // flush pending boundary events, emit TrackFinished, then re-open natively.
                         telemetry.rt.drain_before_exit.store(true, Ordering::Release);
-                        if let Some(mut old) = session.take()
-                            && let Some(j) = old.render_join.take()
-                        {
-                            let _ = j.join();
+                        if let Some(mut old) = session.take() {
+                            if let Some(j) = old.render_join.take() {
+                                let _ = j.join();
+                            }
+                            poll_pending_boundaries(&mut old, &telemetry, &event_tx, true);
                         }
                         telemetry.rt.drain_before_exit.store(false, Ordering::Release);
+                        let _ = event_tx.try_send(AudioEngineEvent::TrackFinished {
+                            path: finished_path,
+                        });
                         telemetry.position_offset_ms.store(0, Ordering::Release);
+                        telemetry
+                            .track_start_wire_frame
+                            .store(0, Ordering::Release);
                         telemetry.rt.played_frames.store(0, Ordering::Release);
-                        match open_session(next_req, Some(next_dec), None, &config, &telemetry, &event_tx)
-                        {
+                        match open_session(
+                            next_req,
+                            Some(next_dec),
+                            next_cached_bytes,
+                            0,
+                            &config,
+                            &telemetry,
+                            &event_tx,
+                        ) {
                             Ok(s) => session = Some(s),
                             Err(e) => {
                                 set_state(&telemetry, &event_tx, PlaybackState::Stopped);
@@ -387,14 +429,18 @@ pub(super) fn run_decoder_orchestrator(
                         }
                     }
                 } else {
-                    // No next track: drain hardware buffer and stop cleanly.
+                    // No next track: drain hardware buffer completely before emitting TrackFinished.
                     telemetry.rt.drain_before_exit.store(true, Ordering::Release);
-                    if let Some(mut old) = session.take()
-                        && let Some(j) = old.render_join.take()
-                    {
-                        let _ = j.join();
+                    if let Some(mut old) = session.take() {
+                        if let Some(j) = old.render_join.take() {
+                            let _ = j.join();
+                        }
+                        poll_pending_boundaries(&mut old, &telemetry, &event_tx, true);
                     }
                     telemetry.rt.drain_before_exit.store(false, Ordering::Release);
+                    let _ = event_tx.try_send(AudioEngineEvent::TrackFinished {
+                        path: finished_path,
+                    });
                     set_state(&telemetry, &event_tx, PlaybackState::Stopped);
                 }
             }
@@ -410,7 +456,15 @@ pub(super) fn run_decoder_orchestrator(
                     continue;
                 }
                 if !wire_bytes.is_empty() {
-                    push_all_blocking(&mut active.audio_prod, &wire_bytes, frame_bytes, &telemetry.rt);
+                    let pushed = push_all_blocking(
+                        &mut active.audio_prod,
+                        &wire_bytes,
+                        frame_bytes,
+                        &telemetry.rt,
+                    );
+                    active.pushed_wire_frames = active
+                        .pushed_wire_frames
+                        .saturating_add((pushed / frame_bytes) as u64);
                 }
                 if !fft_mono.is_empty() {
                     // Non-blocking best-effort tap: never stall playback if UI isn't reading FFT.
@@ -430,16 +484,67 @@ pub(super) fn run_decoder_orchestrator(
     }
 }
 
+fn current_session_position_ms(telemetry: &SharedTelemetry) -> u64 {
+    let sr = telemetry.active_sample_rate.load(Ordering::Relaxed).max(1) as u64;
+    let off_ms = telemetry.position_offset_ms.load(Ordering::Relaxed);
+    let start_frame = telemetry.track_start_wire_frame.load(Ordering::Relaxed);
+    let played = telemetry.rt.played_frames.load(Ordering::Relaxed);
+    off_ms.saturating_add((played.saturating_sub(start_frame) * 1000) / sr)
+}
+
+fn commit_reached_boundaries(
+    pending: &mut std::collections::VecDeque<PendingGaplessBoundary>,
+    telemetry: &SharedTelemetry,
+    event_tx: &Sender<AudioEngineEvent>,
+    force_all: bool,
+) {
+    let played = telemetry.rt.played_frames.load(Ordering::Acquire);
+    while let Some(front) = pending.front() {
+        if !force_all && played < front.boundary_wire_frame {
+            break;
+        }
+        let Some(b) = pending.pop_front() else {
+            break;
+        };
+        telemetry
+            .track_start_wire_frame
+            .store(b.boundary_wire_frame, Ordering::Release);
+        telemetry.position_offset_ms.store(0, Ordering::Release);
+        *telemetry.current_format.lock() = Some(b.next_format.clone());
+        *telemetry.signal_path.lock() = Some(b.next_signal_path.clone());
+        let _ = event_tx.try_send(AudioEngineEvent::TrackFinished {
+            path: b.finished_path,
+        });
+        let _ = event_tx.try_send(AudioEngineEvent::TrackStarted {
+            path: b.next_path,
+            format: b.next_format,
+        });
+        let _ = event_tx.try_send(AudioEngineEvent::SignalPathUpdated {
+            signal_path: b.next_signal_path,
+        });
+    }
+}
+
+fn poll_pending_boundaries(
+    active: &mut ActiveSession,
+    telemetry: &SharedTelemetry,
+    event_tx: &Sender<AudioEngineEvent>,
+    force_all: bool,
+) {
+    commit_reached_boundaries(&mut active.pending_boundaries, telemetry, event_tx, force_all);
+}
+
 fn push_all_blocking(
     prod: &mut ringbuf::HeapProd<u8>,
     mut bytes: &[u8],
     block_align: usize,
     rt: &Arc<crate::audio::output::wasapi_out::RtControl>,
-) {
+) -> usize {
     let align = block_align.max(1);
     // Only push strictly frame-aligned multiples so channels can never shift on underrun.
     let aligned_total = (bytes.len() / align) * align;
     bytes = &bytes[..aligned_total];
+    let mut total_pushed = 0usize;
     // Bounded exponential backoff (1 -> 2 -> 4 ms) reduces idle wakeups while keeping stop
     // latency under 4 ms with zero mutex/condvar overhead on the RT audio thread.
     let mut backoff_ms = 1u64;
@@ -457,7 +562,135 @@ fn push_all_blocking(
             backoff_ms = (backoff_ms * 2).min(4);
         } else {
             backoff_ms = 1;
+            total_pushed += pushed;
             bytes = &bytes[pushed..];
         }
+    }
+    total_pushed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::dsp::DspPipeline;
+    use crate::audio::types::{
+        AudioConfig, AudioFormat, CodecKind, OutputMode, ReplayGainMode, StreamFormatDescriptor,
+    };
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+
+    #[test]
+    fn gapless_update_replay_gain_changes_output_amplitude() {
+        let fmt = AudioFormat {
+            codec: CodecKind::Flac,
+            sample_rate: 48_000,
+            bit_depth: 24,
+            channels: 2,
+            total_frames: Some(48_000),
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        };
+        let wire = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let mut cfg = AudioConfig::default();
+        cfg.dsp.hard_bypass = false;
+        cfg.dsp.replay_gain = ReplayGainMode::Track;
+
+        let mut req_a = TrackRequest::from_path("a.flac");
+        req_a.replay_gain_track_db = Some(-6.0);
+        let mut dsp = DspPipeline::new(&fmt, &req_a, &cfg, 48_000, wire, OutputMode::WasapiExclusive)
+            .expect("create dsp");
+        let gain_a = dsp.replay_gain_linear();
+        assert!((gain_a - 10.0_f64.powf(-6.0 / 20.0)).abs() < 1e-4);
+
+        let mut req_b = TrackRequest::from_path("b.flac");
+        req_b.replay_gain_track_db = Some(-12.0);
+        dsp.update_replay_gain(ReplayGainMode::Track, &req_b);
+        let gain_b = dsp.replay_gain_linear();
+        assert!((gain_b - 10.0_f64.powf(-12.0 / 20.0)).abs() < 1e-4);
+        assert!(gain_b < gain_a * 0.55);
+
+        let pcm_f64 = vec![0.5; 256 * 2];
+        let pcm_i32 = vec![0i32; 256 * 2];
+        let mut wire_bytes = Vec::new();
+        let mut fft = Vec::new();
+        dsp.process(&pcm_f64, &pcm_i32, &mut wire_bytes, &mut fft)
+            .expect("process");
+        let peak_fft = fft.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+        assert!((peak_fft as f64 - 0.5 * gain_b).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pending_gapless_boundary_defers_events_and_resets_position() {
+        let telemetry = SharedTelemetry::new(AudioConfig::default());
+        telemetry.active_sample_rate.store(48_000, Ordering::Release);
+        telemetry.position_offset_ms.store(0, Ordering::Release);
+        telemetry.track_start_wire_frame.store(0, Ordering::Release);
+        telemetry.rt.played_frames.store(40_000, Ordering::Release);
+
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let fmt = AudioFormat {
+            codec: CodecKind::Flac,
+            sample_rate: 48_000,
+            bit_depth: 16,
+            channels: 2,
+            total_frames: Some(48_000),
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        };
+        let wire = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            valid_bits_per_sample: 16,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let sp = SignalPath::build_with_memory(
+            &fmt,
+            &AudioConfig::default(),
+            48_000,
+            wire,
+            "Test DAC",
+            OutputMode::WasapiExclusive,
+            true,
+            Some(128_000),
+        );
+
+        let mut pending = VecDeque::new();
+        pending.push_back(PendingGaplessBoundary {
+            boundary_wire_frame: 48_000,
+            finished_path: PathBuf::from("track1.flac"),
+            next_path: PathBuf::from("track2.flac"),
+            next_format: fmt,
+            next_signal_path: sp,
+        });
+
+        // Before boundary: no events emitted and position stays on track 1 (~833 ms).
+        commit_reached_boundaries(&mut pending, &telemetry, &tx, false);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(current_session_position_ms(&telemetry), 833);
+        assert_eq!(pending.len(), 1);
+
+        // At/past boundary: events fire, track_start_wire_frame advances, signal path preserves RAM cache.
+        telemetry.rt.played_frames.store(48_240, Ordering::Release);
+        commit_reached_boundaries(&mut pending, &telemetry, &tx, false);
+        assert!(pending.is_empty());
+        assert_eq!(current_session_position_ms(&telemetry), 5); // 240 / 48_000 = 5 ms
+        assert!(matches!(rx.try_recv(), Ok(AudioEngineEvent::TrackFinished { path }) if path == std::path::Path::new("track1.flac")));
+        assert!(matches!(rx.try_recv(), Ok(AudioEngineEvent::TrackStarted { path, .. }) if path == std::path::Path::new("track2.flac")));
+        assert!(matches!(rx.try_recv(), Ok(AudioEngineEvent::SignalPathUpdated { signal_path }) if signal_path.ram_cached));
     }
 }

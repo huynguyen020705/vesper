@@ -217,6 +217,24 @@ impl DspPipeline {
         self.wire_format
     }
 
+    /// Current linear ReplayGain multiplier (`1.0` when bypassed or inactive).
+    pub const fn replay_gain_linear(&self) -> f64 {
+        self.replay_gain_linear
+    }
+
+    /// Updates the ReplayGain multiplier during a gapless same-format track transition.
+    pub fn update_replay_gain(
+        &mut self,
+        mode: crate::audio::types::ReplayGainMode,
+        req: &TrackRequest,
+    ) {
+        self.replay_gain_linear = if self.bypass_active {
+            1.0
+        } else {
+            compute_replaygain_linear(mode, req)
+        };
+    }
+
     /// Resets stateful DSP processors (e.g., after seeking).
     pub fn reset(&mut self) {
         self.eq.reset();
