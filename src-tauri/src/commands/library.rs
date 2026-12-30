@@ -83,34 +83,86 @@ pub fn trigger_background_scan_with_options(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
-        return;
+        if force_rescan {
+            state.rescan_force_pending.store(true, Ordering::Release);
+        }
+        state.rescan_pending.store(true, Ordering::Release);
+        // Re-check once in case the active scan finished just before setting `rescan_pending`.
+        if state
+            .is_scanning
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
     }
 
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
     let scanning_flag = Arc::clone(&state.is_scanning);
+    let pending_flag = Arc::clone(&state.rescan_pending);
+    let force_pending_flag = Arc::clone(&state.rescan_force_pending);
 
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("vesper-scanner".to_owned())
         .spawn(move || {
-            let folders = db.get_watched_folders().unwrap_or_default();
-            let mut last_emit = 0usize;
-            let result =
-                scan_folders_with_options(&folders, &db, &covers_dir, force_rescan, |progress| {
-                    if progress.scanned == 1
-                        || progress.scanned == progress.total
-                        || progress.scanned.saturating_sub(last_emit) >= 20
-                    {
-                        last_emit = progress.scanned;
-                        let _ = app.emit("library://scan-progress", &progress);
+            let mut run_force = force_rescan;
+            loop {
+                let folders = db.get_watched_folders().unwrap_or_default();
+                let mut last_emit = 0usize;
+                let result = scan_folders_with_options(
+                    &folders,
+                    &db,
+                    &covers_dir,
+                    run_force,
+                    |progress| {
+                        if progress.scanned == 1
+                            || progress.scanned == progress.total
+                            || progress.scanned.saturating_sub(last_emit) >= 20
+                        {
+                            last_emit = progress.scanned;
+                            let _ = app.emit("library://scan-progress", &progress);
+                        }
+                    },
+                );
+                match result {
+                    Ok(total) => {
+                        let _ = app.emit("library://updated", total);
                     }
-                });
-            scanning_flag.store(false, Ordering::Release);
-            if let Ok(total) = result {
-                let _ = app.emit("library://updated", total);
+                    Err(e) => {
+                        // Reset frontend scanning spinner even when scanning fails.
+                        let _ = app.emit(
+                            "library://scan-progress",
+                            &crate::library::ScanProgress {
+                                scanned: 0,
+                                total: 0,
+                                current_file: String::new(),
+                            },
+                        );
+                        let _ = app.emit("audio://error", e.to_string());
+                    }
+                }
+
+                if pending_flag.swap(false, Ordering::AcqRel) {
+                    run_force = force_pending_flag.swap(false, Ordering::AcqRel);
+                    continue;
+                }
+                scanning_flag.store(false, Ordering::Release);
+                // Re-check once after clearing `scanning_flag` to prevent missed overlapping requests.
+                if pending_flag.swap(false, Ordering::AcqRel)
+                    && scanning_flag
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    run_force = force_pending_flag.swap(false, Ordering::AcqRel);
+                    continue;
+                }
+                break;
             }
-        })
-        .ok();
+        });
+    if spawned.is_err() {
+        state.is_scanning.store(false, Ordering::Release);
+    }
 }
 
 #[tauri::command]
@@ -566,21 +618,61 @@ pub async fn fetch_and_save_lyrics(
     track_id: i64,
     save_local: bool,
 ) -> Result<crate::library::FetchedLyricsResult, String> {
-    let track = state
-        .db
-        .get_track_by_id(track_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "track not found".to_owned())?;
+    let track = if track_id > 0 {
+        state
+            .db
+            .get_track_by_id(track_id)
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    }
+    .or_else(|| {
+        state
+            .queue
+            .lock()
+            .entries
+            .iter()
+            .find(|e| e.track.id == track_id)
+            .map(|e| e.track.clone())
+    })
+    .ok_or_else(|| "track not found".to_owned())?;
+
+    let is_virtual = track.cue_start_frame.is_some() || track.iso_track_index.is_some();
+    let effective_save_local = save_local && !is_virtual;
+    let warning = if save_local && is_virtual {
+        Some(
+            "Skipped saving .lrc sidecar for shared CUE/ISO disc image — loaded for this session"
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+
     tokio::task::spawn_blocking(move || {
-        crate::library::lyrics_fetcher::fetch_and_save_lrc(
+        let mut res = crate::library::lyrics_fetcher::fetch_and_save_lrc(
             Path::new(&track.path),
             &track.title,
             &track.artist,
             &track.album,
             track.duration_ms / 1000,
-            save_local,
+            effective_save_local,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        let (lines, offset_ms) =
+            crate::library::lyrics::parse_lrc_with_offset(&res.lrc_content);
+        let synced = lines.iter().any(|l| l.time_ms.is_some());
+        res.payload = Some(LyricsPayload {
+            synced,
+            source: if res.saved_path.is_some() {
+                "lrc".to_owned()
+            } else {
+                "lrclib".to_owned()
+            },
+            offset_ms,
+            lines,
+        });
+        res.warning = warning;
+        Ok::<_, String>(res)
     })
     .await
     .map_err(|e| format!("lyrics fetch task failed: {e}"))?
@@ -617,10 +709,10 @@ pub async fn install_update(
         .spawn()
         .map_err(|e| format!("failed to launch installer: {e}"))?;
 
-    // Exit shortly after spawning NSIS so it can cleanly overwrite vesper.exe.
+    // Cleanly stop playback, save session, and release watchers/WASAPI before NSIS runs.
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(400));
-        app.exit(0);
+        crate::platform::taskbar_island::exit_app(&app);
     });
     Ok(())
 }

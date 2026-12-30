@@ -117,8 +117,17 @@ impl LibraryDb {
     pub fn remove_watched_folder(&self, path: &str) -> Result<(), LibraryError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM watched_folders WHERE path = ?1", params![path])?;
-        let prefix = format!("{path}%");
-        conn.execute("DELETE FROM tracks WHERE path LIKE ?1", params![prefix])?;
+        let norm = path
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase();
+        let pattern = format!("{}/%", escape_like_pattern(&norm));
+        conn.execute(
+            "DELETE FROM tracks
+             WHERE LOWER(REPLACE(path, '\\', '/')) = ?1
+                OR LOWER(REPLACE(path, '\\', '/')) LIKE ?2 ESCAPE '\\'",
+            params![norm, pattern],
+        )?;
         Ok(())
     }
 
@@ -239,6 +248,49 @@ impl LibraryDb {
             map.insert(p, m);
         }
         Ok(map)
+    }
+
+    /// Returns a `path -> max(modified_secs)` map for CUE virtual tracks.
+    pub fn get_cue_modified_map(&self) -> Result<HashMap<String, i64>, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path, MAX(modified_secs) FROM tracks
+             WHERE cue_start_frame IS NOT NULL
+             GROUP BY path",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (p, m) = r?;
+            map.insert(p, m);
+        }
+        Ok(map)
+    }
+
+    /// Returns a `path -> max(modified_secs)` map for SACD ISO virtual tracks.
+    pub fn get_iso_modified_map(&self) -> Result<HashMap<String, i64>, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT path, MAX(modified_secs) FROM tracks
+             WHERE iso_track_index IS NOT NULL
+             GROUP BY path",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (p, m) = r?;
+            map.insert(p, m);
+        }
+        Ok(map)
+    }
+
+    /// Deletes stale CUE virtual tracks for `path` before re-inserting an updated `.cue` sheet.
+    pub fn delete_cue_tracks_for_path(&self, path: &str) -> Result<usize, LibraryError> {
+        let conn = self.conn.lock();
+        Ok(conn.execute(
+            "DELETE FROM tracks WHERE path = ?1 AND cue_start_frame IS NOT NULL",
+            params![path],
+        )?)
     }
 
     pub fn prune_missing_files(&self) -> Result<usize, LibraryError> {
@@ -2538,5 +2590,38 @@ mod tests {
             .find(|n| n.path == r"D:\Music\Rock")
             .expect("rock root node");
         assert_eq!(rock_node.track_count, 1, "Rock must not count Rockabilly");
+    }
+
+    #[test]
+    fn remove_watched_folder_does_not_delete_sibling_prefixes() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        db.add_watched_folder(r"D:\Music").expect("add music");
+        db.add_watched_folder(r"D:\MusicFLAC").expect("add musicflac");
+        db.add_watched_folder(r"D:\Music_100%").expect("add music_100%");
+        db.add_watched_folder(r"D:\MusicX1000").expect("add musicx1000");
+
+        let rows = vec![
+            make_track(r"D:\Music\a.flac", "A", "Art", "Art", "Alb", 1, None),
+            make_track(r"D:\Music\Sub\b.flac", "B", "Art", "Art", "Alb", 2, None),
+            make_track(r"D:\MusicFLAC\c.flac", "C", "Art", "Art", "Alb", 1, None),
+            make_track(r"D:\Music_100%\d.flac", "D", "Art", "Art", "Alb", 1, None),
+            make_track(r"D:\MusicX1000\e.flac", "E", "Art", "Art", "Alb", 1, None),
+        ];
+        db.upsert_tracks(&rows).expect("upsert");
+
+        db.remove_watched_folder(r"D:\Music").expect("remove music");
+        let after = db.get_all_tracks().expect("all tracks");
+        let titles: Vec<&str> = after.iter().map(|t| t.title.as_str()).collect();
+        assert!(!titles.contains(&"A") && !titles.contains(&"B"));
+        assert!(titles.contains(&"C"), "MusicFLAC track must remain");
+        assert!(titles.contains(&"D"), "Music_100% track must remain");
+        assert!(titles.contains(&"E"), "MusicX1000 track must remain");
+
+        db.remove_watched_folder(r"D:\Music_100%").expect("remove wildcard dir");
+        let after2 = db.get_all_tracks().expect("all tracks 2");
+        let titles2: Vec<&str> = after2.iter().map(|t| t.title.as_str()).collect();
+        assert!(!titles2.contains(&"D"));
+        assert!(titles2.contains(&"C"));
+        assert!(titles2.contains(&"E"), "wildcard folder delete must not touch MusicX1000");
     }
 }

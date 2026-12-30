@@ -187,6 +187,8 @@ pub fn run() {
                 restored_position_ms: AtomicU64::new(restored_pos_ms),
                 has_restored_session: AtomicBool::new(has_restored),
                 is_scanning,
+                rescan_pending: Arc::new(AtomicBool::new(false)),
+                rescan_force_pending: Arc::new(AtomicBool::new(false)),
                 is_analyzing,
                 cancel_analysis,
                 config_path,
@@ -504,7 +506,7 @@ fn spawn_fft_streamer(
                 if !engine.is_playing() {
                     continue;
                 }
-                let sr = engine.active_sample_rate();
+                let sr = engine.fft_sample_rate();
                 if sr > 0 {
                     analyzer.set_sample_rate(sr);
                 }

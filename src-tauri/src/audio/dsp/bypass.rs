@@ -1,18 +1,20 @@
 //! Hard Bit-Perfect bypass evaluation.
 
 use crate::audio::types::{
-    AudioConfig, CrossfeedPreset, OutputMode, PcmToDsdRate, ReplayGainMode, UpsamplingMode,
-    VolumeMode,
+    AudioConfig, CrossfeedPreset, OutputMode, PcmToDsdRate, ReplayGainMode, StreamFormatDescriptor,
+    UpsamplingMode, VolumeMode,
 };
 
 /// Returns `true` when the DSP pipeline MUST be bypassed to guarantee bit-exact output.
+#[allow(clippy::too_many_arguments)]
 pub fn should_bypass_dsp(
     config: &AudioConfig,
     actual_output_mode: OutputMode,
     source_sample_rate: u32,
     target_sample_rate: u32,
     source_channels: u16,
-    wire_channels: u16,
+    source_bit_depth: u16,
+    wire: StreamFormatDescriptor,
     is_dsd_stream: bool,
 ) -> bool {
     // DoP v1.1 and raw Native DSD streams cannot undergo PCM math without destroying the bitstream.
@@ -24,7 +26,13 @@ pub fn should_bypass_dsp(
         return false;
     }
 
-    if source_channels != wire_channels {
+    // Float wire formats or bit-depth truncation (e.g. 24-bit -> 16-bit) must go through the
+    // DSP + TPDF dither path rather than raw integer packing.
+    if wire.is_float || source_bit_depth > wire.valid_bits_per_sample {
+        return false;
+    }
+
+    if source_channels != wire.channels {
         return false;
     }
 

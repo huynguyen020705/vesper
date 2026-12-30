@@ -194,8 +194,8 @@ pub fn parse_autoeq_txt(content: &str) -> Result<EqConfig, AudioError> {
             }
         } else if lower.starts_with("filter ") {
             let tokens: Vec<&str> = line.split_whitespace().collect();
-            // Expected layout: Filter N: ON|OFF PK|LSC|HSC Fc <freq> Hz Gain <gain> dB Q <q>
-            if tokens.len() < 12 {
+            // Expected layout: Filter N: ON|OFF PK|LSC|HSC Fc <freq> Hz Gain <gain> dB [Q <q>]
+            if tokens.len() < 10 {
                 continue;
             }
             let enabled = tokens[2].eq_ignore_ascii_case("ON");
@@ -452,5 +452,18 @@ Filter 3: OFF HSC Fc 9500 Hz Gain 4.0 dB Q 0.71
         assert!(parse_autoeq_txt("# empty\nPreamp: -2.0 dB\n").is_err());
         assert!(parse_autoeq_txt("Preamp: bad dB\nFilter 1: ON PK Fc 100 Hz Gain 1 dB Q 1\n").is_err());
         assert!(parse_autoeq_txt("Filter 1: ON XYZ Fc 100 Hz Gain 1 dB Q 1\n").is_err());
+
+        // LS/HS filters without explicit Q must parse cleanly with default Q = 0.707.
+        let no_q = "\
+Preamp: -3.5 dB
+Filter 1: ON LS Fc 105 Hz Gain 3.5 dB
+Filter 2: ON HS Fc 8000 Hz Gain -2.0 dB
+";
+        let parsed_no_q = parse_autoeq_txt(no_q).expect("LS/HS without Q should parse");
+        assert_eq!(parsed_no_q.bands.len(), 2);
+        assert_eq!(parsed_no_q.bands[0].filter_type, EqFilterType::LowShelf);
+        assert_eq!(parsed_no_q.bands[1].filter_type, EqFilterType::HighShelf);
+        assert!((parsed_no_q.bands[0].q - 0.707).abs() < 1e-6);
+        assert!((parsed_no_q.bands[1].q - 0.707).abs() < 1e-6);
     }
 }

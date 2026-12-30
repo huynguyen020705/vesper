@@ -191,6 +191,7 @@ pub fn set_exclusive_volume(
                 .map_err(|e| e.to_string())?;
             cfg.exclusive_volume_linear = clamped;
             state.engine.set_exclusive_volume_live(clamped);
+            state.engine.refresh_signal_path();
             if should_persist {
                 state.save_config();
             }
@@ -206,6 +207,8 @@ pub fn set_exclusive_volume(
                     .engine
                     .update_config(cfg.clone())
                     .map_err(|e| e.to_string())?;
+            } else {
+                state.engine.refresh_signal_path();
             }
             if should_persist {
                 state.save_config();

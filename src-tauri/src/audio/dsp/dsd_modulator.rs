@@ -5,70 +5,284 @@
 //! 7th-order noise-shaping loops with anti-overload state clamping, targeting DSD64 (2.8224 MHz),
 //! DSD128 (5.6448 MHz), or DSD256 (11.2896 MHz).
 
+use std::f64::consts::PI;
+
 use crate::audio::dsp::resampler::VesperResampler;
 use crate::audio::types::{FilterPhase, FilterRollOff, PcmToDsdConfig, PcmToDsdOrder, PcmToDsdRate};
 
-/// Per-channel CRFB integrator state.
+/// Multiplies two ascending-power polynomials.
+fn poly_mul(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, &av) in a.iter().enumerate() {
+        for (j, &bv) in b.iter().enumerate() {
+            out[i + j] += av * bv;
+        }
+    }
+    out
+}
+
+/// Evaluates an ascending-power polynomial at complex point `(zr, zi)`.
+fn poly_eval_complex(p: &[f64], zr: f64, zi: f64) -> (f64, f64) {
+    let (mut rr, mut ri) = (0.0_f64, 0.0_f64);
+    for &c in p.iter().rev() {
+        let nr = rr * zr - ri * zi + c;
+        let ni = rr * zi + ri * zr;
+        rr = nr;
+        ri = ni;
+    }
+    (rr, ri)
+}
+
+/// Builds the monic Butterworth high-pass denominator `D(z)` in ascending powers of `z`.
+fn butterworth_hp_denom(order: usize, omega_a: f64) -> Vec<f64> {
+    let mut d = vec![1.0_f64];
+    for m in 0..order {
+        let theta = PI * 0.5 + (2 * m + 1) as f64 * PI / (2 * order) as f64;
+        // High-pass analog pole s = omega_a * e^(-j*theta) has Re(s) < 0.
+        let sr = omega_a * theta.cos();
+        let si = -omega_a * theta.sin();
+        // Bilinear map z_m = (1 + s) / (1 - s).
+        let nr = 1.0 + sr;
+        let ni = si;
+        let dr = 1.0 - sr;
+        let di = -si;
+        let denom = dr * dr + di * di;
+        let zr = (nr * dr + ni * di) / denom;
+        let zi = (ni * dr - nr * di) / denom;
+        // Accumulate conjugate pairs cleanly (single real pole when order is odd and m == order / 2).
+        if zi.abs() < 1e-12 {
+            d = poly_mul(&d, &[-zr, 1.0]);
+        } else if zi > 0.0 {
+            let b0 = zr * zr + zi * zi;
+            let b1 = -2.0 * zr;
+            d = poly_mul(&d, &[b0, b1, 1.0]);
+        }
+    }
+    d
+}
+
+/// Estimates out-of-band peak gain `H_inf = max |N(e^{jw}) / D(e^{jw})|`.
+fn compute_obg(n_poly: &[f64], d_poly: &[f64]) -> f64 {
+    let mut max_mag = 0.0_f64;
+    let steps = 512usize;
+    for i in 0..=steps {
+        let w = PI * (i as f64) / (steps as f64);
+        let (zr, zi) = (w.cos(), w.sin());
+        let (nr, ni) = poly_eval_complex(n_poly, zr, zi);
+        let (dr, di) = poly_eval_complex(d_poly, zr, zi);
+        let n_mag = (nr * nr + ni * ni).sqrt();
+        let d_mag = (dr * dr + di * di).sqrt().max(1e-15);
+        let mag = n_mag / d_mag;
+        if mag > max_mag {
+            max_mag = mag;
+        }
+    }
+    max_mag
+}
+
+/// Solves `A * x = b` via Gaussian elimination with partial pivoting (`N <= 7`).
+fn solve_linear_system<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> [f64; N] {
+    for col in 0..N {
+        let mut pivot_row = col;
+        let mut pivot_abs = a[col][col].abs();
+        for (row, r_vals) in a.iter().enumerate().skip(col + 1) {
+            if r_vals[col].abs() > pivot_abs {
+                pivot_abs = r_vals[col].abs();
+                pivot_row = row;
+            }
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let piv = a[col][col];
+        if piv.abs() < 1e-18 {
+            continue;
+        }
+        for row in (col + 1)..N {
+            let factor = a[row][col] / piv;
+            b[row] -= factor * b[col];
+            for k in col..N {
+                a[row][k] -= factor * a[col][k];
+            }
+        }
+    }
+    let mut x = [0.0_f64; N];
+    for row in (0..N).rev() {
+        let mut sum = b[row];
+        for col in (row + 1)..N {
+            sum -= a[row][col] * x[col];
+        }
+        let piv = a[row][row];
+        x[row] = if piv.abs() > 1e-18 { sum / piv } else { 0.0 };
+    }
+    x
+}
+
+/// Synthesizes Silva-Steensgaard unity-STF CRFF feedforward coefficients `a[0..order]`
+/// and resonator feedback gains `g[0..num_resonators]` for the requested DSD rate.
+fn design_crff_coeffs(order: PcmToDsdOrder, dsd_rate_hz: u32) -> ([f64; 7], [f64; 3]) {
+    let fs = dsd_rate_hz.max(44_100) as f64;
+    let mut g = [0.0_f64; 3];
+    let mut a_out = [0.0_f64; 7];
+
+    // Legendre-optimal in-band NTF notch frequencies inside [0, 20 kHz] + DC zero.
+    let (n_order, notch_freqs, target_obg): (usize, &[f64], f64) = match order {
+        PcmToDsdOrder::Order5 => (5, &[10_770.0, 18_124.0], 1.50),
+        PcmToDsdOrder::Order7 => (7, &[8_117.0, 14_830.0, 18_982.0], 1.45),
+    };
+
+    let num_res = notch_freqs.len();
+    let mut res_polys = Vec::with_capacity(num_res);
+    let mut n_poly = vec![-1.0_f64, 1.0_f64]; // (z - 1)
+    for (i, &fk) in notch_freqs.iter().enumerate() {
+        let w = 2.0 * PI * fk / fs;
+        let gk = 2.0 - 2.0 * w.cos();
+        g[i] = gk;
+        // (z - 1)^2 + gk * z = 1 + (gk - 2)z + z^2
+        let r_poly = vec![1.0, gk - 2.0, 1.0];
+        n_poly = poly_mul(&n_poly, &r_poly);
+        res_polys.push(r_poly);
+    }
+
+    // Bisect analog Butterworth corner omega_a so H_inf matches target OBG (Lee's criterion).
+    let mut lo = 1e-4_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi);
+        let d_mid = butterworth_hp_denom(n_order, mid);
+        let obg = compute_obg(&n_poly, &d_mid);
+        if obg < target_obg {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let d_poly = butterworth_hp_denom(n_order, 0.5 * (lo + hi));
+
+    // Target polynomial A(z) = D(z) - N(z) (degree <= n_order - 1).
+    let target: Vec<f64> = (0..n_order).map(|deg| d_poly[deg] - n_poly[deg]).collect();
+
+    // Exact CRFF state numerator polynomials P_k(z) over common denominator N(z).
+    // State 0: s0 += u                           => S0 = 1 / (z - 1) * U
+    // Pair i:  s_a += s_prev - g_i * s_b
+    //          s_b += s_a (uses updated s_a)     => S_a = (z - 1)/R_i * S_prev, S_b = z/R_i * S_prev
+    if n_order == 5 {
+        let r0 = &res_polys[0];
+        let r1 = &res_polys[1];
+        let zm1 = [ -1.0_f64, 1.0 ];
+        let z = [0.0_f64, 1.0];
+        let p = [
+            poly_mul(r0, r1),
+            poly_mul(&zm1, r1),
+            poly_mul(&z, r1),
+            poly_mul(&z, &zm1),
+            poly_mul(&z, &z),
+        ];
+        let mut mat = [[0.0_f64; 5]; 5];
+        let mut rhs = [0.0_f64; 5];
+        for deg in 0..5 {
+            rhs[deg] = target[deg];
+            for col in 0..5 {
+                mat[deg][col] = *p[col].get(deg).unwrap_or(&0.0);
+            }
+        }
+        let solved = solve_linear_system(mat, rhs);
+        a_out[..5].copy_from_slice(&solved);
+    } else {
+        let r0 = &res_polys[0];
+        let r1 = &res_polys[1];
+        let r2 = &res_polys[2];
+        let zm1 = [-1.0_f64, 1.0];
+        let z = [0.0_f64, 1.0];
+        let z2 = poly_mul(&z, &z);
+        let r1r2 = poly_mul(r1, r2);
+        let p = [
+            poly_mul(r0, &r1r2),
+            poly_mul(&zm1, &r1r2),
+            poly_mul(&z, &r1r2),
+            poly_mul(&poly_mul(&z, &zm1), r2),
+            poly_mul(&z2, r2),
+            poly_mul(&z2, &zm1),
+            poly_mul(&z2, &z),
+        ];
+        let mut mat = [[0.0_f64; 7]; 7];
+        let mut rhs = [0.0_f64; 7];
+        for deg in 0..7 {
+            rhs[deg] = target[deg];
+            for col in 0..7 {
+                mat[deg][col] = *p[col].get(deg).unwrap_or(&0.0);
+            }
+        }
+        let solved = solve_linear_system(mat, rhs);
+        a_out.copy_from_slice(&solved);
+    }
+
+    (a_out, g)
+}
+
+/// Per-channel Silva-Steensgaard unity-STF CRFF Sigma-Delta state.
 #[derive(Clone)]
 struct ModulatorChannel {
     state: [f64; 7],
     order: usize,
-    coeffs: [f64; 7],
-    feedback: [f64; 2], // gentle resonator feedback terms for NTF zeros
+    a: [f64; 7],
+    g: [f64; 3],
 }
 
 impl ModulatorChannel {
-    fn new(order: PcmToDsdOrder) -> Self {
-        match order {
-            PcmToDsdOrder::Order5 => Self {
-                state: [0.0; 7],
-                order: 5,
-                coeffs: [0.42, 0.31, 0.22, 0.14, 0.08, 0.0, 0.0],
-                feedback: [0.00025, 0.00065],
+    fn new(order: PcmToDsdOrder, dsd_rate_hz: u32) -> Self {
+        let (a, g) = design_crff_coeffs(order, dsd_rate_hz);
+        Self {
+            state: [0.0; 7],
+            order: match order {
+                PcmToDsdOrder::Order5 => 5,
+                PcmToDsdOrder::Order7 => 7,
             },
-            PcmToDsdOrder::Order7 => Self {
-                state: [0.0; 7],
-                order: 7,
-                coeffs: [0.38, 0.28, 0.20, 0.14, 0.09, 0.055, 0.032],
-                feedback: [0.00018, 0.00052],
-            },
+            a,
+            g,
         }
     }
 
     #[inline]
     fn tick(&mut self, input: f64) -> bool {
         // Scale down by 0.5 (-6 dB) to match standard SACD 50% modulation headroom.
-        let x = (input * 0.5).clamp(-0.75, 0.75);
-        let quant = if self.state[self.order - 1] >= 0.0 {
-            1.0
-        } else {
-            -1.0
-        };
-        let err = x - quant;
+        let x = (input * 0.5).clamp(-0.62, 0.62);
+        let mut v = x;
+        for k in 0..self.order {
+            v += self.a[k] * self.state[k];
+        }
+        let quant = if v >= 0.0 { 1.0 } else { -1.0 };
+        let u = x - quant;
 
         let s = &mut self.state;
-        s[0] += err * self.coeffs[0];
-        s[1] += s[0] * self.coeffs[1] - s[2] * self.feedback[0];
-        s[2] += s[1] * self.coeffs[2];
-        s[3] += s[2] * self.coeffs[3] - s[4] * self.feedback[1];
-        s[4] += s[3] * self.coeffs[4];
+        let s0_prev = s[0];
+        let s2_prev = s[2];
+        let s4_prev = s[4];
+
+        s[0] += u;
+        s[1] += s0_prev - self.g[0] * s2_prev;
+        s[2] += s[1];
+        s[3] += s2_prev - self.g[1] * s4_prev;
+        s[4] += s[3];
         if self.order == 7 {
-            s[5] += s[4] * self.coeffs[5];
-            s[6] += s[5] * self.coeffs[6];
+            s[5] += s4_prev - self.g[2] * s[6];
+            s[6] += s[5];
         }
 
-        // Anti-overload state clamp prevents loop divergence on extreme transients.
-        let limit = 4.0;
-        let mut overloaded = false;
-        for v in s.iter_mut().take(self.order) {
-            if !v.is_finite() || v.abs() > limit {
-                *v = v.clamp(-limit, limit);
-                if !v.is_finite() {
-                    overloaded = true;
+        // Anti-overload protection prevents divergence on extreme transients or invalid inputs.
+        // Note: unscaled unit-gain CRFF states at 2.8–11.3 MHz have large low-frequency magnitude
+        // (`|s_k| ~ 1/w^k`) while the quantizer input `v` remains O(1) in stable operation.
+        let mut reset_needed = !v.is_finite() || v.abs() > 24.0;
+        if !reset_needed {
+            for val in s.iter().take(self.order) {
+                if !val.is_finite() || val.abs() > 1e6 {
+                    reset_needed = true;
+                    break;
                 }
             }
         }
-        if overloaded {
+        if reset_needed {
             s.fill(0.0);
         }
 
@@ -146,7 +360,9 @@ impl SigmaDeltaModulator {
             pre_scratch: Vec::new(),
             raw_bytes_scratch: Vec::new(),
             dop_carry: Vec::new(),
-            states: (0..ch).map(|_| ModulatorChannel::new(config.order)).collect(),
+            states: (0..ch)
+                .map(|_| ModulatorChannel::new(config.order, dsd_rate_hz))
+                .collect(),
             prev_sample: vec![0.0; ch],
             dop_phase: false,
             bit_acc: vec![0u8; ch],
@@ -410,6 +626,92 @@ mod tests {
             img_rej_sinc > img_rej_lin + 30.0 && img_rej_sinc > 35.0,
             "expected sinc pre-upsampler to beat linear significantly: sinc={img_rej_sinc:.1} dB vs lin={img_rej_lin:.1} dB"
         );
+    }
+
+    fn measure_in_band_snr_db(
+        order: PcmToDsdOrder,
+        dsd_rate: PcmToDsdRate,
+        amp: f64,
+        fft_len: usize,
+    ) -> f64 {
+        use rustfft::{num_complex::Complex, FftPlanner};
+
+        let dsd_fs = SigmaDeltaModulator::target_dsd_rate_hz(dsd_rate, 44_100).unwrap();
+        let mut ch = ModulatorChannel::new(order, dsd_fs);
+
+        // Coherent tone bin near 1 kHz so a 4-term Blackman-Harris window yields >92 dB sidelobe suppression
+        // without spectral leakage into the 20 Hz - 20 kHz audio band.
+        let target_bin = ((1000.0 / dsd_fs as f64) * fft_len as f64).round() as usize;
+        let f_tone = (target_bin as f64 * dsd_fs as f64) / fft_len as f64;
+        let settle = 16_384usize;
+        for i in 0..settle {
+            let x = amp * (2.0 * PI * f_tone * (i as f64) / dsd_fs as f64).sin();
+            let _ = ch.tick(x);
+        }
+
+        let mut buf = Vec::<Complex<f64>>::with_capacity(fft_len);
+        let n_m1 = (fft_len - 1) as f64;
+        for i in 0..fft_len {
+            let x = amp * (2.0 * PI * f_tone * ((settle + i) as f64) / dsd_fs as f64).sin();
+            let bit = if ch.tick(x) { 1.0 } else { -1.0 };
+            let phase = 2.0 * PI * i as f64 / n_m1;
+            let w = 0.35875 - 0.48829 * phase.cos() + 0.14128 * (2.0 * phase).cos()
+                - 0.01168 * (3.0 * phase).cos();
+            buf.push(Complex::new(bit * w, 0.0));
+        }
+
+        for val in ch.state.iter().take(ch.order) {
+            assert!(val.is_finite(), "modulator state non-finite for {order:?} {dsd_rate:?} amp={amp}");
+        }
+
+        let mut planner = FftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(fft_len);
+        fft.process(&mut buf);
+
+        let bin_lo = ((20.0 / dsd_fs as f64) * fft_len as f64).ceil() as usize;
+        let bin_hi = ((20_000.0 / dsd_fs as f64) * fft_len as f64).floor() as usize;
+        let mut sig_pow = 0.0_f64;
+        let mut noise_pow = 0.0_f64;
+        for (k, c) in buf.iter().enumerate().take(bin_hi + 1).skip(bin_lo) {
+            let p = c.re * c.re + c.im * c.im;
+            if k.abs_diff(target_bin) <= 4 {
+                sig_pow += p;
+            } else {
+                noise_pow += p;
+            }
+        }
+        10.0 * (sig_pow / noise_pow.max(1e-30)).log10()
+    }
+
+    #[test]
+    fn in_band_snr_and_thdn_dsd64_dsd128_and_minus3dbfs_stability() {
+        let snr_64_5 = measure_in_band_snr_db(PcmToDsdOrder::Order5, PcmToDsdRate::Dsd64, 0.5, 262_144);
+        let snr_64_7 = measure_in_band_snr_db(PcmToDsdOrder::Order7, PcmToDsdRate::Dsd64, 0.5, 262_144);
+        let snr_128_5 = measure_in_band_snr_db(PcmToDsdOrder::Order5, PcmToDsdRate::Dsd128, 0.5, 524_288);
+        let snr_128_7 = measure_in_band_snr_db(PcmToDsdOrder::Order7, PcmToDsdRate::Dsd128, 0.5, 524_288);
+
+        let m3_amp = std::f64::consts::FRAC_1_SQRT_2;
+        let snr_64_5_m3 = measure_in_band_snr_db(PcmToDsdOrder::Order5, PcmToDsdRate::Dsd64, m3_amp, 262_144);
+        let snr_64_7_m3 = measure_in_band_snr_db(PcmToDsdOrder::Order7, PcmToDsdRate::Dsd64, m3_amp, 262_144);
+        let snr_128_5_m3 = measure_in_band_snr_db(PcmToDsdOrder::Order5, PcmToDsdRate::Dsd128, m3_amp, 524_288);
+        let snr_128_7_m3 = measure_in_band_snr_db(PcmToDsdOrder::Order7, PcmToDsdRate::Dsd128, m3_amp, 524_288);
+
+        println!(
+            "CRFF Sigma-Delta in-band SNR/THD+N (20Hz-20kHz): \
+             DSD64 -6dBFS O5={snr_64_5:.2}dB O7={snr_64_7:.2}dB | \
+             DSD128 -6dBFS O5={snr_128_5:.2}dB O7={snr_128_7:.2}dB | \
+             DSD64 -3dBFS O5={snr_64_5_m3:.2}dB O7={snr_64_7_m3:.2}dB | \
+             DSD128 -3dBFS O5={snr_128_5_m3:.2}dB O7={snr_128_7_m3:.2}dB"
+        );
+
+        assert!(snr_64_5 >= 100.0, "DSD64 O5 -6dBFS SNR too low: {snr_64_5:.2} dB");
+        assert!(snr_64_7 >= 100.0, "DSD64 O7 -6dBFS SNR too low: {snr_64_7:.2} dB");
+        assert!(snr_128_5 >= 110.0, "DSD128 O5 -6dBFS SNR too low: {snr_128_5:.2} dB");
+        assert!(snr_128_7 >= 110.0, "DSD128 O7 -6dBFS SNR too low: {snr_128_7:.2} dB");
+        assert!(snr_64_5_m3 >= 100.0, "DSD64 O5 -3dBFS SNR too low: {snr_64_5_m3:.2} dB");
+        assert!(snr_64_7_m3 >= 100.0, "DSD64 O7 -3dBFS SNR too low: {snr_64_7_m3:.2} dB");
+        assert!(snr_128_5_m3 >= 100.0, "DSD128 O5 -3dBFS SNR too low: {snr_128_5_m3:.2} dB");
+        assert!(snr_128_7_m3 >= 100.0, "DSD128 O7 -3dBFS SNR too low: {snr_128_7_m3:.2} dB");
     }
 
     #[test]

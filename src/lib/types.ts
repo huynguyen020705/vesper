@@ -393,6 +393,8 @@ export interface FetchedLyricsResult {
   synced: boolean;
   lrcContent: string;
   savedPath: string | null;
+  payload?: LyricsPayload | null;
+  warning?: string | null;
 }
 
 export interface UpdateCheckResult {

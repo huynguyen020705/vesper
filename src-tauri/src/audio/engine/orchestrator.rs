@@ -1,17 +1,17 @@
 //! Decoder/DSP orchestrator worker thread handling playback commands, gapless
 //! transitions, device hot-plug notifications, and bounded-backoff ringbuf feeding.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use ringbuf::traits::{Observer, Producer};
 
 use crate::audio::dsp::bypass::should_bypass_dsp;
 use crate::audio::decoder::{open_decoder_with_config, AudioSourceDecoder};
-use crate::audio::memory_play::{try_preload_track, MemoryPreloadResult};
+use crate::audio::memory_play::{try_preload_track_cancellable, MemoryPreloadResult};
 use crate::audio::output::device_monitor::DeviceNotification;
 use crate::audio::output::StreamExitReason;
 use crate::audio::signal_path::SignalPath;
@@ -19,6 +19,139 @@ use crate::audio::types::{AudioEngineEvent, PlaybackState, TrackRequest, VolumeM
 
 use super::session::open_session;
 use super::{set_state, ActiveSession, EngineCommand, PendingGaplessBoundary, SharedTelemetry};
+
+type PreloadedTrack = (TrackRequest, Box<dyn AudioSourceDecoder>, Option<usize>);
+
+struct PreloadJobResult {
+    generation: u64,
+    req: TrackRequest,
+    decoder: Box<dyn AudioSourceDecoder>,
+    cached_bytes: Option<usize>,
+}
+
+/// Computes remaining RAM budget for background Memory Play preload so active + preloaded
+/// tracks stay within `max_budget_mb`.
+fn compute_remaining_memory_budget(max_budget_mb: u32, active_cached_bytes: Option<usize>) -> usize {
+    let total = (max_budget_mb as usize).saturating_mul(1024 * 1024);
+    total.saturating_sub(active_cached_bytes.unwrap_or(0))
+}
+
+fn accept_preload_result(res: PreloadJobResult, current_gen: u64) -> Option<PreloadedTrack> {
+    if res.generation == current_gen {
+        Some((res.req, res.decoder, res.cached_bytes))
+    } else {
+        None
+    }
+}
+
+fn cancel_pending_preload(preload_gen: &mut u64, cancel: &mut Option<Arc<AtomicBool>>) {
+    *preload_gen = preload_gen.wrapping_add(1);
+    if let Some(flag) = cancel.take() {
+        flag.store(true, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_preload_job(
+    generation: u64,
+    req: TrackRequest,
+    dsd_mode: crate::audio::types::DsdMode,
+    dsd_pcm: crate::audio::types::DsdPcmConfig,
+    memory_enabled: bool,
+    remaining_budget: usize,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<PreloadJobResult>,
+) {
+    let _ = thread::Builder::new()
+        .name("vesper-preload".to_owned())
+        .spawn(move || {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(mut dec) = open_decoder_with_config(&req, dsd_mode, dsd_pcm) else {
+                return;
+            };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let mut cached_bytes = None;
+            if memory_enabled && remaining_budget > 0 && !dec.is_memory_cached() {
+                match try_preload_track_cancellable(dec.as_mut(), remaining_budget, Some(&cancel)) {
+                    Ok(Some(MemoryPreloadResult::Cached { decoder, bytes_used })) => {
+                        dec = decoder;
+                        cached_bytes = Some(bytes_used);
+                    }
+                    Ok(None) => return,
+                    _ => {}
+                }
+            }
+            if !cancel.load(Ordering::Acquire) {
+                let _ = tx.send(PreloadJobResult {
+                    generation,
+                    req,
+                    decoder: dec,
+                    cached_bytes,
+                });
+            }
+        });
+}
+
+enum ReconfigurePlan {
+    RecoverPrevious {
+        audible_req: TrackRequest,
+        stashed_next: Option<Box<PreloadedTrack>>,
+        repreload_req: Option<TrackRequest>,
+    },
+    KeepActive {
+        req: TrackRequest,
+        existing_dec: Option<Box<dyn AudioSourceDecoder>>,
+        cached_bytes: Option<usize>,
+        reopen_start_ms: u64,
+    },
+}
+
+fn plan_reconfigure_recovery(
+    active_req: TrackRequest,
+    mut active_decoder: Box<dyn AudioSourceDecoder>,
+    active_cached_bytes: Option<usize>,
+    pending_boundaries: &mut std::collections::VecDeque<PendingGaplessBoundary>,
+    played_frames: u64,
+    cur_ms: u64,
+    can_reuse_decoder: bool,
+) -> ReconfigurePlan {
+    if let Some(audible_req) = resolve_seek_boundary(pending_boundaries, played_frames) {
+        if can_reuse_decoder {
+            let _ = active_decoder.seek(0);
+            ReconfigurePlan::RecoverPrevious {
+                audible_req,
+                stashed_next: Some(Box::new((active_req, active_decoder, active_cached_bytes))),
+                repreload_req: None,
+            }
+        } else {
+            ReconfigurePlan::RecoverPrevious {
+                audible_req,
+                stashed_next: None,
+                repreload_req: Some(active_req),
+            }
+        }
+    } else if can_reuse_decoder {
+        let target_frame = (cur_ms * active_decoder.format().sample_rate as u64) / 1000;
+        let _ = active_decoder.seek(target_frame);
+        ReconfigurePlan::KeepActive {
+            req: active_req,
+            existing_dec: Some(active_decoder),
+            cached_bytes: active_cached_bytes,
+            reopen_start_ms: 0,
+        }
+    } else {
+        ReconfigurePlan::KeepActive {
+            req: active_req,
+            existing_dec: None,
+            cached_bytes: None,
+            reopen_start_ms: cur_ms,
+        }
+    }
+}
 
 pub(super) fn run_decoder_orchestrator(
     cmd_rx: Receiver<EngineCommand>,
@@ -29,8 +162,10 @@ pub(super) fn run_decoder_orchestrator(
 ) {
     let mut config = telemetry.config.lock().clone();
     let mut session: Option<ActiveSession> = None;
-    let mut preloaded_next: Option<(TrackRequest, Box<dyn AudioSourceDecoder>, Option<usize>)> =
-        None;
+    let mut preloaded_next: Option<PreloadedTrack> = None;
+    let (preload_tx, preload_rx) = unbounded::<PreloadJobResult>();
+    let mut preload_gen = 0u64;
+    let mut preload_cancel: Option<Arc<AtomicBool>> = None;
     let mut pcm_f64 = Vec::<f64>::with_capacity(8192);
     let mut pcm_i32 = Vec::<i32>::with_capacity(8192);
     let mut wire_bytes = Vec::<u8>::with_capacity(32_768);
@@ -38,7 +173,12 @@ pub(super) fn run_decoder_orchestrator(
     let mut pending_cmd: Option<EngineCommand> = None;
 
     loop {
-        // 1. Drain any pending Windows device hot-plug notifications.
+        // 1. Drain any pending Windows device hot-plug notifications & completed preload jobs.
+        while let Ok(res) = preload_rx.try_recv() {
+            if let Some(entry) = accept_preload_result(res, preload_gen) {
+                preloaded_next = Some(entry);
+            }
+        }
         while let Ok(note) = dev_rx.try_recv() {
             let _ = event_tx.try_send(AudioEngineEvent::DevicesChanged);
             if let DeviceNotification::Removed { device_id }
@@ -81,6 +221,7 @@ pub(super) fn run_decoder_orchestrator(
         if let Some(cmd) = next_cmd {
             match cmd {
                 EngineCommand::Shutdown => {
+                    cancel_pending_preload(&mut preload_gen, &mut preload_cancel);
                     if let Some(mut s) = session.take() {
                         let _ = s.stop_render(&telemetry.rt);
                     }
@@ -91,6 +232,7 @@ pub(super) fn run_decoder_orchestrator(
                     generation,
                     start_ms,
                 } => {
+                    cancel_pending_preload(&mut preload_gen, &mut preload_cancel);
                     if let Some(mut s) = session.take() {
                         let _ = s.stop_render(&telemetry.rt);
                     }
@@ -126,21 +268,49 @@ pub(super) fn run_decoder_orchestrator(
                     }
                 }
                 EngineCommand::PreloadNext(maybe_req) => {
-                    preloaded_next = maybe_req.and_then(|r| {
-                        let mut dec = open_decoder_with_config(&r, config.dsd_mode, config.dsp.dsd_pcm).ok()?;
-                        let mut cached_bytes = None;
-                        if config.memory_play.enabled && !dec.is_memory_cached() {
-                            let budget = (config.memory_play.max_budget_mb as usize)
-                                .saturating_mul(1024 * 1024);
-                            if let Ok(MemoryPreloadResult::Cached { decoder, bytes_used }) =
-                                try_preload_track(dec.as_mut(), budget)
-                            {
-                                dec = decoder;
-                                cached_bytes = Some(bytes_used);
-                            }
-                        }
-                        Some((r, dec, cached_bytes))
-                    });
+                    cancel_pending_preload(&mut preload_gen, &mut preload_cancel);
+                    preloaded_next = None;
+                    if let Some(r) = maybe_req {
+                        let active_bytes = session.as_ref().and_then(|s| s.ram_cached_bytes);
+                        let remaining_budget = compute_remaining_memory_budget(
+                            config.memory_play.max_budget_mb,
+                            active_bytes,
+                        );
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        preload_cancel = Some(Arc::clone(&cancel));
+                        spawn_preload_job(
+                            preload_gen,
+                            r,
+                            config.dsd_mode,
+                            config.dsp.dsd_pcm,
+                            config.memory_play.enabled,
+                            remaining_budget,
+                            cancel,
+                            preload_tx.clone(),
+                        );
+                    }
+                }
+                EngineCommand::RefreshSignalPath => {
+                    config.exclusive_volume_linear =
+                        telemetry.config.lock().exclusive_volume_linear;
+                    if let Some(active) = session.as_ref() {
+                        let src_fmt = active.decoder.format().clone();
+                        let wire_fmt = active.dsp.wire_format();
+                        let signal_path = SignalPath::build_with_memory(
+                            &src_fmt,
+                            &config,
+                            wire_fmt.sample_rate,
+                            wire_fmt,
+                            &active.device_name,
+                            active.actual_mode,
+                            active.dsp.is_bypass_active(),
+                            active.ram_cached_bytes,
+                        );
+                        *telemetry.signal_path.lock() = Some(signal_path.clone());
+                        let _ = event_tx.try_send(AudioEngineEvent::SignalPathUpdated {
+                            signal_path,
+                        });
+                    }
                 }
                 EngineCommand::Pause => {
                     telemetry.rt.paused.store(true, Ordering::Release);
@@ -155,6 +325,7 @@ pub(super) fn run_decoder_orchestrator(
                     }
                 }
                 EngineCommand::Stop => {
+                    cancel_pending_preload(&mut preload_gen, &mut preload_cancel);
                     if let Some(mut s) = session.take() {
                         let _ = s.stop_render(&telemetry.rt);
                     }
@@ -270,9 +441,29 @@ pub(super) fn run_decoder_orchestrator(
                         && old_cfg.dsp == config.dsp
                         && old_sw_atten == new_sw_atten;
 
-                    if !only_volume
-                        && let Some(active) = session.as_mut()
-                    {
+                    if only_volume {
+                        if let Some(active) = session.as_ref() {
+                            let src_fmt = active.decoder.format().clone();
+                            let wire_fmt = active.dsp.wire_format();
+                            let signal_path = SignalPath::build_with_memory(
+                                &src_fmt,
+                                &config,
+                                wire_fmt.sample_rate,
+                                wire_fmt,
+                                &active.device_name,
+                                active.actual_mode,
+                                active.dsp.is_bypass_active(),
+                                active.ram_cached_bytes,
+                            );
+                            *telemetry.signal_path.lock() = Some(signal_path.clone());
+                            let _ = event_tx.try_send(AudioEngineEvent::SignalPathUpdated {
+                                signal_path,
+                            });
+                        }
+                        continue;
+                    }
+
+                    if let Some(active) = session.as_mut() {
                         let src_fmt = active.decoder.format().clone();
                         let wire_fmt = active.dsp.wire_format();
                         let is_dsd = active.decoder.is_dop() || active.decoder.is_native_dsd();
@@ -283,7 +474,8 @@ pub(super) fn run_decoder_orchestrator(
                             src_fmt.sample_rate,
                             wire_fmt.sample_rate,
                             src_fmt.channels,
-                            wire_fmt.channels,
+                            src_fmt.bit_depth,
+                            wire_fmt,
                             is_dsd,
                         );
                         let can_live_dsp_update = old_cfg.device_id == config.device_id
@@ -293,6 +485,7 @@ pub(super) fn run_decoder_orchestrator(
                             && old_cfg.dsd_mode == config.dsd_mode
                             && old_cfg.volume_mode == config.volume_mode
                             && old_cfg.memory_play == config.memory_play
+                            && old_cfg.dsp.hard_bypass == config.dsp.hard_bypass
                             && old_cfg.dsp.dsd_pcm == config.dsp.dsd_pcm
                             && old_cfg.dsp.pcm_to_dsd == config.dsp.pcm_to_dsd
                             && old_cfg.dsp.upsampling == config.dsp.upsampling
@@ -301,11 +494,10 @@ pub(super) fn run_decoder_orchestrator(
                             && old_cfg.dsp.dither == config.dsp.dither
                             && old_cfg.dsp.convolution.ir_path == config.dsp.convolution.ir_path
                             && old_cfg.dsp.convolution.enabled == config.dsp.convolution.enabled
-                            && old_sw_atten == new_sw_atten
                             && prev_bypass == next_bypass;
 
                         if can_live_dsp_update {
-                            // Zero-glitch in-place update for EQ, Headroom, ReplayGain, BS2B, and IR gain.
+                            // Zero-glitch in-place update for EQ, Headroom, ReplayGain, BS2B, IR gain, and live volume.
                             active.dsp.apply_live_config(&config, &active.req);
                             let signal_path = SignalPath::build_with_memory(
                                 &src_fmt,
@@ -325,29 +517,63 @@ pub(super) fn run_decoder_orchestrator(
                         }
                     }
 
-                    if !only_volume
-                        && let Some(mut active) = session.take()
-                    {
+                    if let Some(mut active) = session.take() {
                         let _ = active.stop_render(&telemetry.rt);
                         // Commit any boundary already reached before stopping render.
                         poll_pending_boundaries(&mut active, &telemetry, &event_tx, false);
-                        let req = active.req.clone();
+                        let played = telemetry.rt.played_frames.load(Ordering::Acquire);
                         let cur_ms = current_session_position_ms(&telemetry);
                         telemetry
                             .position_offset_ms
                             .store(cur_ms, Ordering::Relaxed);
                         telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
-                        let (existing_dec, cached_bytes, reopen_start_ms) = if old_cfg.dsd_mode
-                            == config.dsd_mode
-                            && old_cfg.dsp.dsd_pcm == config.dsp.dsd_pcm
-                        {
-                            let mut dec = active.decoder;
-                            let target_frame = (cur_ms * dec.format().sample_rate as u64) / 1000;
-                            let _ = dec.seek(target_frame);
-                            (Some(dec), active.ram_cached_bytes, 0)
-                        } else {
-                            (None, None, cur_ms)
-                        };
+                        let can_reuse = old_cfg.dsd_mode == config.dsd_mode
+                            && old_cfg.dsp.dsd_pcm == config.dsp.dsd_pcm;
+                        let (req, existing_dec, cached_bytes, reopen_start_ms) =
+                            match plan_reconfigure_recovery(
+                                active.req,
+                                active.decoder,
+                                active.ram_cached_bytes,
+                                &mut active.pending_boundaries,
+                                played,
+                                cur_ms,
+                                can_reuse,
+                            ) {
+                                ReconfigurePlan::RecoverPrevious {
+                                    audible_req,
+                                    stashed_next,
+                                    repreload_req,
+                                } => {
+                                    cancel_pending_preload(&mut preload_gen, &mut preload_cancel);
+                                    preloaded_next = stashed_next.map(|b| *b);
+                                    if let Some(r) = repreload_req {
+                                        let cancel = Arc::new(AtomicBool::new(false));
+                                        preload_cancel = Some(Arc::clone(&cancel));
+                                        let budget = compute_remaining_memory_budget(
+                                            config.memory_play.max_budget_mb,
+                                            None,
+                                        );
+                                        spawn_preload_job(
+                                            preload_gen,
+                                            r,
+                                            config.dsd_mode,
+                                            config.dsp.dsd_pcm,
+                                            config.memory_play.enabled,
+                                            budget,
+                                            cancel,
+                                            preload_tx.clone(),
+                                        );
+                                    }
+                                    telemetry.rt.played_frames.store(0, Ordering::Release);
+                                    (audible_req, None, None, cur_ms)
+                                }
+                                ReconfigurePlan::KeepActive {
+                                    req,
+                                    existing_dec,
+                                    cached_bytes,
+                                    reopen_start_ms,
+                                } => (req, existing_dec, cached_bytes, reopen_start_ms),
+                            };
                         match open_session(
                             req,
                             existing_dec,
@@ -386,18 +612,42 @@ pub(super) fn run_decoder_orchestrator(
             match reason {
                 Some(StreamExitReason::Reconfigure) => {
                     poll_pending_boundaries(&mut finished, &telemetry, &event_tx, false);
-                    let req = finished.req.clone();
+                    let played = telemetry.rt.played_frames.load(Ordering::Acquire);
                     let cur_ms = current_session_position_ms(&telemetry);
                     telemetry.position_offset_ms.store(cur_ms, Ordering::Relaxed);
                     telemetry.track_start_wire_frame.store(0, Ordering::Relaxed);
-                    let mut dec = finished.decoder;
-                    let target_frame = (cur_ms * dec.format().sample_rate as u64) / 1000;
-                    let _ = dec.seek(target_frame);
+                    let (req, existing_dec, cached_bytes, reopen_start_ms) =
+                        match plan_reconfigure_recovery(
+                            finished.req,
+                            finished.decoder,
+                            finished.ram_cached_bytes,
+                            &mut finished.pending_boundaries,
+                            played,
+                            cur_ms,
+                            true,
+                        ) {
+                            ReconfigurePlan::RecoverPrevious {
+                                audible_req,
+                                stashed_next,
+                                ..
+                            } => {
+                                cancel_pending_preload(&mut preload_gen, &mut preload_cancel);
+                                preloaded_next = stashed_next.map(|b| *b);
+                                telemetry.rt.played_frames.store(0, Ordering::Release);
+                                (audible_req, None, None, cur_ms)
+                            }
+                            ReconfigurePlan::KeepActive {
+                                req,
+                                existing_dec,
+                                cached_bytes,
+                                reopen_start_ms,
+                            } => (req, existing_dec, cached_bytes, reopen_start_ms),
+                        };
                     match open_session(
                         req,
-                        Some(dec),
-                        finished.ram_cached_bytes,
-                        0,
+                        existing_dec,
+                        cached_bytes,
+                        reopen_start_ms,
                         &config,
                         &telemetry,
                         &event_tx,
@@ -954,5 +1204,127 @@ mod tests {
                 "phase {phase:?}: unexpected silence run of {max_silent_run} frames across gapless splice"
             );
         }
+    }
+
+    struct DummyDecoder {
+        fmt: AudioFormat,
+        seeked_to: u64,
+    }
+
+    impl AudioSourceDecoder for DummyDecoder {
+        fn format(&self) -> &AudioFormat {
+            &self.fmt
+        }
+        fn decode_next(
+            &mut self,
+            _out_f64: &mut Vec<f64>,
+            _out_i32: &mut Vec<i32>,
+        ) -> Result<usize, crate::audio::types::AudioError> {
+            Ok(0)
+        }
+        fn seek(&mut self, frame: u64) -> Result<u64, crate::audio::types::AudioError> {
+            self.seeked_to = frame;
+            Ok(frame)
+        }
+    }
+
+    #[test]
+    fn reconfigure_recovery_and_preload_budget_and_generation_guard() {
+        let fmt = AudioFormat {
+            codec: CodecKind::Flac,
+            sample_rate: 48_000,
+            bit_depth: 16,
+            channels: 2,
+            total_frames: Some(48_000),
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        };
+        let wire = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            valid_bits_per_sample: 16,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let sp = SignalPath::build_with_memory(
+            &fmt,
+            &AudioConfig::default(),
+            48_000,
+            wire,
+            "DAC",
+            OutputMode::WasapiExclusive,
+            true,
+            None,
+        );
+        let mut pending = VecDeque::new();
+        pending.push_back(PendingGaplessBoundary {
+            boundary_wire_frame: 48_000,
+            finished_req: TrackRequest::from_path("prev.flac"),
+            finished_path: PathBuf::from("prev.flac"),
+            next_path: PathBuf::from("next.flac"),
+            next_format: fmt.clone(),
+            next_signal_path: sp,
+        });
+
+        let plan = plan_reconfigure_recovery(
+            TrackRequest::from_path("next.flac"),
+            Box::new(DummyDecoder {
+                fmt: fmt.clone(),
+                seeked_to: 1234,
+            }),
+            Some(4096),
+            &mut pending,
+            24_000,
+            500,
+            true,
+        );
+        match plan {
+            ReconfigurePlan::RecoverPrevious {
+                audible_req,
+                stashed_next,
+                repreload_req,
+            } => {
+                assert_eq!(audible_req.path, PathBuf::from("prev.flac"));
+                let (req, _, cached) = *stashed_next.expect("stashed next");
+                assert_eq!(req.path, PathBuf::from("next.flac"));
+                assert_eq!(cached, Some(4096));
+                assert!(repreload_req.is_none());
+            }
+            ReconfigurePlan::KeepActive { .. } => panic!("expected RecoverPrevious"),
+        }
+
+        // Combined RAM budget enforces active + preloaded <= max_budget_mb.
+        let mib = 1024 * 1024;
+        assert_eq!(compute_remaining_memory_budget(512, Some(200 * mib)), 312 * mib);
+        assert_eq!(compute_remaining_memory_budget(512, Some(600 * mib)), 0);
+
+        // Stale preload generation is discarded.
+        let stale = PreloadJobResult {
+            generation: 1,
+            req: TrackRequest::from_path("stale.flac"),
+            decoder: Box::new(DummyDecoder {
+                fmt: fmt.clone(),
+                seeked_to: 0,
+            }),
+            cached_bytes: Some(128),
+        };
+        assert!(accept_preload_result(stale, 2).is_none());
+
+        let current = PreloadJobResult {
+            generation: 2,
+            req: TrackRequest::from_path("fresh.flac"),
+            decoder: Box::new(DummyDecoder {
+                fmt,
+                seeked_to: 0,
+            }),
+            cached_bytes: Some(256),
+        };
+        let accepted = accept_preload_result(current, 2).expect("current gen accepted");
+        assert_eq!(accepted.0.path, PathBuf::from("fresh.flac"));
+        assert_eq!(accepted.2, Some(256));
     }
 }

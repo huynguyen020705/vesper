@@ -58,6 +58,16 @@ pub fn scan_folders_with_options(
     } else {
         db.get_standalone_modified_map().unwrap_or_default()
     };
+    let existing_cue_mtime = if force_rescan {
+        HashMap::new()
+    } else {
+        db.get_cue_modified_map().unwrap_or_default()
+    };
+    let existing_iso_mtime = if force_rescan {
+        HashMap::new()
+    } else {
+        db.get_iso_modified_map().unwrap_or_default()
+    };
     let mut cover_cache = HashMap::<PathBuf, Option<String>>::new();
     let mut get_folder_cover = |dir: &Path| -> Option<String> {
         if let Some(cached) = cover_cache.get(dir) {
@@ -114,48 +124,94 @@ pub fn scan_folders_with_options(
         let Ok(sheet) = parse_cue_file(cue_path) else {
             continue;
         };
-        let folder_cover = cue_path.parent().and_then(&mut get_folder_cover);
+        let cue_mtime = fs::metadata(cue_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
 
+        // Group tracks by target audio file so we can skip unchanged CUE sheets incrementally.
+        let mut by_audio = Vec::<(PathBuf, Vec<_>)>::new();
+        let mut audio_idx = HashMap::<PathBuf, usize>::new();
         for ct in sheet.tracks {
             if !ct.audio_file.exists() {
                 continue;
             }
             cue_referenced.insert(ct.audio_file.clone());
-            let base = if let Some(cached) = cue_base_cache.get(&ct.audio_file) {
+            if let Some(&i) = audio_idx.get(&ct.audio_file) {
+                by_audio[i].1.push(ct);
+            } else {
+                audio_idx.insert(ct.audio_file.clone(), by_audio.len());
+                by_audio.push((ct.audio_file.clone(), vec![ct]));
+            }
+        }
+
+        let mut folder_cover_opt: Option<Option<String>> = None;
+        for (audio_file, tracks_for_file) in by_audio {
+            let audio_mtime = fs::metadata(&audio_file)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let effective_mtime = cue_mtime.max(audio_mtime);
+            let audio_key = audio_file.to_string_lossy().into_owned();
+            if !force_rescan
+                && effective_mtime > 0
+                && existing_cue_mtime.get(&audio_key) == Some(&effective_mtime)
+            {
+                continue;
+            }
+
+            // Clear stale CUE rows for this audio file before inserting the updated sheet.
+            let _ = db.delete_cue_tracks_for_path(&audio_key);
+            let folder_cover = folder_cover_opt
+                .get_or_insert_with(|| cue_path.parent().and_then(&mut get_folder_cover))
+                .clone();
+
+            let base = if let Some(cached) = cue_base_cache.get(&audio_file) {
                 cached.clone()
             } else {
                 let inspected =
-                    inspect_audio_file(&ct.audio_file, covers_dir, folder_cover.as_deref());
-                cue_base_cache.insert(ct.audio_file.clone(), inspected.clone());
+                    inspect_audio_file(&audio_file, covers_dir, folder_cover.as_deref());
+                cue_base_cache.insert(audio_file.clone(), inspected.clone());
                 inspected
             };
-            let req = ct.to_track_request(base.sample_rate);
-            let start = req.start_frame.unwrap_or(0);
-            let duration_ms = match req.end_frame {
-                Some(end) if base.sample_rate > 0 => {
-                    (end.saturating_sub(start) * 1000) / base.sample_rate as u64
-                }
-                _ => base.duration_ms.saturating_sub(if base.sample_rate > 0 {
-                    (start * 1000) / base.sample_rate as u64
-                } else {
-                    0
-                }),
-            };
-            batch.push(NewTrack {
-                path: ct.audio_file.to_string_lossy().into_owned(),
-                cue_start_frame: req.start_frame,
-                cue_end_frame: req.end_frame,
-                title: ct.title.unwrap_or(base.title),
-                artist: ct
-                    .performer
-                    .or(sheet.performer.clone())
-                    .unwrap_or(base.artist),
-                album_artist: sheet.performer.clone().unwrap_or(base.album_artist),
-                album: sheet.title.clone().unwrap_or(base.album),
-                track_number: Some(ct.track_number),
-                duration_ms,
-                ..base
-            });
+
+            for ct in tracks_for_file {
+                let req = ct.to_track_request(base.sample_rate);
+                let start = req.start_frame.unwrap_or(0);
+                let duration_ms = match req.end_frame {
+                    Some(end) if base.sample_rate > 0 => {
+                        (end.saturating_sub(start) * 1000) / base.sample_rate as u64
+                    }
+                    _ => base.duration_ms.saturating_sub(if base.sample_rate > 0 {
+                        (start * 1000) / base.sample_rate as u64
+                    } else {
+                        0
+                    }),
+                };
+                batch.push(NewTrack {
+                    path: audio_key.clone(),
+                    cue_start_frame: req.start_frame,
+                    cue_end_frame: req.end_frame,
+                    title: ct.title.unwrap_or_else(|| base.title.clone()),
+                    artist: ct
+                        .performer
+                        .or_else(|| sheet.performer.clone())
+                        .unwrap_or_else(|| base.artist.clone()),
+                    album_artist: sheet
+                        .performer
+                        .clone()
+                        .unwrap_or_else(|| base.album_artist.clone()),
+                    album: sheet.title.clone().unwrap_or_else(|| base.album.clone()),
+                    track_number: Some(ct.track_number),
+                    duration_ms,
+                    modified_secs: effective_mtime,
+                    ..base.clone()
+                });
+            }
         }
     }
 
@@ -167,16 +223,23 @@ pub fn scan_folders_with_options(
             total,
             current_file: iso_path.to_string_lossy().into_owned(),
         });
-        let Ok(iso_tracks) = parse_sacd_iso_tracks(iso_path) else {
-            continue;
-        };
-        let folder_cover = iso_path.parent().and_then(&mut get_folder_cover);
         let modified_secs = fs::metadata(iso_path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        if !force_rescan {
+            let iso_key = iso_path.to_string_lossy();
+            if modified_secs > 0 && existing_iso_mtime.get(iso_key.as_ref()) == Some(&modified_secs)
+            {
+                continue;
+            }
+        }
+        let Ok(iso_tracks) = parse_sacd_iso_tracks(iso_path) else {
+            continue;
+        };
+        let folder_cover = iso_path.parent().and_then(&mut get_folder_cover);
         for st in iso_tracks {
             batch.push(NewTrack {
                 path: iso_path.to_string_lossy().into_owned(),
@@ -855,6 +918,106 @@ mod tests {
         assert_eq!(count3, 2);
         let tracks_after_force = db.get_all_tracks().expect("tracks after force");
         assert!(tracks_after_force.iter().all(|t| t.title != "SENTINEL_CACHED"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_scan_skips_unchanged_cue_and_reindexes_on_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_cue_inc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let music = dir.join("music");
+        let covers = dir.join("covers");
+        fs::create_dir_all(&music).expect("mkdir");
+        let wav = music.join("disc.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(&wav, spec).expect("create wav");
+            for i in 0..(44_100 * 3) {
+                let s = ((i as f32 * 0.05).sin() * 12_000.0) as i16;
+                w.write_sample(s).expect("write sample");
+            }
+            w.finalize().expect("finalize wav");
+        }
+        let cue = music.join("disc.cue");
+        let cue_v1 = r#"PERFORMER "Artist"
+TITLE "Album"
+FILE "disc.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "First Original"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Second Original"
+    INDEX 01 00:01:00
+"#;
+        fs::write(&cue, cue_v1).expect("write cue v1");
+
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        let folder = music.to_string_lossy().into_owned();
+        db.add_watched_folder(&folder).expect("add folder");
+
+        let c1 = scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {})
+            .expect("scan 1");
+        assert_eq!(c1, 2);
+
+        // Set a sentinel on track 1 and rescan without modifying the `.cue` or `.wav` files.
+        let t1 = db
+            .get_all_tracks()
+            .expect("tracks")
+            .into_iter()
+            .find(|t| t.title == "First Original")
+            .expect("track 1");
+        let cue_mtimes = db.get_cue_modified_map().expect("cue mtimes");
+        let kept_mtime = *cue_mtimes.get(&t1.path).expect("cue mtime entry");
+        db.update_track_metadata(
+            t1.id,
+            &crate::library::TagEditPayload {
+                title: "CUE_SENTINEL".to_owned(),
+                artist: t1.artist.clone(),
+                album_artist: t1.album_artist.clone(),
+                album: t1.album.clone(),
+                ..Default::default()
+            },
+            None,
+            "artist::album",
+            kept_mtime,
+        )
+        .expect("set sentinel");
+
+        let c2 = scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {})
+            .expect("scan 2");
+        assert_eq!(c2, 2);
+        let after_skip = db.get_all_tracks().expect("tracks 2");
+        assert!(
+            after_skip.iter().any(|t| t.title == "CUE_SENTINEL"),
+            "unchanged CUE sheet must be skipped"
+        );
+
+        // Modify `.cue` and ensure mtime advances by at least 2 seconds (filesystem granularity).
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let cue_v2 = cue_v1.replace("First Original", "First Updated");
+        fs::write(&cue, cue_v2).expect("write cue v2");
+
+        let c3 = scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {})
+            .expect("scan 3");
+        assert_eq!(c3, 2);
+        let after_edit = db.get_all_tracks().expect("tracks 3");
+        assert!(
+            after_edit.iter().any(|t| t.title == "First Updated"),
+            "modified CUE sheet must be re-indexed, got: {:?}",
+            after_edit.iter().map(|t| &t.title).collect::<Vec<_>>()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

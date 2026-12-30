@@ -278,6 +278,10 @@ pub struct FetchedLyricsResult {
     pub synced: bool,
     pub lrc_content: String,
     pub saved_path: Option<String>,
+    #[serde(default)]
+    pub payload: Option<LyricsPayload>,
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 /// Result of an opt-in GitHub Releases update check.

@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::audio::types::{
-    AudioConfig, AudioFormat, CrossfeedPreset, DitherMode, FilterPhase, FilterRollOff, OutputMode,
-    PcmToDsdRate, ReplayGainMode, StreamFormatDescriptor, UpsamplingMode, VolumeMode,
+    AudioConfig, AudioFormat, CodecKind, CrossfeedPreset, DitherMode, FilterPhase, FilterRollOff,
+    OutputMode, PcmToDsdRate, ReplayGainMode, StreamFormatDescriptor, UpsamplingMode, VolumeMode,
 };
 
 /// Overall audio integrity classification shown in the Player Bar & Inspector.
@@ -95,8 +95,8 @@ impl SignalPath {
         // 1. Source
         let src_detail = if let Some(dsd_rate) = source.dsd_rate {
             format!(
-                "DSD{} ({:.2} MHz) · {} ch",
-                dsd_rate / 44_100,
+                "{} ({:.2} MHz) · {} ch",
+                format_dsd_multiplier(dsd_rate),
                 dsd_rate as f64 / 1_000_000.0,
                 source.channels
             )
@@ -144,24 +144,44 @@ impl SignalPath {
         }
 
         // 2. Decoder
+        let decoder_name = match source.codec {
+            CodecKind::WavPack => "WavPack",
+            CodecKind::SacdIso => "SACD ISO",
+            _ => "Symphonia",
+        };
         let (dec_label, dec_detail, dec_status) = if source.is_native_dsd {
+            let reader_label = match source.codec {
+                CodecKind::SacdIso => "SACD ISO Native DSD Reader",
+                CodecKind::WavPack => "WavPack Native DSD Reader",
+                _ => "Native DSD Reader",
+            };
             (
-                "Native DSD Reader".to_owned(),
+                reader_label.to_owned(),
                 format!(
-                    "DSD{} raw 1-bit stream (no DoP framing)",
-                    source.dsd_rate.unwrap_or(0) / 44_100
+                    "{} raw 1-bit stream (no DoP framing)",
+                    format_dsd_multiplier(source.dsd_rate.unwrap_or(0))
                 ),
                 NodeStatus::BitPerfect,
             )
         } else if source.is_dop {
+            let packer_label = match source.codec {
+                CodecKind::SacdIso => "SACD ISO DoP v1.1 Packer",
+                CodecKind::WavPack => "WavPack DoP v1.1 Packer",
+                _ => "DoP v1.1 Packer",
+            };
             (
-                "DoP v1.1 Packer".to_owned(),
+                packer_label.to_owned(),
                 format!("0x05/0xFA markers · 24-bit / {}", format_khz(source.sample_rate)),
                 NodeStatus::BitPerfect,
             )
         } else if source.dsd_rate.is_some() {
+            let dec_prefix = match source.codec {
+                CodecKind::SacdIso => "SACD ISO · ",
+                CodecKind::WavPack => "WavPack · ",
+                _ => "",
+            };
             (
-                "Multi-Stage DSD Decimator".to_owned(),
+                format!("{dec_prefix}Multi-Stage DSD Decimator"),
                 format!(
                     "3-stage Byte-LUT/HB/Kaiser · {} kHz LPF · {:+.0} dB -> {}",
                     config.dsp.dsd_pcm.lowpass_hz / 1000,
@@ -172,13 +192,13 @@ impl SignalPath {
             )
         } else if bit_perfect_bypass {
             (
-                "Symphonia".to_owned(),
+                decoder_name.to_owned(),
                 format!("Bit-exact {}-bit integer PCM", source.bit_depth),
                 NodeStatus::BitPerfect,
             )
         } else {
             (
-                "Symphonia".to_owned(),
+                decoder_name.to_owned(),
                 "PCM 64-bit Float (DSP internal)".to_owned(),
                 NodeStatus::Enhanced,
             )
@@ -194,7 +214,7 @@ impl SignalPath {
         let mut classification_detail: Option<String> = None;
 
         // 3. Optional Headroom (ISP guard)
-        if !bit_perfect_bypass && config.dsp.headroom_db < -1e-6 {
+        if !bit_perfect_bypass && !config.dsp.hard_bypass && config.dsp.headroom_db < -1e-6 {
             any_dsp_active = true;
             nodes.push(SignalNode {
                 stage: "Headroom".to_owned(),
@@ -205,7 +225,10 @@ impl SignalPath {
         }
 
         // 4. Optional ReplayGain
-        if !bit_perfect_bypass && config.dsp.replay_gain != ReplayGainMode::Off {
+        if !bit_perfect_bypass
+            && !config.dsp.hard_bypass
+            && config.dsp.replay_gain != ReplayGainMode::Off
+        {
             any_dsp_active = true;
             let mode_label = match config.dsp.replay_gain {
                 ReplayGainMode::Track => "Track Gain",
@@ -221,7 +244,7 @@ impl SignalPath {
         }
 
         // 5. Optional Parametric EQ
-        if !bit_perfect_bypass && config.dsp.eq.enabled {
+        if !bit_perfect_bypass && !config.dsp.hard_bypass && config.dsp.eq.enabled {
             let active_bands = config
                 .dsp
                 .eq
@@ -245,6 +268,7 @@ impl SignalPath {
 
         // 5b. Optional Partitioned FFT Convolution
         if !bit_perfect_bypass
+            && !config.dsp.hard_bypass
             && config.dsp.convolution.enabled
             && config.dsp.convolution.ir_path.is_some()
         {
@@ -266,7 +290,10 @@ impl SignalPath {
         }
 
         // 5c. Optional BS2B Headphone Crossfeed
-        if !bit_perfect_bypass && config.dsp.crossfeed.preset != CrossfeedPreset::Off {
+        if !bit_perfect_bypass
+            && !config.dsp.hard_bypass
+            && config.dsp.crossfeed.preset != CrossfeedPreset::Off
+        {
             any_dsp_active = true;
             if let Some((fcut, feed)) = config.dsp.crossfeed.effective_params() {
                 nodes.push(SignalNode {
@@ -279,6 +306,7 @@ impl SignalPath {
         }
 
         let pcm_to_dsd_active = !bit_perfect_bypass
+            && !config.dsp.hard_bypass
             && config.dsp.pcm_to_dsd.rate != PcmToDsdRate::Off
             && (wire.is_native_dsd || wire.is_dop)
             && !source.is_native_dsd
@@ -395,8 +423,8 @@ impl SignalPath {
         };
         let wire_fmt_str = if wire.is_native_dsd {
             format!(
-                "DSD{} Direct",
-                source.dsd_rate.unwrap_or(wire.sample_rate * 8) / 44_100
+                "{} Direct",
+                format_dsd_multiplier(source.dsd_rate.unwrap_or(wire.sample_rate * 8))
             )
         } else if wire.is_float {
             format!("32-bit float / {}", format_khz(wire.sample_rate))
@@ -467,10 +495,104 @@ fn linear_to_db_str(linear: f32) -> String {
     }
 }
 
+fn format_dsd_multiplier(dsd_rate: u32) -> String {
+    if dsd_rate == 0 {
+        return "DSD".to_owned();
+    }
+    if dsd_rate.is_multiple_of(48_000) && !dsd_rate.is_multiple_of(44_100) {
+        format!("DSD{} (48k)", dsd_rate / 48_000)
+    } else if dsd_rate.is_multiple_of(44_100) {
+        format!("DSD{}", dsd_rate / 44_100)
+    } else if dsd_rate.is_multiple_of(48_000) {
+        format!("DSD{} (48k)", dsd_rate / 48_000)
+    } else {
+        format!("DSD{}", (dsd_rate as f64 / 44_100.0).round() as u32)
+    }
+}
+
 fn format_khz(rate_hz: u32) -> String {
     if rate_hz.is_multiple_of(1000) {
         format!("{} kHz", rate_hz / 1000)
     } else {
         format!("{:.1} kHz", rate_hz as f64 / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsd_48k_multiplier_and_decoder_names_are_accurate() {
+        assert_eq!(format_dsd_multiplier(3_072_000), "DSD64 (48k)");
+        assert_eq!(format_dsd_multiplier(6_144_000), "DSD128 (48k)");
+        assert_eq!(format_dsd_multiplier(2_822_400), "DSD64");
+        assert_eq!(format_dsd_multiplier(5_644_800), "DSD128");
+
+        let dsd48_src = AudioFormat {
+            codec: CodecKind::SacdIso,
+            sample_rate: 192_000,
+            bit_depth: 1,
+            channels: 2,
+            total_frames: None,
+            bitrate_kbps: None,
+            is_dop: true,
+            is_native_dsd: false,
+            dsd_rate: Some(3_072_000),
+        };
+        let wire_dop = StreamFormatDescriptor {
+            sample_rate: 192_000,
+            channels: 2,
+            bits_per_sample: 24,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: true,
+            is_native_dsd: false,
+        };
+        let sp = SignalPath::build_with_memory(
+            &dsd48_src,
+            &AudioConfig::default(),
+            192_000,
+            wire_dop,
+            "DAC",
+            OutputMode::WasapiExclusive,
+            true,
+            None,
+        );
+        assert!(sp.nodes[0].detail.contains("DSD64 (48k)"), "got {}", sp.nodes[0].detail);
+        assert!(!sp.nodes[0].detail.contains("DSD69"));
+        assert!(sp.nodes[1].label.contains("SACD ISO"));
+
+        let wv_src = AudioFormat {
+            codec: CodecKind::WavPack,
+            sample_rate: 44_100,
+            bit_depth: 24,
+            channels: 2,
+            total_frames: None,
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        };
+        let wire_pcm = StreamFormatDescriptor {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let sp_wv = SignalPath::build_with_memory(
+            &wv_src,
+            &AudioConfig::default(),
+            44_100,
+            wire_pcm,
+            "DAC",
+            OutputMode::WasapiExclusive,
+            true,
+            None,
+        );
+        assert_eq!(sp_wv.nodes[1].label, "WavPack");
     }
 }

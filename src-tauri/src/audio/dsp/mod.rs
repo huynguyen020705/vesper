@@ -50,6 +50,7 @@ impl Default for DspLiveHandles {
 /// Orchestrates audio processing between decoder output and wire-format bytes.
 pub struct DspPipeline {
     bypass_active: bool,
+    hard_bypass: bool,
     source_sample_rate: u32,
     source_bit_depth: u16,
     wire_format: StreamFormatDescriptor,
@@ -120,18 +121,20 @@ impl DspPipeline {
             source.sample_rate,
             target_rate,
             source.channels,
-            wire_format.channels,
+            source.bit_depth,
+            wire_format,
             is_dsd_stream,
         );
+        let effects_enabled = !bypass_active && !config.dsp.hard_bypass;
 
         let headroom_db = config.dsp.headroom_db.clamp(-6.0, 0.0);
-        let headroom_linear = if bypass_active || headroom_db.abs() < 1e-6 {
+        let headroom_linear = if !effects_enabled || headroom_db.abs() < 1e-6 {
             1.0
         } else {
             10.0_f64.powf(headroom_db / 20.0)
         };
 
-        let replay_gain_linear = if bypass_active {
+        let replay_gain_linear = if !effects_enabled {
             1.0
         } else {
             compute_replaygain_linear(config.dsp.replay_gain, req)
@@ -148,21 +151,30 @@ impl DspPipeline {
         let out_rate = wire_format.sample_rate.max(1) as f64;
         let sw_volume_coeff = 1.0 - (-1.0 / (out_rate * 0.008)).exp();
 
-        let eq = ParametricEq::new(&config.dsp.eq, source.sample_rate, out_channels);
+        let eq = if effects_enabled {
+            ParametricEq::new(&config.dsp.eq, source.sample_rate, out_channels)
+        } else {
+            let disabled = crate::audio::types::EqConfig {
+                enabled: false,
+                preamp_db: 0.0,
+                bands: Vec::new(),
+            };
+            ParametricEq::new(&disabled, source.sample_rate, out_channels)
+        };
 
-        let convolver = if !bypass_active && out_channels == 2 {
+        let convolver = if effects_enabled && out_channels == 2 {
             PartitionedConvolver::from_config(&config.dsp.convolution, source.sample_rate)?
         } else {
             None
         };
 
-        let crossfeed = if bypass_active {
+        let crossfeed = if !effects_enabled {
             Bs2bCrossfeed::new(source.sample_rate, Default::default())
         } else {
             Bs2bCrossfeed::new(source.sample_rate, config.dsp.crossfeed)
         };
 
-        let dsd_modulator = if !bypass_active
+        let dsd_modulator = if effects_enabled
             && (wire_format.is_native_dsd || wire_format.is_dop)
             && !is_dsd_stream
         {
@@ -185,6 +197,7 @@ impl DspPipeline {
 
         Ok(Self {
             bypass_active,
+            hard_bypass: config.dsp.hard_bypass,
             source_sample_rate: source.sample_rate,
             source_bit_depth: source.bit_depth,
             wire_format,
@@ -226,13 +239,26 @@ impl DspPipeline {
         self.replay_gain_linear
     }
 
+    /// True sample rate of the mono `f32` samples emitted to the FFT tap ring buffer.
+    ///
+    /// Returns the wire PCM sample rate only when the PCM resampler actively transforms the
+    /// stream; returns the source sample rate during bypass, DSD passthrough, or PCM -> DSD
+    /// (where the FFT is tapped before the Sigma-Delta modulator).
+    pub const fn fft_sample_rate(&self) -> u32 {
+        if !self.bypass_active && self.dsd_modulator.is_none() && self.resampler.is_some() {
+            self.wire_format.sample_rate
+        } else {
+            self.source_sample_rate
+        }
+    }
+
     /// Updates the ReplayGain multiplier during a gapless same-format track transition.
     pub fn update_replay_gain(
         &mut self,
         mode: crate::audio::types::ReplayGainMode,
         req: &TrackRequest,
     ) {
-        self.replay_gain_linear = if self.bypass_active {
+        self.replay_gain_linear = if self.bypass_active || self.hard_bypass {
             1.0
         } else {
             compute_replaygain_linear(mode, req)
@@ -242,9 +268,9 @@ impl DspPipeline {
     /// Updates live DSP coefficients in place without stopping the audio stream or reloading IR WAVs.
     ///
     /// Caller must ensure hardware topology, resampler/modulator settings, IR path/enable state,
-    /// and bypass state remain unchanged.
+    /// `hard_bypass`, and bypass state remain unchanged.
     pub fn apply_live_config(&mut self, config: &AudioConfig, req: &TrackRequest) {
-        if self.bypass_active {
+        if self.bypass_active || self.hard_bypass {
             return;
         }
         let headroom_db = config.dsp.headroom_db.clamp(-6.0, 0.0);
@@ -570,33 +596,45 @@ fn pack_bit_exact(
         }
         SampleFormat::I16 => {
             for &s in samples {
-                let v = if source_bits < 16 {
-                    (s << (16 - source_bits)) as i16
+                let shifted = if source_bits < 16 {
+                    s << (16 - source_bits)
+                } else if source_bits > 16 {
+                    s >> (source_bits - 16)
                 } else {
-                    s.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                    s
                 };
+                let v = shifted.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
         SampleFormat::I24Packed => {
-            let shift = 24u16.saturating_sub(source_bits);
             for &s in samples {
-                let v = s << shift;
+                let v = if source_bits > 24 {
+                    s >> (source_bits - 24)
+                } else {
+                    s << (24 - source_bits)
+                };
                 let bytes = v.to_le_bytes();
                 out.extend_from_slice(&bytes[0..3]);
             }
         }
         SampleFormat::I24In32 => {
-            let shift = 32u16.saturating_sub(source_bits);
             for &s in samples {
-                let v = s << shift;
+                let v = if source_bits > 24 {
+                    (s >> (source_bits - 24)) << 8
+                } else {
+                    s << (32 - source_bits)
+                };
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
         SampleFormat::I32 => {
-            let shift = 32u16.saturating_sub(source_bits);
             for &s in samples {
-                let v = s << shift;
+                let v = if source_bits > 32 {
+                    s >> (source_bits - 32)
+                } else {
+                    s << (32 - source_bits)
+                };
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -689,5 +727,280 @@ pub fn remix_channels_f64(input: &[f64], in_ch: usize, out_ch: usize, out: &mut 
                 out.push(frame.get(c).copied().unwrap_or(0.0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::types::{CodecKind, DitherMode, PcmToDsdRate, UpsamplingMode};
+    use std::f64::consts::PI;
+
+    fn make_pcm_fmt(sample_rate: u32, bit_depth: u16, channels: u16) -> AudioFormat {
+        AudioFormat {
+            codec: CodecKind::Flac,
+            sample_rate,
+            bit_depth,
+            channels,
+            total_frames: Some(sample_rate as u64),
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        }
+    }
+
+    #[test]
+    fn bypass_guard_disables_bypass_on_truncation_or_float_and_keeps_bit_exact_cases() {
+        let mut cfg = AudioConfig::default();
+        cfg.dsp.hard_bypass = true;
+        cfg.dsp.dither = DitherMode::Tpdf;
+        let req = TrackRequest::from_path("test.flac");
+
+        // 24-bit source -> 16-bit wire MUST disable bypass and produce clean dithered sine.
+        let fmt24 = make_pcm_fmt(48_000, 24, 2);
+        let wire16 = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            valid_bits_per_sample: 16,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        assert!(!bypass::should_bypass_dsp(
+            &cfg,
+            OutputMode::WasapiExclusive,
+            48_000,
+            48_000,
+            2,
+            24,
+            wire16,
+            false
+        ));
+        let mut dsp24_to_16 =
+            DspPipeline::new(&fmt24, &req, &cfg, 48_000, wire16, OutputMode::WasapiExclusive)
+                .expect("dsp");
+        assert!(!dsp24_to_16.is_bypass_active());
+
+        let frames = 2048usize;
+        let mut pcm_f64 = Vec::with_capacity(frames * 2);
+        let mut pcm_i32 = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = 0.75 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin();
+            pcm_f64.push(s);
+            pcm_f64.push(s);
+            let q = (s * 8_388_607.0).round() as i32;
+            pcm_i32.push(q);
+            pcm_i32.push(q);
+        }
+        let mut wire_bytes = Vec::new();
+        let mut fft = Vec::new();
+        dsp24_to_16
+            .process(&pcm_f64, &pcm_i32, &mut wire_bytes, &mut fft)
+            .expect("process");
+        let max_err = wire_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(pcm_f64.iter())
+            .map(|(b, &orig)| {
+                let sample = i16::from_le_bytes([b[0], b[1]]) as f64 / 32_768.0;
+                (sample - orig).abs()
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err < 1e-3,
+            "24->16 dithered sine clipped or distorted: max_err={max_err}"
+        );
+
+        // 32-bit -> 24-bit packed and 24-bit -> f32 MUST disable bypass.
+        let wire24p = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 24,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let wire_f32 = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 32,
+            is_float: true,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        assert!(!bypass::should_bypass_dsp(
+            &cfg,
+            OutputMode::WasapiExclusive,
+            48_000,
+            48_000,
+            2,
+            32,
+            wire24p,
+            false
+        ));
+        assert!(!bypass::should_bypass_dsp(
+            &cfg,
+            OutputMode::WasapiExclusive,
+            48_000,
+            48_000,
+            2,
+            24,
+            wire_f32,
+            false
+        ));
+
+        // Defensive pack_bit_exact right-shift checks (24->16 and 32->24 packed).
+        let mut packed = Vec::new();
+        let s24 = 0x40_00_00_i32; // +0.5 full scale in 24-bit
+        pack_bit_exact(&[s24], 24, SampleFormat::I16, &mut packed);
+        let out16 = i16::from_le_bytes([packed[0], packed[1]]);
+        assert_eq!(out16, 0x4000);
+
+        packed.clear();
+        let s32 = 0x40_00_00_00_i32; // +0.5 full scale in 32-bit
+        pack_bit_exact(&[s32], 32, SampleFormat::I24Packed, &mut packed);
+        let out24 = i32::from_le_bytes([packed[0], packed[1], packed[2], 0]);
+        assert_eq!(out24, 0x40_00_00);
+
+        // Bit-exact cases remain bypassed.
+        let wire24_in_32 = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let wire32 = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 32,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        assert!(bypass::should_bypass_dsp(
+            &cfg,
+            OutputMode::WasapiExclusive,
+            48_000,
+            48_000,
+            2,
+            16,
+            wire16,
+            false
+        ));
+        assert!(bypass::should_bypass_dsp(
+            &cfg,
+            OutputMode::WasapiExclusive,
+            48_000,
+            48_000,
+            2,
+            16,
+            wire24_in_32,
+            false
+        ));
+        assert!(bypass::should_bypass_dsp(
+            &cfg,
+            OutputMode::WasapiExclusive,
+            48_000,
+            48_000,
+            2,
+            24,
+            wire24p,
+            false
+        ));
+        assert!(bypass::should_bypass_dsp(
+            &cfg,
+            OutputMode::WasapiExclusive,
+            48_000,
+            48_000,
+            2,
+            24,
+            wire24_in_32,
+            false
+        ));
+        assert!(bypass::should_bypass_dsp(
+            &cfg,
+            OutputMode::WasapiExclusive,
+            48_000,
+            48_000,
+            2,
+            24,
+            wire32,
+            false
+        ));
+
+        // Verify exact sample preservation on 24-bit -> I24Packed bypass.
+        let mut dsp_bp =
+            DspPipeline::new(&fmt24, &req, &cfg, 48_000, wire24p, OutputMode::WasapiExclusive)
+                .expect("dsp bp");
+        assert!(dsp_bp.is_bypass_active());
+        let src_samples = [0x12_34_56_i32, -0x23_45_67_i32];
+        let src_f64 = [0.0, 0.0];
+        dsp_bp
+            .process(&src_f64, &src_samples, &mut wire_bytes, &mut fft)
+            .expect("process bp");
+        let rec0 = (wire_bytes[0] as i32)
+            | ((wire_bytes[1] as i32) << 8)
+            | ((wire_bytes[2] as i8 as i32) << 16);
+        let rec1 = (wire_bytes[3] as i32)
+            | ((wire_bytes[4] as i32) << 8)
+            | ((wire_bytes[5] as i8 as i32) << 16);
+        assert_eq!([rec0, rec1], src_samples);
+    }
+
+    #[test]
+    fn fft_sample_rate_reflects_actual_tap_rate() {
+        let fmt44 = make_pcm_fmt(44_100, 24, 2);
+        let req = TrackRequest::from_path("test.flac");
+
+        // Bypass -> source sample rate.
+        let mut cfg = AudioConfig::default();
+        cfg.dsp.hard_bypass = true;
+        let wire44 = StreamFormatDescriptor {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let dsp_bp =
+            DspPipeline::new(&fmt44, &req, &cfg, 44_100, wire44, OutputMode::WasapiExclusive)
+                .unwrap();
+        assert_eq!(dsp_bp.fft_sample_rate(), 44_100);
+
+        // Resampler active -> wire sample rate.
+        cfg.dsp.hard_bypass = false;
+        cfg.dsp.upsampling = UpsamplingMode::Integer4x;
+        let wire176 = StreamFormatDescriptor {
+            sample_rate: 176_400,
+            ..wire44
+        };
+        let dsp_rs =
+            DspPipeline::new(&fmt44, &req, &cfg, 176_400, wire176, OutputMode::WasapiExclusive)
+                .unwrap();
+        assert_eq!(dsp_rs.fft_sample_rate(), 176_400);
+
+        // PCM -> DSD DoP active -> source sample rate (tapped before Sigma-Delta modulator).
+        cfg.dsp.upsampling = UpsamplingMode::Off;
+        cfg.dsp.pcm_to_dsd.rate = PcmToDsdRate::Dsd64;
+        let wire_dop = StreamFormatDescriptor {
+            sample_rate: 176_400,
+            is_dop: true,
+            ..wire44
+        };
+        let dsp_dop =
+            DspPipeline::new(&fmt44, &req, &cfg, 176_400, wire_dop, OutputMode::WasapiExclusive)
+                .unwrap();
+        assert_eq!(dsp_dop.fft_sample_rate(), 44_100);
     }
 }

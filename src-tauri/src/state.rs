@@ -487,6 +487,8 @@ pub struct AppState {
     pub restored_position_ms: AtomicU64,
     pub has_restored_session: AtomicBool,
     pub is_scanning: Arc<AtomicBool>,
+    pub rescan_pending: Arc<AtomicBool>,
+    pub rescan_force_pending: Arc<AtomicBool>,
     pub is_analyzing: Arc<AtomicBool>,
     pub cancel_analysis: Arc<AtomicBool>,
     pub config_path: PathBuf,

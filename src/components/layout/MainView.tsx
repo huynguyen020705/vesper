@@ -84,34 +84,52 @@ export function MainView() {
   }, [selectedAlbum]);
 
   useEffect(() => {
+    let cancelled = false;
     if (selectedAlbum) {
       void api
         .getAlbumTracks(selectedAlbum.album, selectedAlbum.albumArtist)
-        .then(setDetailTracks);
+        .then((res) => {
+          if (!cancelled) setDetailTracks(res);
+        });
       if (albumMeta?.canonicalAlbumKey) {
         void api
           .getAlbumEditions(albumMeta.canonicalAlbumKey)
-          .then(setEditions)
-          .catch(() => setEditions([]));
+          .then((res) => {
+            if (!cancelled) setEditions(res);
+          })
+          .catch(() => {
+            if (!cancelled) setEditions([]);
+          });
       } else {
         setEditions([]);
       }
     } else if (selectedFolder) {
-      void api.getTracksInFolder(selectedFolder).then(setDetailTracks);
+      void api.getTracksInFolder(selectedFolder).then((res) => {
+        if (!cancelled) setDetailTracks(res);
+      });
       setEditions([]);
     } else if (selectedPlaylistId !== null) {
-      void api.getPlaylistTracks(selectedPlaylistId).then(setDetailTracks);
+      void api.getPlaylistTracks(selectedPlaylistId).then((res) => {
+        if (!cancelled) setDetailTracks(res);
+      });
       setEditions([]);
     } else if (selectedSmartPlaylistId !== null) {
       void api
         .getSmartPlaylistTracks(selectedSmartPlaylistId)
-        .then(setDetailTracks)
-        .catch(() => setDetailTracks([]));
+        .then((res) => {
+          if (!cancelled) setDetailTracks(res);
+        })
+        .catch(() => {
+          if (!cancelled) setDetailTracks([]);
+        });
       setEditions([]);
     } else {
       setDetailTracks([]);
       setEditions([]);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [
     selectedAlbum,
     selectedFolder,
@@ -122,14 +140,22 @@ export function MainView() {
   ]);
 
   useEffect(() => {
+    let cancelled = false;
     if (!hasActiveFocus(focus)) {
       setFocusedTracks(null);
       return;
     }
     void api
       .queryFocusTracks(focus)
-      .then(setFocusedTracks)
-      .catch(() => setFocusedTracks(null));
+      .then((res) => {
+        if (!cancelled) setFocusedTracks(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFocusedTracks(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [focus, libraryVersion]);
 
   const filteredAlbums = useMemo(() => {

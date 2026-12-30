@@ -94,5 +94,7 @@ pub fn fetch_and_save_lrc(
         synced,
         lrc_content,
         saved_path,
+        payload: None,
+        warning: None,
     })
 }

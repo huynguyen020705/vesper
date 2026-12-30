@@ -229,9 +229,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.18_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.18_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.18_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.19_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.19_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.19_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v4 with a `.bak-v<N>` backup saved alongside the database.
@@ -261,6 +261,11 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.19 — CRFF Sigma-Delta, Bypass & Memory Play Hardening, Async Preload & Sync Fixes
+- **Audio & DSP Accuracy (P0):** Guarded `should_bypass_dsp()` to route floating-point wires and bit-depth truncations (e.g. 24→16, 32→24) through `TpdfDither` while keeping user effects disabled under `hard_bypass`, and added defensive right-shifts in `pack_bit_exact()`; replaced the PCM→DSD modulator loop with a true **Silva-Steensgaard unity-STF CRFF** (Order 5/7, Legendre in-band zeros + Butterworth OBG bisection) achieving **114.7–132.5 dB** (DSD64) and **148.1–167.5 dB** (DSD128) in-band SNR at `-6 dBFS`; fixed Memory Play scaling for sub-16-bit PCM (8-bit WAV) and added `CompactSamples::PcmF32` (with automatic promotion for float WAVs) to preserve inter-sample peaks above `0 dBFS`.
+- **Gapless, Preload & Library Safety (P0/P1):** Fixed separator-bounded & wildcard-escaped deletion in `remove_watched_folder()`; recovered audible tracks & preserved stashed decoders when non-live `UpdateConfig` or `Reconfigure` hits an unreached `PendingGaplessBoundary`; moved `PreloadNext` onto a cancellable background `vesper-preload` worker sharing the remaining `memory_play.max_budget_mb` budget; added `rescan_pending` coalescing and error-safe scan reset; extended incremental `mtime` skipping to `.cue` sheets and SACD `.iso` images.
+- **Telemetry, Lyrics & UI Sync (P1):** Added true `fft_sample_rate` tracking (fixing compressed FFT displays under PCM→DSD / Native DSD); displayed DSD `48k` family labels (`DSD64 (48k)`) and accurate decoder names (`WavPack`, `SACD ISO`, `Symphonia`) in Signal Path; refreshed Signal Path live on Exclusive volume changes without interrupting playback; accepted AutoEQ `LS`/`HS` lines omitting `Q` (default `0.707`); guarded `fetch_and_save_lyrics` for external tracks (`id < 0`) and prevented overwriting shared `.cue`/`.iso` `.lrc` sidecars; switched `install_update` to clean `exit_app()`; added async cancellation guards in `MainView.tsx`.
 
 ### v0.4.18 — Gapless/DSP Hardening, Live Updates, Virtualized Library & Lyrics Offset
 - **Audio Engine & Real-Time DSP:** Added zero-glitch live DSP updates (`DspPipeline::apply_live_config` for EQ, headroom, crossfeed, and convolution gain without stopping the audio stream) and split DSP slider persistence (`onValueChange` live / `onValueCommit` save); added `SeekMs` coalescing and lowered WASAPI `wait_for_event` timeout to `50 ms`; compensated `PartitionedConvolver`'s `2048`-frame startup latency in `process_interleaved()` and `flush()`; synchronized `PendingGaplessBoundary` with `PlayQueue` (`AudioEngineEvent::GaplessCommitted` + `committed_next_indices`) so ultra-short tracks (`< 600 ms`) and queue mutations stay aligned with audible output.

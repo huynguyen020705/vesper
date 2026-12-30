@@ -43,6 +43,7 @@ pub(super) enum EngineCommand {
     Stop,
     SeekMs(u64),
     UpdateConfig(Box<AudioConfig>),
+    RefreshSignalPath,
     Shutdown,
 }
 
@@ -70,6 +71,7 @@ pub(super) struct SharedTelemetry {
     pub(super) current_format: Mutex<Option<AudioFormat>>,
     pub(super) signal_path: Mutex<Option<SignalPath>>,
     pub(super) active_sample_rate: AtomicU32,
+    pub(super) fft_sample_rate: AtomicU32,
     /// Seek offset in milliseconds (independent of upsampling ratio!).
     pub(super) position_offset_ms: AtomicU64,
     /// Wire frame index at which the currently audible track began (for ringbuf-aligned gapless transitions).
@@ -102,6 +104,7 @@ impl SharedTelemetry {
             current_format: Mutex::new(None),
             signal_path: Mutex::new(None),
             active_sample_rate: AtomicU32::new(44_100),
+            fft_sample_rate: AtomicU32::new(44_100),
             position_offset_ms: AtomicU64::new(0),
             track_start_wire_frame: AtomicU64::new(0),
             playback_generation: AtomicU64::new(0),
@@ -269,6 +272,11 @@ impl AudioEngine {
         self.telemetry.config.lock().exclusive_volume_linear = clamped;
     }
 
+    /// Rebuilds and emits `SignalPathUpdated` on the active session without interrupting playback.
+    pub fn refresh_signal_path(&self) {
+        let _ = self.cmd_tx.send(EngineCommand::RefreshSignalPath);
+    }
+
     /// Returns the current lock-free peak dBFS and clipping sample count.
     pub fn clip_telemetry(&self) -> ClipTelemetry {
         ClipTelemetry {
@@ -327,6 +335,11 @@ impl AudioEngine {
     /// Lock-free read of the currently active output sample rate in Hz.
     pub fn active_sample_rate(&self) -> u32 {
         self.telemetry.active_sample_rate.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free read of the actual sample rate feeding the mono FFT tap ring buffer.
+    pub fn fft_sample_rate(&self) -> u32 {
+        self.telemetry.fft_sample_rate.load(Ordering::Relaxed)
     }
 
     /// Current playback state.

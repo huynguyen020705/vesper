@@ -339,6 +339,9 @@ pub(super) fn open_session(
     telemetry
         .active_sample_rate
         .store(wire.sample_rate, Ordering::Relaxed);
+    telemetry
+        .fft_sample_rate
+        .store(dsp.fft_sample_rate(), Ordering::Relaxed);
     telemetry.device_lost.store(false, Ordering::Release);
 
     *telemetry.current_format.lock() = Some(source_fmt.clone());

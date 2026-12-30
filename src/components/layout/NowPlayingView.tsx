@@ -631,7 +631,7 @@ export function NowPlayingView() {
                     DR{trackInLib?.drScore ?? currentTrack.drScore}
                   </Badge>
                 )}
-                {!hasLyrics && currentTrack.id > 0 && (
+                {!hasLyrics && (
                   <button
                     type="button"
                     onClick={() => {
@@ -641,14 +641,21 @@ export function NowPlayingView() {
                         .then((res) => {
                           const targetId = currentTrack.id;
                           const targetPath = currentTrack.path;
-                          void api.getLyrics(targetId, targetPath).then((reloaded) => {
-                            setLyricsState({ trackId: targetId, payload: reloaded });
-                          });
-                          toast.success(
-                            res.savedPath
-                              ? `Saved local lyrics (.lrc)`
-                              : "Loaded lyrics",
-                          );
+                          if (res.savedPath) {
+                            void api.getLyrics(targetId, targetPath).then((reloaded) => {
+                              setLyricsState({ trackId: targetId, payload: reloaded });
+                            });
+                            toast.success("Saved local lyrics (.lrc)");
+                          } else if (res.payload) {
+                            setLyricsState({ trackId: targetId, payload: res.payload });
+                            if (res.warning) {
+                              toast.info(res.warning);
+                            } else {
+                              toast.success("Loaded lyrics");
+                            }
+                          } else {
+                            toast.success("Loaded lyrics");
+                          }
                         })
                         .catch((e) => toast.error(String(e)));
                     }}

@@ -808,6 +808,8 @@ pub fn exit_app(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.save_config();
     state.app_exiting.store(true, Ordering::Relaxed);
+    state.engine.stop();
+    let _ = state.watcher.lock().take();
     state.fft_wake.notify_all();
     state.island_controller.shutdown();
     if let Some(island) = app.get_webview_window(ISLAND_WINDOW_LABEL) {

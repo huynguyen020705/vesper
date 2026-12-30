@@ -1,6 +1,6 @@
 # Vesper — Project Context
 
-> AI-optimized architectural reference for **Vesper `v0.4.18`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
+> AI-optimized architectural reference for **Vesper `v0.4.19`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
 
 ---
 
@@ -45,7 +45,7 @@ d:\Vesper\
 ├── .github/workflows/ci.yml              # Windows CI: npm build, clippy, cargo test, release ignored resampler suite
 ├── components.json                       # shadcn/ui (new-york, zinc base, CSS vars, @/ aliases)
 ├── index.html                            # SPA HTML shell mounting #root
-├── package.json                          # Frontend deps & scripts (v0.4.18)
+├── package.json                          # Frontend deps & scripts (v0.4.19)
 ├── tsconfig.json                         # TS strict config (noUnusedLocals, noUnusedParameters, @/* -> ./src/*)
 ├── vite.config.ts                        # Vite 7 + React + Tailwind v4, port 1420, optional TAURI_DEV_HOST
 ├── docs/
@@ -111,7 +111,7 @@ d:\Vesper\
 │       └── ui/                           # 10 shadcn/ui primitives (badge, button, context-menu, scroll-area, select, separator, slider, switch, tabs, tooltip)
 └── src-tauri/
     ├── build.rs                          # `tauri_build::build()`
-    ├── Cargo.toml                        # Rust manifest (v0.4.18, edition 2024, MSRV 1.89)
+    ├── Cargo.toml                        # Rust manifest (v0.4.19, edition 2024, MSRV 1.89)
     ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 15 file associations, icons
     ├── capabilities/
     │   ├── default.json                  # Tauri v2 ACL capabilities (`main`)
@@ -126,7 +126,7 @@ d:\Vesper\
     │   │   ├── mod.rs                    # Public audio module exports
     │   │   ├── types.rs                  # `AudioError`, `AudioConfig`, `DspConfig`, `TrackRequest`, `AudioEngineEvent`
     │   │   ├── signal_path.rs            # `SignalPath::build_with_memory()`, `SignalQuality`, `SignalNode`
-    │   │   ├── memory_play.rs            # `CompactSamples` (`i16`/`i32`/`u8`), `MemoryTrackDecoder`, `try_preload_track`
+    │   │   ├── memory_play.rs            # `CompactSamples` (`i16`/`i32`/`f32`/`u8`), `MemoryTrackDecoder`, `try_preload_track_cancellable`
     │   │   ├── engine/
     │   │   │   ├── mod.rs                # `AudioEngine` API, `EngineCommand`, `SharedTelemetry`, `ActiveSession`
     │   │   │   ├── orchestrator.rs       # `run_decoder_orchestrator`, gapless handoff, `push_all_blocking` backoff
@@ -152,7 +152,7 @@ d:\Vesper\
     │   │   │   ├── crossfeed.rs          # `Bs2bCrossfeed` (exact complementary first-order BS2B)
     │   │   │   ├── dither.rs             # `TpdfDither`
     │   │   │   ├── replaygain.rs         # `compute_replaygain_linear()` w/ peak safety
-    │   │   │   └── dsd_modulator.rs      # `SigmaDeltaModulator` (Order 5/7 CRFB PCM → DSD64/128/256)
+    │   │   │   └── dsd_modulator.rs      # `SigmaDeltaModulator` (Order 5/7 unity-STF CRFF PCM → DSD64/128/256)
     │   │   ├── output/
     │   │   │   ├── mod.rs                # `AudioDeviceInfo`, `AudioDeviceBackend`, `NegotiatedFormat`, `StreamExitReason`
     │   │   │   ├── wasapi_out.rs         # WASAPI Exclusive/Shared, 768 kHz probe, `MmcssGuard`, `RtControl`
@@ -245,7 +245,8 @@ Tauri Commands (src-tauri/src/commands/*)
 | `vesper-fft-stream` | `src-tauri/src/lib.rs` | Parks on `AppState::fft_wake` (`Condvar`) when idle or unsubscribed; drains FFT ringbuf (~45 fps) and fans out `Vec<u8>` to subscribed windows (`main` / `taskbar-island`) |
 | `vesper-island-watcher` | `platform/taskbar_island.rs` | Parks completely while hidden; wakes every `250 ms` when visible to enforce `HWND_TOPMOST` above `Shell_TrayWnd` and auto-hide on fullscreen or auto-hidden taskbar |
 | `vesper-fs-watcher` | `library/watcher.rs` | `notify 9.0` recursive folder watch debounced at `1200 ms` (`300 ms` poll timeout) |
-| `vesper-scanner` | `commands/library.rs` | Background incremental scan emitting `library://scan-progress` (throttled every 20 files) & `library://updated` |
+| `vesper-preload` | `audio/engine/orchestrator.rs` | Non-blocking cancellable background `PreloadNext` worker sharing remaining `memory_play.max_budget_mb` budget |
+| `vesper-scanner` | `commands/library.rs` | Background incremental scan (drains `rescan_pending` follow-ups, resets spinner on error) emitting `library://scan-progress` & `library://updated` |
 | `vesper-r128-dr` / `vesper-r128-w0..3` | `library/analysis_worker.rs` | Bounded parallel (`2–4` workers) cancellable EBU R128 + TT DR scanner updating SQLite & emitting `library://analysis-progress` |
 | `vesper-smtc` | `platform/smtc.rs` | Async WinRT MTA worker coalescing SMTC `SetTrack`/`StorageFile` thumbnail reads so Play/Next/Prev never block |
 
@@ -260,7 +261,7 @@ Tauri Commands (src-tauri/src/commands/*)
 - **View Scroll Memory (`src/lib/scrollMemory.ts`):** In-memory map preserving vertical scroll offsets across Album/Artist drill-down and back navigation.
 - **FFT Pub/Sub Hub (`src/lib/fftHub.ts`):** Single shared backend FFT `Channel<Vec<u8>>` with ref-counted listeners, `200 ms` debounced unsubscribe (avoids teardown race when switching `PlayerBar` ↔ `NowPlayingView`), and monotonic `generation` matched by backend `VersionedSlot`.
 - **Cover Art Cache:** Content-addressed FNV-1a 64-bit hashes stored under `<app_cache_dir>/covers/<hash>.<ext>`. Startup runs `LibraryDb::migrate_external_covers_to_cache(&covers_dir)` so all artwork complies with `assetProtocol.scope`.
-- **Memory Play Cache (`audio/memory_play.rs`):** Pre-decodes active track (and gapless next track when enabled) into a single compact immutable buffer (`CompactSamples`: `Arc<[i16]>` 2 B/sample, `Arc<[i32]>` 4 B/sample, or `Arc<[u8]>` 1 B/sample) when estimated size ≤ configured budget (`512` / `1024` / `2048 MB`). Falls back to streaming buffer with a `Notice` toast if over budget.
+- **Memory Play Cache (`audio/memory_play.rs`):** Pre-decodes active track (and gapless next track on a cancellable background `vesper-preload` thread sharing `max_budget_mb`) into a single compact immutable buffer (`CompactSamples`: `Arc<[i16]>` 2 B/sample for ≤16-bit lossless PCM using `inv_scale_i32`, `Arc<[i32]>` 4 B/sample for 24/32-bit lossless PCM/DoP, `Arc<[f32]>` 4 B/sample for lossy codecs & float PCM with ISP > 0 dBFS, or `Arc<[u8]>` 1 B/sample for Native DSD) when estimated size ≤ remaining budget (`512` / `1024` / `2048 MB`). Falls back to streaming buffer when over budget.
 
 ### Security, CSP & Opt-in External Integrations
 
@@ -276,11 +277,11 @@ Tauri Commands (src-tauri/src/commands/*)
 ## 4. Core Modules & Key Abstractions
 
 ### 4.1 Audio Engine & Session Orchestration
-- `src-tauri/src/audio/engine/mod.rs`: `AudioEngine` (public facade: `play_track`, `play_track_at`, `preload_next`, `pause`, `resume`, `stop`, `seek`, `update_config`, `set_exclusive_volume_live`, `wait_while_not_playing`, `clip_telemetry`, `reset_clip_counter`, `list_devices`, `open_asio_panel`, `get_signal_path`, `subscribe_events`, `take_fft_consumer`), `SharedTelemetry` (lock-free `state_atomic`, `state_cvar`, `track_start_wire_frame`, `playback_generation`/`active_generation` race guards, `RtControl`, `DspLiveHandles`).
-- `src-tauri/src/audio/engine/session.rs`: `open_session()` — opens decoder (seeks to `start_ms` before pre-fill when resuming a restored session or reopening for `dsd_mode`/`dsd_pcm` change), skips `try_preload_track` when already `is_memory_cached()`, negotiates ASIO (w/ fallback to WASAPI Shared if no driver detected) or WASAPI (including Exclusive DoP v1.1 probe for PCM→DSD with safe PCM fallback warning), constructs `DspPipeline`, builds `SignalPath`, allocates `HeapRb<u8>` (min `600 ms`), pre-fills `150 ms` before spawning RT render thread, and records `pushed_wire_frames`.
-- `src-tauri/src/audio/engine/orchestrator.rs`: `run_decoder_orchestrator()` — drains `DeviceNotification`, processes `EngineCommand` (coalesces consecutive `SeekMs`; zero-glitch in-place `apply_live_config` for EQ/Headroom/RG/BS2B/IR gain when topology & bypass are unchanged; live-reopens decoder when `dsd_mode` or `dsd_pcm` changes; recovers audible previous track via `resolve_seek_boundary` when seeking inside unreached `PendingGaplessBoundary`), feeds DSP → ringbuf with bounded `1→2→4 ms` backoff (`push_all_blocking` returning pushed bytes), preserves `ram_cached_bytes` across `PreloadNext` & format-change reopens, skips `dsp.flush()` on `same_format` gapless swaps (updating `DspPipeline::update_replay_gain` in place & emitting `GaplessCommitted` so short tracks immediately preload the track after), and defers `TrackFinished`/`TrackStarted`/`SignalPathUpdated` via `PendingGaplessBoundary` (flushing convolver/resampler/modulator tails & draining hardware buffer on format change/EOF).
-- `src-tauri/src/audio/memory_play.rs`: `CompactSamples`, `MemoryTrackDecoder`, `MemoryPreloadResult`, `try_preload_track()`, `estimate_decoded_bytes()`, `bytes_per_sample()`. Converts to normalized `f64` per `1024`-frame chunk (`MEMORY_CHUNK_FRAMES`) inside `decode_next` while keeping bit-exact integer/DSD samples.
-- `src-tauri/src/audio/signal_path.rs`: `SignalPath::build_with_memory()`, `SignalQuality` (`BitPerfect`, `Enhanced`, `Shared`), `NodeStatus`, `SignalNode`. Transparently annotates `classification_detail` (`"DAC Hardware Vol"` or `"64-bit Volume"`) and `ram_cached`.
+- `src-tauri/src/audio/engine/mod.rs`: `AudioEngine` (public facade: `play_track`, `play_track_at`, `preload_next`, `pause`, `resume`, `stop`, `seek`, `update_config`, `set_exclusive_volume_live`, `refresh_signal_path`, `fft_sample_rate`, `wait_while_not_playing`, `clip_telemetry`, `reset_clip_counter`, `list_devices`, `open_asio_panel`, `get_signal_path`, `subscribe_events`, `take_fft_consumer`), `SharedTelemetry` (lock-free `state_atomic`, `state_cvar`, `fft_sample_rate`, `track_start_wire_frame`, `playback_generation`/`active_generation` race guards, `RtControl`, `DspLiveHandles`).
+- `src-tauri/src/audio/engine/session.rs`: `open_session()` — opens decoder (seeks to `start_ms` before pre-fill when resuming a restored session or reopening for `dsd_mode`/`dsd_pcm` change), skips `try_preload_track` when already `is_memory_cached()`, negotiates ASIO (w/ fallback to WASAPI Shared if no driver detected) or WASAPI (including Exclusive DoP v1.1 probe for PCM→DSD with safe PCM fallback warning), constructs `DspPipeline`, records `fft_sample_rate`, builds `SignalPath`, allocates `HeapRb<u8>` (min `600 ms`), pre-fills `150 ms` before spawning RT render thread, and records `pushed_wire_frames`.
+- `src-tauri/src/audio/engine/orchestrator.rs`: `run_decoder_orchestrator()` — drains `DeviceNotification` & generation-guarded `vesper-preload` results, processes `EngineCommand` (coalesces consecutive `SeekMs`; `RefreshSignalPath` updates exclusive volume Signal Path live without stream stop; zero-glitch in-place `apply_live_config` for EQ/Headroom/RG/BS2B/IR gain & live software volume when topology, `hard_bypass`, & bypass state are unchanged; live-reopens decoder when `dsd_mode` or `dsd_pcm` changes; recovers audible previous track & stashes next decoder via `plan_reconfigure_recovery` during unreached `PendingGaplessBoundary` on seek, non-live `UpdateConfig`, and `StreamExitReason::Reconfigure`), feeds DSP → ringbuf with bounded `1→2→4 ms` backoff (`push_all_blocking` returning pushed bytes), preserves `ram_cached_bytes` across `PreloadNext` & format-change reopens, skips `dsp.flush()` on `same_format` gapless swaps (updating `DspPipeline::update_replay_gain` in place & emitting `GaplessCommitted` so short tracks immediately preload the track after), and defers `TrackFinished`/`TrackStarted`/`SignalPathUpdated` via `PendingGaplessBoundary` (flushing convolver/resampler/modulator tails & draining hardware buffer on format change/EOF).
+- `src-tauri/src/audio/memory_play.rs`: `CompactSamples` (`PcmI16`/`PcmI32`/`PcmF32`/`DsdU8`), `MemoryTrackDecoder`, `MemoryPreloadResult`, `try_preload_track()`, `try_preload_track_cancellable()`, `uses_float_storage()`, `estimate_decoded_bytes()`, `bytes_per_sample()`. Converts to normalized `f64` per `1024`-frame chunk (`MEMORY_CHUNK_FRAMES`) inside `decode_next` using `inv_scale_i32` (preserving 8-bit PCM levels), promotes float WAVs with ISP > 0 dBFS to `PcmF32`, and keeps bit-exact integer/DSD samples.
+- `src-tauri/src/audio/signal_path.rs`: `SignalPath::build_with_memory()`, `SignalQuality` (`BitPerfect`, `Enhanced`, `Shared`), `NodeStatus`, `SignalNode`. Transparently annotates `classification_detail` (`"DAC Hardware Vol"` or `"64-bit Volume"`), `ram_cached`, DSD `48k` vs `44.1k` family labels (`DSD64 (48k)`), and codec-accurate decoder labels (`WavPack`, `SACD ISO`, `Symphonia`).
 
 ### 4.2 Decoders (`AudioSourceDecoder` trait in `src-tauri/src/audio/decoder/mod.rs`)
 - Factory: `open_decoder()`, `open_decoder_with_config(req, dsd_mode, dsd_pcm)`.
@@ -294,8 +295,8 @@ Tauri Commands (src-tauri/src/commands/*)
 - `cue.rs -> parse_cue_file()`, `parse_cue_str()`: Parses `.cue` virtual tracks into frame ranges.
 
 ### 4.3 DSP Pipeline (`src-tauri/src/audio/dsp/mod.rs -> DspPipeline`, `DspLiveHandles`)
-- `bypass.rs -> should_bypass_dsp()`: Forces bypass for DoP/Native DSD; otherwise bypasses only when output ≠ Shared, `source_channels == wire_channels`, source rate == target rate, software volume not attenuating, and either `hard_bypass == true` or every DSP stage is idle.
-- `src-tauri/src/audio/dsp/mod.rs` (`DspPipeline`): Execution order when active: `remix_channels_f64()` → `headroom_db` → `replaygain.rs` → `eq.rs -> ParametricEq` → `convolution.rs -> PartitionedConvolver` (delay-compensated `process_interleaved` skipping initial `PARTITION_SIZE` frames + `flush()` emitting exact `N_in + ir_len - 1` linear tail + live `set_gain_linear`) → `crossfeed.rs -> Bs2bCrossfeed` (live `update`) → `resampler.rs -> VesperResampler` → `dsd_modulator.rs -> SigmaDeltaModulator` → de-zippered 64-bit float volume + peak/clip telemetry → `dither.rs -> TpdfDither`. Supports zero-glitch in-place `apply_live_config()`.
+- `bypass.rs -> should_bypass_dsp()`: Forces bypass for DoP/Native DSD; otherwise bypasses only when output ≠ Shared, `!wire.is_float`, `source_bit_depth <= wire.valid_bits_per_sample`, `source_channels == wire.channels`, source rate == target rate, software volume not attenuating, and either `hard_bypass == true` or every DSP stage is idle.
+- `src-tauri/src/audio/dsp/mod.rs` (`DspPipeline`): Execution order when active: `remix_channels_f64()` → `headroom_db` → `replaygain.rs` → `eq.rs -> ParametricEq` → `convolution.rs -> PartitionedConvolver` (delay-compensated `process_interleaved` skipping initial `PARTITION_SIZE` frames + `flush()` emitting exact `N_in + ir_len - 1` linear tail + live `set_gain_linear`) → `crossfeed.rs -> Bs2bCrossfeed` (live `update`) → `resampler.rs -> VesperResampler` → `dsd_modulator.rs -> SigmaDeltaModulator` (Silva-Steensgaard unity-STF CRFF Order 5/7 with Legendre zeros + Butterworth OBG bisection) → de-zippered 64-bit float volume + peak/clip telemetry → `dither.rs -> TpdfDither`. Gates user effects off when `hard_bypass == true`, exposes `fft_sample_rate()`, adds defensive right-shifts in `pack_bit_exact()`, and supports zero-glitch in-place `apply_live_config()`.
 - `resampler.rs -> VesperResampler`:
   - `resolve_target_sample_rate(source_rate, mode, dac_rates)` clamps to DAC capabilities and returns optional warning toast text.
   - `LinearFftBackend`: `rubato::Fft<f64>` (`BlackmanHarris2` Steep / `Hann2` Gentle, `RESAMPLER_CHUNK_FRAMES = 1024`), explicit `output_delay()` trimming, exact-length zero-padded `flush()`.
@@ -313,8 +314,8 @@ Tauri Commands (src-tauri/src/commands/*)
   - `get_albums()` uses an internal `DisjointSet` (Union-Find) consolidating multi-artist albums (e.g., `Wren Evans` + `Wren Evans; itsnk` on album `NỔ`); `non_root_parent_dir()` steps above `CD 1`/`Disc 02` subfolders so multi-disc folders share one album key.
   - `get_album_tracks()` queries the indexed Unicode `album_norm` column (`WHERE album_norm = ?1`, `O(log N)`) and sorts by `(disc_number>0 else 1, track_number else u32::MAX, title)`.
   - `get_artists()` consolidates featured artists by primary `extract_artist_tokens` key and counts distinct `album_norm` & tracks; frontend `matchesArtistName()` mirrors the same delimiters when opening an artist.
-  - Supports Focus Filters (`query_tracks_focus`), Smart Playlists (JSON rules), Play History (`record_play_history`, `get_listening_stats`), Multi-version Editions (`get_album_editions`), `get_tracks_by_ids()` (500-ID chunked batch fetch preserving order & duplicates), `get_tracks_by_path()`, separator-bounded & wildcard-escaped `get_tracks_in_folder()`, single-column `get_folder_tree()`, unified `album_norm`/Union-Find `update_album_analysis()`, `prune_orphan_covers()` (60s age guard protecting previews), `get_standalone_modified_map()`, and batch `update_track_album_fields()` (recording updated `modified_secs` to prevent `LibraryWatcher` rescan loops).
-- `library/scanner.rs`: `scan_folders()`, `scan_folders_with_options()`, `inspect_audio_file()`, `is_indexable_audio_path()`, `parse_disc_folder_name()`, `infer_disc_number_from_path()`, `canonical_album_key()`, `compute_edition_label()`, `find_folder_cover()`, `cache_cover_file()`. Skips unchanged standalone files whose `modified_secs` matches SQLite (unless `force_rescan`), caches folder cover lookups per directory and `inspect_audio_file` per `.cue` audio file via `HashMap`, prunes orphan covers after scanning, normalizes `disc_number == 0` to `None`, and infers missing disc numbers from `CD`/`Disc`/`Disk` parent folders.
+  - Supports Focus Filters (`query_tracks_focus`), Smart Playlists (JSON rules), Play History (`record_play_history`, `get_listening_stats`), Multi-version Editions (`get_album_editions`), `get_tracks_by_ids()` (500-ID chunked batch fetch preserving order & duplicates), `get_tracks_by_path()`, separator-bounded & wildcard-escaped `get_tracks_in_folder()` & `remove_watched_folder()`, single-column `get_folder_tree()`, unified `album_norm`/Union-Find `update_album_analysis()`, `prune_orphan_covers()` (60s age guard protecting previews), `get_standalone_modified_map()` / `get_cue_modified_map()` / `get_iso_modified_map()` / `delete_cue_tracks_for_path()`, and batch `update_track_album_fields()` (recording updated `modified_secs` to prevent `LibraryWatcher` rescan loops).
+- `library/scanner.rs`: `scan_folders()`, `scan_folders_with_options()`, `inspect_audio_file()`, `is_indexable_audio_path()`, `parse_disc_folder_name()`, `infer_disc_number_from_path()`, `canonical_album_key()`, `compute_edition_label()`, `find_folder_cover()`, `cache_cover_file()`. Skips unchanged standalone files, `.cue` sheets (keyed by `max(cue_mtime, audio_mtime)`), and SACD `.iso` images whose `modified_secs` matches SQLite (unless `force_rescan`), caches folder cover lookups per directory and `inspect_audio_file` per `.cue` audio file via `HashMap`, prunes orphan covers after scanning, normalizes `disc_number == 0` to `None`, and infers missing disc numbers from `CD`/`Disc`/`Disk` parent folders.
 - `library/analysis_worker.rs`: `compute_loudness_and_dr_pcm()`, `analyze_track_loudness_and_dr()` (EBU R128 integrated LUFS, `-18 - LUFS` ReplayGain 2.0, precision True Peak dBTP, TT DR 3-second top-20% RMS vs 2nd-highest peak), `spawn_analysis_worker()`.
 - `library/lyrics.rs`: `load_lyrics_for_track()` (checks sibling `<stem>.lrc`, falls back to embedded `ItemKey::Lyrics`), `parse_lrc()` / `parse_lrc_with_offset()` (supports `[offset:+/-ms]`, multi-timestamps, Enhanced LRC `<mm:ss.xx>word`), and atomic `save_lrc_offset()`.
 - `library/tag_editor.rs`: `read_embedded_lyrics()`, `prepare_cover_asset()`, `write_track_tags()`, and `write_album_track_tags()` write metadata + front cover via content-sniffed `lofty 0.26` and cache covers in `covers_dir`. Refuses virtual `.cue` / `.iso` tracks.
