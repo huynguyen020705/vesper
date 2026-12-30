@@ -241,6 +241,17 @@ pub fn get_lyrics(
 }
 
 #[tauri::command]
+pub fn set_lyrics_offset(
+    state: State<'_, AppState>,
+    track_id: i64,
+    path: Option<String>,
+    offset_ms: i64,
+) -> Result<Option<LyricsPayload>, String> {
+    let resolved = state.resolve_track_path(track_id, path.as_deref())?;
+    crate::library::lyrics::save_lrc_offset(&resolved, offset_ms).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn get_embedded_lyrics(
     state: State<'_, AppState>,
     track_id: i64,
@@ -312,6 +323,7 @@ pub async fn edit_album_tags(
                         .unwrap_or(&track.album_artist);
                     let canonical =
                         crate::library::scanner::canonical_album_key(next_aa, next_album);
+                    let mtime = crate::library::tag_editor::file_modified_secs(Path::new(&track.path));
                     if db
                         .update_track_album_fields(
                             id,
@@ -320,6 +332,7 @@ pub async fn edit_album_tags(
                             &payload,
                             cover_change,
                             &canonical,
+                            mtime,
                         )
                         .is_ok()
                     {
@@ -436,9 +449,10 @@ pub fn edit_track_tags(
     .map_err(|e| e.to_string())?;
     let canonical =
         crate::library::scanner::canonical_album_key(&payload.album_artist, &payload.album);
+    let mtime = crate::library::tag_editor::file_modified_secs(Path::new(&track.path));
     state
         .db
-        .update_track_metadata(track_id, &payload, cover_change, &canonical)
+        .update_track_metadata(track_id, &payload, cover_change, &canonical, mtime)
         .map_err(|e| e.to_string())?;
     let updated = state
         .db

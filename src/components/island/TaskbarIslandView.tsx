@@ -307,14 +307,22 @@ export function TaskbarIslandView() {
         .catch(() => undefined),
     ]);
 
+    let cancelled = false;
     const unlisteners: Array<() => void> = [];
+    const register = (unsub: () => void) => {
+      if (cancelled) {
+        unsub();
+      } else {
+        unlisteners.push(unsub);
+      }
+    };
     const bind = async () => {
-      unlisteners.push(
+      register(
         await listen<PlaybackState>("player://state-changed", (e) => {
           setPlaybackState(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<TrackRecord>("player://track-changed", (e) => {
           setCurrentTrack(e.payload);
           setPositionMs(0);
@@ -322,23 +330,29 @@ export function TaskbarIslandView() {
           setDraggingSeekMs(null);
         }),
       );
-      unlisteners.push(
+      register(
+        await listen<TrackRecord>("player://track-metadata-updated", (e) => {
+          setCurrentTrack(e.payload);
+          setDurationMs(e.payload.durationMs);
+        }),
+      );
+      register(
         await listen<QueueSnapshot>("player://queue-updated", (e) => {
           setShuffle(e.payload.shuffle);
           setAutoDjEnabled(e.payload.autoDjEnabled);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<number>("player://progress", (e) => {
           setPositionMs(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<SignalPath>("audio://signal-path", (e) => {
           setSignalPath(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<TaskbarIslandConfig>("ui://taskbar-island-config", (e) => {
           setConfig(e.payload);
           if (!e.payload.hoverExpandEnabled) {
@@ -346,12 +360,12 @@ export function TaskbarIslandView() {
           }
         }),
       );
-      unlisteners.push(
+      register(
         await listen<boolean>("ui://island-hover", (e) => {
           setExpanded(e.payload);
         }),
       );
-      unlisteners.push(
+      register(
         await listen<boolean>("ui://island-visibility", (e) => {
           setIslandVisible(e.payload);
           if (!e.payload) {
@@ -363,6 +377,7 @@ export function TaskbarIslandView() {
 
     void bind();
     return () => {
+      cancelled = true;
       for (const unsub of unlisteners) unsub();
       if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
     };

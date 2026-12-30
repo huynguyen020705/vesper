@@ -43,18 +43,18 @@ interface AudioConfigState {
   setMemoryPlay: (memoryPlay: MemoryPlayConfig) => Promise<void>;
   setVolumeMode: (mode: VolumeMode) => Promise<void>;
   setExclusiveVolume: (linear: number, persist?: boolean) => Promise<void>;
-  setHeadroomDb: (headroomDb: number) => Promise<void>;
+  setHeadroomDb: (headroomDb: number, persist?: boolean) => Promise<void>;
   resetClipCounter: () => Promise<void>;
   setClipTelemetry: (telemetry: ClipTelemetry) => void;
   setDspBypass: (bypass: boolean) => Promise<void>;
-  updateEq: (eq: EqConfig) => Promise<void>;
+  updateEq: (eq: EqConfig, persist?: boolean) => Promise<void>;
   setReplayGainMode: (mode: ReplayGainMode) => Promise<void>;
   setDsdPcmConfig: (dsdPcm: DsdPcmConfig) => Promise<void>;
   setPcmToDsd: (pcmToDsd: PcmToDsdConfig) => Promise<void>;
   loadConvolutionIr: (path: string) => Promise<void>;
-  setConvolutionConfig: (enabled: boolean, gainDb: number) => Promise<void>;
+  setConvolutionConfig: (enabled: boolean, gainDb: number, persist?: boolean) => Promise<void>;
   clearConvolutionIr: () => Promise<void>;
-  setCrossfeedConfig: (crossfeed: CrossfeedConfig) => Promise<void>;
+  setCrossfeedConfig: (crossfeed: CrossfeedConfig, persist?: boolean) => Promise<void>;
   setSharedVolume: (linear: number, persist?: boolean) => Promise<void>;
   importAutoEq: (path: string) => Promise<void>;
   exportAutoEq: (path: string) => Promise<void>;
@@ -137,8 +137,18 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
     set({ config });
   },
 
-  setHeadroomDb: async (headroomDb) => {
-    const config = await api.setHeadroomDb(headroomDb);
+  setHeadroomDb: async (headroomDb, persist = true) => {
+    set((prev) =>
+      prev.config
+        ? {
+            config: {
+              ...prev.config,
+              dsp: { ...prev.config.dsp, headroom_db: headroomDb },
+            },
+          }
+        : prev,
+    );
+    const config = await api.setHeadroomDb(headroomDb, persist);
     set({ config });
   },
 
@@ -154,8 +164,13 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
     set({ config });
   },
 
-  updateEq: async (eq) => {
-    const config = await api.updateEq(eq);
+  updateEq: async (eq, persist = true) => {
+    set((prev) =>
+      prev.config
+        ? { config: { ...prev.config, dsp: { ...prev.config.dsp, eq } } }
+        : prev,
+    );
+    const config = await api.updateEq(eq, persist);
     set({ config });
   },
 
@@ -179,8 +194,21 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
     set({ config });
   },
 
-  setConvolutionConfig: async (enabled, gainDb) => {
-    const config = await api.setConvolutionConfig(enabled, gainDb);
+  setConvolutionConfig: async (enabled, gainDb, persist = true) => {
+    set((prev) =>
+      prev.config
+        ? {
+            config: {
+              ...prev.config,
+              dsp: {
+                ...prev.config.dsp,
+                convolution: { ...prev.config.dsp.convolution, enabled, gain_db: gainDb },
+              },
+            },
+          }
+        : prev,
+    );
+    const config = await api.setConvolutionConfig(enabled, gainDb, persist);
     set({ config });
   },
 
@@ -189,8 +217,13 @@ export const useAudioConfigStore = create<AudioConfigState>((set) => ({
     set({ config });
   },
 
-  setCrossfeedConfig: async (crossfeed) => {
-    const config = await api.setCrossfeedConfig(crossfeed);
+  setCrossfeedConfig: async (crossfeed, persist = true) => {
+    set((prev) =>
+      prev.config
+        ? { config: { ...prev.config, dsp: { ...prev.config.dsp, crossfeed } } }
+        : prev,
+    );
+    const config = await api.setCrossfeedConfig(crossfeed, persist);
     set({ config });
   },
 

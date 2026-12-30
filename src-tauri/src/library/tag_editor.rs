@@ -250,6 +250,16 @@ pub fn write_track_tags(
     Ok(cover_change)
 }
 
+/// Reads the file's current on-disk modification time in Unix seconds (`0` if unavailable).
+pub fn file_modified_secs(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn fnv1a_64(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in data {

@@ -742,6 +742,11 @@ export function NowPlayingView() {
                 trackId={currentTrack?.id ?? null}
                 variant={isFullscreen ? "fullscreen" : "immersive"}
                 preloadedLyrics={currentLyrics}
+                onLyricsUpdated={(next) => {
+                  if (currentTrack) {
+                    setLyricsState({ trackId: currentTrack.id, payload: next });
+                  }
+                }}
               />
             )}
 

@@ -93,6 +93,8 @@ pub struct PartitionedConvolver {
     gain_linear: f64,
     ir_len: usize,
     has_processed: bool,
+    /// Leading overlap-save latency zero frames to discard so output aligns at frame 0.
+    delay_to_skip: usize,
     num_partitions: usize,
     fft_fwd: Arc<dyn Fft<f64>>,
     fft_inv: Arc<dyn Fft<f64>>,
@@ -196,6 +198,7 @@ impl PartitionedConvolver {
             gain_linear,
             ir_len,
             has_processed: false,
+            delay_to_skip: PARTITION_SIZE,
             num_partitions,
             fft_fwd,
             fft_inv,
@@ -214,32 +217,73 @@ impl PartitionedConvolver {
         }
     }
 
+    /// Updates linear compensation gain live without reloading the IR or resetting delay state.
+    pub fn set_gain_linear(&mut self, gain_linear: f64) {
+        self.gain_linear = gain_linear;
+    }
+
     /// Processes interleaved stereo `f64` samples in place with zero heap allocation.
+    ///
+    /// Note: retains raw `PARTITION_SIZE` overlap-save latency; prefer [`Self::process_interleaved`]
+    /// for delay-compensated streaming aligned at frame 0.
     pub fn process_in_place(&mut self, interleaved: &mut [f64], channels: usize) {
         if !self.enabled || channels != 2 || interleaved.is_empty() {
             return;
         }
         self.has_processed = true;
         for frame in interleaved.as_chunks_mut::<2>().0 {
-            self.in_buf[0][PARTITION_SIZE + self.in_fill] = frame[0];
-            self.in_buf[1][PARTITION_SIZE + self.in_fill] = frame[1];
-            self.in_fill += 1;
+            let [l, r] = self.step_frame(frame[0], frame[1]);
+            frame[0] = l;
+            frame[1] = r;
+        }
+    }
 
-            if self.out_read_idx < self.out_fifo[0].len() {
-                frame[0] = self.out_fifo[0][self.out_read_idx] * self.gain_linear;
-                frame[1] = self.out_fifo[1][self.out_read_idx] * self.gain_linear;
-                self.out_read_idx += 1;
+    /// Processes interleaved stereo `f64` samples and appends delay-compensated frames to `out`.
+    ///
+    /// Drops the initial `PARTITION_SIZE` overlap-save latency frames so output matches linear
+    /// convolution starting cleanly at frame 0.
+    pub fn process_interleaved(&mut self, input: &[f64], out: &mut Vec<f64>, channels: usize) {
+        out.clear();
+        if !self.enabled || channels != 2 {
+            out.extend_from_slice(input);
+            return;
+        }
+        if input.is_empty() {
+            return;
+        }
+        self.has_processed = true;
+        out.reserve(input.len());
+        for frame in input.as_chunks::<2>().0 {
+            let [l, r] = self.step_frame(frame[0], frame[1]);
+            if self.delay_to_skip > 0 {
+                self.delay_to_skip -= 1;
             } else {
-                // Initial latency priming (first PARTITION_SIZE frames).
-                frame[0] = 0.0;
-                frame[1] = 0.0;
-            }
-
-            if self.in_fill == PARTITION_SIZE {
-                self.process_partition();
-                self.in_fill = 0;
+                out.push(l);
+                out.push(r);
             }
         }
+    }
+
+    #[inline]
+    fn step_frame(&mut self, in_l: f64, in_r: f64) -> [f64; 2] {
+        self.in_buf[0][PARTITION_SIZE + self.in_fill] = in_l;
+        self.in_buf[1][PARTITION_SIZE + self.in_fill] = in_r;
+        self.in_fill += 1;
+
+        let (out_l, out_r) = if self.out_read_idx < self.out_fifo[0].len() {
+            let l = self.out_fifo[0][self.out_read_idx] * self.gain_linear;
+            let r = self.out_fifo[1][self.out_read_idx] * self.gain_linear;
+            self.out_read_idx += 1;
+            (l, r)
+        } else {
+            (0.0, 0.0)
+        };
+
+        if self.in_fill == PARTITION_SIZE {
+            self.process_partition();
+            self.in_fill = 0;
+        }
+        [out_l, out_r]
     }
 
     fn process_partition(&mut self) {
@@ -293,15 +337,23 @@ impl PartitionedConvolver {
         self.out_read_idx = 0;
     }
 
-    /// Flushes the remaining overlap-save partition latency and IR decay tail, then resets.
+    /// Flushes the remaining overlap-save partition latency and IR decay tail (delay-compensated),
+    /// appending to `out`, then resets internal state.
     pub fn flush(&mut self, out: &mut Vec<f64>, channels: usize) {
         if !self.enabled || channels != 2 || !self.has_processed {
             return;
         }
         let tail_frames = PARTITION_SIZE + self.ir_len.saturating_sub(1);
-        let mut zeros = vec![0.0_f64; tail_frames * 2];
-        self.process_in_place(&mut zeros, 2);
-        out.extend_from_slice(&zeros);
+        out.reserve(tail_frames * 2);
+        for _ in 0..tail_frames {
+            let [l, r] = self.step_frame(0.0, 0.0);
+            if self.delay_to_skip > 0 {
+                self.delay_to_skip -= 1;
+            } else {
+                out.push(l);
+                out.push(r);
+            }
+        }
         self.reset();
     }
 
@@ -317,6 +369,7 @@ impl PartitionedConvolver {
         self.fdl_pos = 0;
         self.in_fill = 0;
         self.out_read_idx = 0;
+        self.delay_to_skip = PARTITION_SIZE;
         self.has_processed = false;
     }
 }
@@ -435,7 +488,7 @@ mod tests {
         }
         let gain = 0.75;
         let frames = 1024;
-        let mut input = make_test_stereo(frames);
+        let input = make_test_stereo(frames);
         let in_l: Vec<f64> = input.iter().step_by(2).copied().collect();
         let in_r: Vec<f64> = input.iter().skip(1).step_by(2).copied().collect();
 
@@ -449,16 +502,17 @@ mod tests {
         let ref_r = direct_convolve(&padded_r, &ir_r);
 
         let mut conv = PartitionedConvolver::new_from_planar(&[ir_l, ir_r], gain);
-        conv.process_in_place(&mut input, 2);
-        let mut stream_out = input;
+        let mut stream_out = Vec::new();
+        conv.process_interleaved(&input, &mut stream_out, 2);
         conv.flush(&mut stream_out, 2);
 
-        assert_eq!(stream_out.len(), (PARTITION_SIZE + full_len) * 2);
+        // With PARTITION_SIZE startup latency compensated, length == N_in + ir_len - 1
+        // and output aligns with linear reference starting right at index 0.
+        assert_eq!(stream_out.len(), full_len * 2);
         let mut max_err = 0.0_f64;
         for i in 0..full_len {
-            let out_idx = i + PARTITION_SIZE;
-            let el = (stream_out[out_idx * 2] - ref_l[i] * gain).abs();
-            let er = (stream_out[out_idx * 2 + 1] - ref_r[i] * gain).abs();
+            let el = (stream_out[i * 2] - ref_l[i] * gain).abs();
+            let er = (stream_out[i * 2 + 1] - ref_r[i] * gain).abs();
             max_err = max_err.max(el).max(er);
         }
         assert!(max_err < 1e-12, "convolver flush tail max_err={max_err:e}");

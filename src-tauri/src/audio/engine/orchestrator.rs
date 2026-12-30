@@ -9,6 +9,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use ringbuf::traits::{Observer, Producer};
 
+use crate::audio::dsp::bypass::should_bypass_dsp;
 use crate::audio::decoder::{open_decoder_with_config, AudioSourceDecoder};
 use crate::audio::memory_play::{try_preload_track, MemoryPreloadResult};
 use crate::audio::output::device_monitor::DeviceNotification;
@@ -34,6 +35,7 @@ pub(super) fn run_decoder_orchestrator(
     let mut pcm_i32 = Vec::<i32>::with_capacity(8192);
     let mut wire_bytes = Vec::<u8>::with_capacity(32_768);
     let mut fft_mono = Vec::<f32>::with_capacity(4096);
+    let mut pending_cmd: Option<EngineCommand> = None;
 
     loop {
         // 1. Drain any pending Windows device hot-plug notifications.
@@ -59,10 +61,10 @@ pub(super) fn run_decoder_orchestrator(
             }
         }
 
-        // 2. Process all queued commands (block briefly when idle).
-        let next_cmd = if session.is_some()
-            && !telemetry.rt.paused.load(Ordering::Acquire)
-        {
+        // 2. Process all queued commands (draining any stashed command first).
+        let next_cmd = if let Some(c) = pending_cmd.take() {
+            Some(c)
+        } else if session.is_some() && !telemetry.rt.paused.load(Ordering::Acquire) {
             match cmd_rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(TryRecvError::Empty) => None,
@@ -162,7 +164,18 @@ pub(super) fn run_decoder_orchestrator(
                     telemetry.rt.played_frames.store(0, Ordering::Relaxed);
                     set_state(&telemetry, &event_tx, PlaybackState::Stopped);
                 }
-                EngineCommand::SeekMs(ms) => {
+                EngineCommand::SeekMs(mut ms) => {
+                    // Coalesce consecutive SeekMs commands queued behind this one so scrubbing
+                    // or holding arrow keys only executes the final target position.
+                    while let Ok(queued) = cmd_rx.try_recv() {
+                        match queued {
+                            EngineCommand::SeekMs(newer) => ms = newer,
+                            other => {
+                                pending_cmd = Some(other);
+                                break;
+                            }
+                        }
+                    }
                     if let Some(mut old) = session.take() {
                         let _ = old.stop_render(&telemetry.rt);
                         // Commit any gapless boundary already crossed before stopping render.
@@ -256,6 +269,61 @@ pub(super) fn run_decoder_orchestrator(
                         && old_cfg.memory_play == config.memory_play
                         && old_cfg.dsp == config.dsp
                         && old_sw_atten == new_sw_atten;
+
+                    if !only_volume
+                        && let Some(active) = session.as_mut()
+                    {
+                        let src_fmt = active.decoder.format().clone();
+                        let wire_fmt = active.dsp.wire_format();
+                        let is_dsd = active.decoder.is_dop() || active.decoder.is_native_dsd();
+                        let prev_bypass = active.dsp.is_bypass_active();
+                        let next_bypass = should_bypass_dsp(
+                            &config,
+                            active.actual_mode,
+                            src_fmt.sample_rate,
+                            wire_fmt.sample_rate,
+                            src_fmt.channels,
+                            wire_fmt.channels,
+                            is_dsd,
+                        );
+                        let can_live_dsp_update = old_cfg.device_id == config.device_id
+                            && old_cfg.asio_device_id == config.asio_device_id
+                            && old_cfg.output_mode == config.output_mode
+                            && old_cfg.buffer_ms == config.buffer_ms
+                            && old_cfg.dsd_mode == config.dsd_mode
+                            && old_cfg.volume_mode == config.volume_mode
+                            && old_cfg.memory_play == config.memory_play
+                            && old_cfg.dsp.dsd_pcm == config.dsp.dsd_pcm
+                            && old_cfg.dsp.pcm_to_dsd == config.dsp.pcm_to_dsd
+                            && old_cfg.dsp.upsampling == config.dsp.upsampling
+                            && old_cfg.dsp.filter_phase == config.dsp.filter_phase
+                            && old_cfg.dsp.filter_roll_off == config.dsp.filter_roll_off
+                            && old_cfg.dsp.dither == config.dsp.dither
+                            && old_cfg.dsp.convolution.ir_path == config.dsp.convolution.ir_path
+                            && old_cfg.dsp.convolution.enabled == config.dsp.convolution.enabled
+                            && old_sw_atten == new_sw_atten
+                            && prev_bypass == next_bypass;
+
+                        if can_live_dsp_update {
+                            // Zero-glitch in-place update for EQ, Headroom, ReplayGain, BS2B, and IR gain.
+                            active.dsp.apply_live_config(&config, &active.req);
+                            let signal_path = SignalPath::build_with_memory(
+                                &src_fmt,
+                                &config,
+                                wire_fmt.sample_rate,
+                                wire_fmt,
+                                &active.device_name,
+                                active.actual_mode,
+                                active.dsp.is_bypass_active(),
+                                active.ram_cached_bytes,
+                            );
+                            *telemetry.signal_path.lock() = Some(signal_path.clone());
+                            let _ = event_tx.try_send(AudioEngineEvent::SignalPathUpdated {
+                                signal_path,
+                            });
+                            continue;
+                        }
+                    }
 
                     if !only_volume
                         && let Some(mut active) = session.take()
@@ -418,9 +486,14 @@ pub(super) fn run_decoder_orchestrator(
                         boundary_wire_frame,
                         finished_req,
                         finished_path,
-                        next_path: next_req.path,
+                        next_path: next_req.path.clone(),
                         next_format: next_fmt,
                         next_signal_path,
+                    });
+                    // Inform AppState immediately so ultra-short tracks (< 600 ms) preload the
+                    // track after `next_req` before `TrackFinished` fires at the DAC boundary.
+                    let _ = event_tx.try_send(AudioEngineEvent::GaplessCommitted {
+                        path: next_req.path,
                     });
                     poll_pending_boundaries(active, &telemetry, &event_tx, false);
                 } else {

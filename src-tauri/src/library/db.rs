@@ -321,6 +321,17 @@ impl LibraryDb {
         Ok(stmt.query_row(params![id], map_track_row).optional()?)
     }
 
+    /// Fetches all indexed rows matching an exact filesystem `path` (e.g. `.cue` or SACD `.iso`
+    /// images containing multiple virtual tracks).
+    pub fn get_tracks_by_path(&self, path: &str) -> Result<Vec<TrackRecord>, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&format!(
+            "{TRACK_SELECT} WHERE path = ?1 ORDER BY cue_start_frame, iso_track_index"
+        ))?;
+        let rows = stmt.query_map(params![path], map_track_row)?;
+        collect_rows(rows)
+    }
+
     /// Batch-fetches tracks by ID in chunks of 500, preserving the exact order and duplicates
     /// of `ids` while skipping non-positive or missing IDs (eliminating N+1 queries).
     pub fn get_tracks_by_ids(&self, ids: &[i64]) -> Result<Vec<TrackRecord>, LibraryError> {
@@ -775,29 +786,43 @@ impl LibraryDb {
     }
 
     pub fn get_tracks_in_folder(&self, folder: &str) -> Result<Vec<TrackRecord>, LibraryError> {
-        let prefix = format!("{folder}%");
+        let norm_folder = folder
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase();
+        let pattern = format!("{}/%", escape_like_pattern(&norm_folder));
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(&format!(
-            "{TRACK_SELECT} WHERE path LIKE ?1 ORDER BY path, cue_start_frame"
+            "{TRACK_SELECT} WHERE LOWER(REPLACE(path, '\\', '/')) LIKE ?1 ESCAPE '\\' ORDER BY path, cue_start_frame"
         ))?;
-        let rows = stmt.query_map(params![prefix], map_track_row)?;
+        let rows = stmt.query_map(params![pattern], map_track_row)?;
         collect_rows(rows)
     }
 
     pub fn get_folder_tree(&self) -> Result<Vec<FolderNode>, LibraryError> {
         let roots = self.get_watched_folders()?;
-        let tracks = self.get_all_tracks()?;
+        let paths: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT path FROM tracks")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            collect_rows(rows)?
+        };
         let mut folder_counts: BTreeMap<String, u32> = BTreeMap::new();
 
-        for t in &tracks {
-            if let Some(parent) = Path::new(&t.path).parent() {
-                let p = parent.to_string_lossy().into_owned();
-                *folder_counts.entry(p).or_insert(0) += 1;
+        for p in &paths {
+            if let Some(parent) = Path::new(p).parent() {
+                let dir = parent.to_string_lossy().into_owned();
+                *folder_counts.entry(dir).or_insert(0) += 1;
             }
         }
 
         let mut tree = Vec::new();
         for root in roots {
+            let root_norm = root
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase();
+            let root_prefix = format!("{root_norm}\\");
             let root_name = Path::new(&root)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -806,12 +831,16 @@ impl LibraryDb {
             let mut total = 0u32;
 
             for (dir, &count) in &folder_counts {
-                if dir == &root {
+                let dir_norm = dir
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_lowercase();
+                if dir_norm == root_norm {
                     total += count;
-                } else if dir.starts_with(&root) {
+                } else if dir_norm.starts_with(&root_prefix) {
                     total += count;
                     let rel = dir
-                        .strip_prefix(&root)
+                        .get(root_norm.len()..)
                         .unwrap_or(dir)
                         .trim_start_matches(['\\', '/']);
                     children.push(FolderNode {
@@ -884,40 +913,56 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// Updates averaged album ReplayGain and integer `DR` across all tracks in an album.
+    /// Updates averaged album ReplayGain and integer `DR` across all tracks in the unified
+    /// album component (matching `album_norm` + Union-Find featured-artist grouping).
     pub fn update_album_analysis(
         &self,
         album: &str,
         album_artist: &str,
     ) -> Result<(), LibraryError> {
+        let tracks = self.get_album_tracks(album, album_artist)?;
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let analyzed: Vec<&TrackRecord> = tracks.iter().filter(|t| t.dr_score.is_some()).collect();
+        if analyzed.is_empty() {
+            return Ok(());
+        }
+        let avg_dr = analyzed
+            .iter()
+            .filter_map(|t| t.dr_score.map(|d| d as f64))
+            .sum::<f64>()
+            / analyzed.len() as f64;
+        let dr_int = avg_dr.round().clamp(1.0, 30.0) as i64;
+        let rg_vals: Vec<f64> = analyzed
+            .iter()
+            .filter_map(|t| t.replay_gain_track_db)
+            .collect();
+        let avg_rg = if rg_vals.is_empty() {
+            None
+        } else {
+            Some(rg_vals.iter().sum::<f64>() / rg_vals.len() as f64)
+        };
+
         let conn = self.conn.lock();
-        let stats: Option<(Option<f64>, Option<f64>)> = conn
-            .query_row(
-                "SELECT AVG(replay_gain_track_db), AVG(dr_score)
-                 FROM tracks
-                 WHERE album = ?1 AND album_artist = ?2 AND dr_score IS NOT NULL",
-                params![album, album_artist],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((avg_rg, Some(avg_dr))) = stats {
-            let dr_int = avg_dr.round().clamp(1.0, 30.0) as i64;
-            conn.execute(
-                "UPDATE tracks SET replay_gain_album_db = ?3, album_dr_score = ?4
-                 WHERE album = ?1 AND album_artist = ?2",
-                params![album, album_artist, avg_rg, dr_int],
-            )?;
+        let mut stmt = conn.prepare(
+            "UPDATE tracks SET replay_gain_album_db = ?2, album_dr_score = ?3 WHERE id = ?1",
+        )?;
+        for t in &tracks {
+            stmt.execute(params![t.id, avg_rg, dr_int])?;
         }
         Ok(())
     }
 
-    /// Updates metadata fields in SQLite immediately after `lofty` writes to disk.
+    /// Updates metadata fields (and on-disk `modified_secs`) in SQLite immediately after `lofty`
+    /// writes to disk so `LibraryWatcher` skips redundant re-indexing.
     pub fn update_track_metadata(
         &self,
         track_id: i64,
         payload: &TagEditPayload,
         new_cover_path: Option<Option<String>>,
         canonical_album_key: &str,
+        modified_secs: i64,
     ) -> Result<(), LibraryError> {
         let album_norm = normalize_album_key(&payload.album);
         let conn = self.conn.lock();
@@ -928,7 +973,7 @@ impl LibraryDb {
                         title = ?2, artist = ?3, album_artist = ?4, album = ?5,
                         album_norm = ?6, composer = ?7, year = ?8, genre = ?9,
                         track_number = ?10, disc_number = ?11, cover_path = ?12,
-                        canonical_album_key = ?13
+                        canonical_album_key = ?13, modified_secs = ?14
                      WHERE id = ?1",
                     params![
                         track_id,
@@ -944,6 +989,7 @@ impl LibraryDb {
                         payload.disc_number,
                         cover_opt,
                         canonical_album_key,
+                        modified_secs,
                     ],
                 )?;
             }
@@ -952,7 +998,8 @@ impl LibraryDb {
                     "UPDATE tracks SET
                         title = ?2, artist = ?3, album_artist = ?4, album = ?5,
                         album_norm = ?6, composer = ?7, year = ?8, genre = ?9,
-                        track_number = ?10, disc_number = ?11, canonical_album_key = ?12
+                        track_number = ?10, disc_number = ?11, canonical_album_key = ?12,
+                        modified_secs = ?13
                      WHERE id = ?1",
                     params![
                         track_id,
@@ -967,6 +1014,7 @@ impl LibraryDb {
                         payload.track_number,
                         payload.disc_number,
                         canonical_album_key,
+                        modified_secs,
                     ],
                 )?;
             }
@@ -974,7 +1022,8 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// Updates only shared album-level fields on a track after a batch album tag write.
+    /// Updates only shared album-level fields (and on-disk `modified_secs`) after a batch write.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_track_album_fields(
         &self,
         track_id: i64,
@@ -983,6 +1032,7 @@ impl LibraryDb {
         payload: &AlbumTagEditPayload,
         new_cover_path: Option<Option<String>>,
         canonical_album_key: &str,
+        modified_secs: i64,
     ) -> Result<(), LibraryError> {
         let album_norm = normalize_album_key(album);
         let conn = self.conn.lock();
@@ -990,7 +1040,7 @@ impl LibraryDb {
             conn.execute(
                 "UPDATE tracks SET
                     album = ?2, album_norm = ?3, album_artist = ?4,
-                    canonical_album_key = ?5, cover_path = ?6
+                    canonical_album_key = ?5, cover_path = ?6, modified_secs = ?7
                  WHERE id = ?1",
                 params![
                     track_id,
@@ -999,15 +1049,23 @@ impl LibraryDb {
                     album_artist,
                     canonical_album_key,
                     cover_opt,
+                    modified_secs,
                 ],
             )?;
         } else {
             conn.execute(
                 "UPDATE tracks SET
                     album = ?2, album_norm = ?3, album_artist = ?4,
-                    canonical_album_key = ?5
+                    canonical_album_key = ?5, modified_secs = ?6
                  WHERE id = ?1",
-                params![track_id, album, album_norm, album_artist, canonical_album_key],
+                params![
+                    track_id,
+                    album,
+                    album_norm,
+                    album_artist,
+                    canonical_album_key,
+                    modified_secs,
+                ],
             )?;
         }
         if let Some(ref composer) = payload.composer {
@@ -1970,6 +2028,17 @@ fn summarize_album_component(rows: &[AlbumGroupRow], comp: &[usize]) -> AlbumSum
     }
 }
 
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2436,5 +2505,38 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_queries_respect_separator_boundaries_and_escape_wildcards() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        db.add_watched_folder(r"D:\Music").expect("add root");
+        db.add_watched_folder(r"D:\Music\Rock").expect("add rock root");
+
+        let rows = vec![
+            make_track(r"D:\Music\Rock\a.flac", "A", "Art", "Art", "Alb", 1, None),
+            make_track(r"D:\Music\Rockabilly\b.flac", "B", "Art", "Art", "Alb", 1, None),
+            make_track(r"D:\Music\CD 1\c.flac", "C", "Art", "Art", "Alb", 1, None),
+            make_track(r"D:\Music\CD 10\d.flac", "D", "Art", "Art", "Alb", 1, None),
+            make_track(r"D:\Music\100%_Live\e.flac", "E", "Art", "Art", "Alb", 1, None),
+            make_track(r"D:\Music\100X_Live\f.flac", "F", "Art", "Art", "Alb", 1, None),
+        ];
+        db.upsert_tracks(&rows).expect("upsert");
+
+        let rock = db.get_tracks_in_folder(r"D:\Music\Rock").expect("rock");
+        assert_eq!(rock.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["A"]);
+
+        let cd1 = db.get_tracks_in_folder(r"D:\Music\CD 1").expect("cd 1");
+        assert_eq!(cd1.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["C"]);
+
+        let pct = db.get_tracks_in_folder(r"D:\Music\100%_Live").expect("wildcards");
+        assert_eq!(pct.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["E"]);
+
+        let tree = db.get_folder_tree().expect("folder tree");
+        let rock_node = tree
+            .iter()
+            .find(|n| n.path == r"D:\Music\Rock")
+            .expect("rock root node");
+        assert_eq!(rock_node.track_count, 1, "Rock must not count Rockabilly");
     }
 }

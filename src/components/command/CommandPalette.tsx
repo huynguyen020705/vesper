@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import { Command } from "cmdk";
 import {
   Activity,
@@ -66,9 +67,38 @@ export function CommandPalette() {
     (s) => s.resetTaskbarIslandPosition,
   );
 
+  const [query, setQuery] = useState("");
+
+  const { matchedAlbums, matchedTracks } = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const filteredAlbums = q
+      ? albums.filter(
+          (a) =>
+            a.album.toLowerCase().includes(q) ||
+            a.albumArtist.toLowerCase().includes(q),
+        )
+      : albums;
+    const filteredTracks = q
+      ? tracks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.artist.toLowerCase().includes(q) ||
+            t.album.toLowerCase().includes(q),
+        )
+      : tracks;
+    return {
+      matchedAlbums: filteredAlbums.slice(0, 24),
+      matchedTracks: filteredTracks.slice(0, 32),
+    };
+  }, [albums, tracks, query]);
+
+  // All hooks must remain strictly above this early return.
   if (!open) return null;
 
-  const close = () => setOpen(false);
+  const close = () => {
+    setQuery("");
+    setOpen(false);
+  };
   const isExclusive = config?.output_mode === "WasapiExclusive";
 
   return (
@@ -83,6 +113,8 @@ export function CommandPalette() {
         <Command label="Vesper Command Palette">
           <Command.Input
             autoFocus
+            value={query}
+            onValueChange={setQuery}
             placeholder="Search tracks, albums, switch DAC, toggle Exclusive..."
             className="w-full border-b border-white/[0.08] bg-transparent px-4 py-3.5 text-[13.5px] text-[#F3F4F6] placeholder:text-[#5B6069] focus:outline-none"
           />
@@ -530,11 +562,12 @@ export function CommandPalette() {
               </Command.Group>
             )}
 
-            {albums.length > 0 && (
+            {matchedAlbums.length > 0 && (
               <Command.Group heading="Albums">
-                {albums.slice(0, 12).map((a) => (
+                {matchedAlbums.map((a) => (
                   <Command.Item
                     key={`${a.albumArtist}-${a.album}`}
+                    value={`${a.album} ${a.albumArtist}`}
                     onSelect={() => {
                       setNav("albums");
                       selectAlbum({ album: a.album, albumArtist: a.albumArtist });
@@ -551,13 +584,19 @@ export function CommandPalette() {
               </Command.Group>
             )}
 
-            {tracks.length > 0 && (
+            {matchedTracks.length > 0 && (
               <Command.Group heading="Tracks">
-                {tracks.slice(0, 20).map((t, idx) => (
+                {matchedTracks.map((t) => (
                   <Command.Item
                     key={t.id}
+                    value={`${t.title} ${t.artist} ${t.album}`}
                     onSelect={() => {
-                      void playTracks(tracks, idx);
+                      const realIdx = tracks.findIndex((item) => item.id === t.id);
+                      if (realIdx >= 0) {
+                        void playTracks(tracks, realIdx);
+                      } else {
+                        void playTracks([t], 0);
+                      }
                       close();
                     }}
                   >

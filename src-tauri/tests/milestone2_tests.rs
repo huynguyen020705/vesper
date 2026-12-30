@@ -152,11 +152,15 @@ fn convolution_dirac_identity_true_stereo_and_ir_resample() {
         signal.push(v * 0.5);
     }
     let original = signal.clone();
-    conv.process_in_place(&mut signal, 2);
+    let mut out_dirac = Vec::new();
+    let mut out_tail = Vec::new();
+    conv.process_interleaved(&signal, &mut out_dirac, 2);
+    conv.flush(&mut out_tail, 2);
+    out_dirac.extend_from_slice(&out_tail);
 
-    // After 1-partition overlap-save latency (2048 frames), output matches input closely.
-    let max_err = (3000..7000)
-        .map(|f| (signal[f * 2] - original[(f - 2048) * 2]).abs())
+    // Startup latency is compensated — output matches input directly starting at frame 0.
+    let max_err = (0..7000)
+        .map(|f| (out_dirac[f * 2] - original[f * 2]).abs())
         .fold(0.0_f64, f64::max);
     assert!(max_err < 1e-9, "Dirac identity error too high: {max_err}");
 
@@ -173,9 +177,10 @@ fn convolution_dirac_identity_true_stereo_and_ir_resample() {
         buf[f * 2] = 0.7; // L only
         buf[f * 2 + 1] = 0.0; // R silent
     }
-    ts.process_in_place(&mut buf, 2);
-    assert!(buf[4500 * 2].abs() < 1e-6);
-    assert!((buf[4500 * 2 + 1] - 0.7).abs() < 1e-6);
+    let mut ts_out = Vec::new();
+    ts.process_interleaved(&buf, &mut ts_out, 2);
+    assert!(ts_out[2500 * 2].abs() < 1e-6);
+    assert!((ts_out[2500 * 2 + 1] - 0.7).abs() < 1e-6);
 
     // 3. WAV IR loading + automatic resampling (48 kHz IR -> 96 kHz target)
     let ir_path = temp_path("dirac_48k.wav");

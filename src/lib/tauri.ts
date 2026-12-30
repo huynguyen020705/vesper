@@ -132,9 +132,10 @@ export const api = {
   // DSP
   setDspBypass: (bypass: boolean) =>
     invoke<AudioConfig>("set_dsp_bypass", { bypass }),
-  updateEq: (eq: EqConfig) => invoke<AudioConfig>("update_eq", { eq }),
-  setHeadroomDb: (headroomDb: number) =>
-    invoke<AudioConfig>("set_headroom_db", { headroomDb }),
+  updateEq: (eq: EqConfig, persist = true) =>
+    invoke<AudioConfig>("update_eq", { eq, persist }),
+  setHeadroomDb: (headroomDb: number, persist = true) =>
+    invoke<AudioConfig>("set_headroom_db", { headroomDb, persist }),
   setReplayGainMode: (mode: ReplayGainMode) =>
     invoke<AudioConfig>("set_replaygain_mode", { mode }),
   importAutoEq: (path: string) => invoke<AudioConfig>("import_autoeq", { path }),
@@ -145,11 +146,11 @@ export const api = {
     invoke<AudioConfig>("set_pcm_to_dsd", { pcmToDsd }),
   loadConvolutionIr: (path: string) =>
     invoke<AudioConfig>("load_convolution_ir", { path }),
-  setConvolutionConfig: (enabled: boolean, gainDb: number) =>
-    invoke<AudioConfig>("set_convolution_config", { enabled, gainDb }),
+  setConvolutionConfig: (enabled: boolean, gainDb: number, persist = true) =>
+    invoke<AudioConfig>("set_convolution_config", { enabled, gainDb, persist }),
   clearConvolutionIr: () => invoke<AudioConfig>("clear_convolution_ir"),
-  setCrossfeedConfig: (crossfeed: CrossfeedConfig) =>
-    invoke<AudioConfig>("set_crossfeed_config", { crossfeed }),
+  setCrossfeedConfig: (crossfeed: CrossfeedConfig, persist = true) =>
+    invoke<AudioConfig>("set_crossfeed_config", { crossfeed, persist }),
 
   // Library
   getWatchedFolders: () => invoke<string[]>("get_watched_folders"),
@@ -183,6 +184,12 @@ export const api = {
     invoke<TrackRecord[]>("get_playlist_tracks", { playlistId }),
   getLyrics: (trackId: number, path?: string | null) =>
     invoke<LyricsPayload>("get_lyrics", { trackId, path: path ?? null }),
+  setLyricsOffset: (trackId: number, offsetMs: number, path?: string | null) =>
+    invoke<LyricsPayload | null>("set_lyrics_offset", {
+      trackId,
+      path: path ?? null,
+      offsetMs: Math.round(offsetMs),
+    }),
   getEmbeddedLyrics: (trackId: number) =>
     invoke<string | null>("get_embedded_lyrics", { trackId }),
   startLoudnessScan: (force = false) =>

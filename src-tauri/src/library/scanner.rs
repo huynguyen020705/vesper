@@ -828,6 +828,7 @@ mod tests {
             },
             None,
             "artist::album",
+            crate::library::tag_editor::file_modified_secs(Path::new(&t1.path)),
         )
         .expect("set sentinel");
 

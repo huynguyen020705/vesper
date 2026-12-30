@@ -25,7 +25,11 @@ pub fn set_dsp_bypass(state: State<'_, AppState>, bypass: bool) -> Result<AudioC
 }
 
 #[tauri::command]
-pub fn update_eq(state: State<'_, AppState>, eq: EqConfig) -> Result<AudioConfig, String> {
+pub fn update_eq(
+    state: State<'_, AppState>,
+    eq: EqConfig,
+    persist: Option<bool>,
+) -> Result<AudioConfig, String> {
     let mut cfg = state.engine.config();
     let enabling_eq = !cfg.dsp.eq.enabled && eq.enabled;
     cfg.dsp.eq = eq;
@@ -37,7 +41,9 @@ pub fn update_eq(state: State<'_, AppState>, eq: EqConfig) -> Result<AudioConfig
         .engine
         .update_config(cfg.clone())
         .map_err(|e| e.to_string())?;
-    state.save_config();
+    if persist.unwrap_or(true) {
+        state.save_config();
+    }
     Ok(cfg)
 }
 
@@ -45,6 +51,7 @@ pub fn update_eq(state: State<'_, AppState>, eq: EqConfig) -> Result<AudioConfig
 pub fn set_headroom_db(
     state: State<'_, AppState>,
     headroom_db: f64,
+    persist: Option<bool>,
 ) -> Result<AudioConfig, String> {
     let mut cfg = state.engine.config();
     cfg.dsp.headroom_db = headroom_db.clamp(-6.0, 0.0);
@@ -52,7 +59,9 @@ pub fn set_headroom_db(
         .engine
         .update_config(cfg.clone())
         .map_err(|e| e.to_string())?;
-    state.save_config();
+    if persist.unwrap_or(true) {
+        state.save_config();
+    }
     Ok(cfg)
 }
 
@@ -168,6 +177,7 @@ pub fn set_convolution_config(
     state: State<'_, AppState>,
     enabled: bool,
     gain_db: f64,
+    persist: Option<bool>,
 ) -> Result<AudioConfig, String> {
     let mut cfg = state.engine.config();
     let enabling = enabled && !cfg.dsp.convolution.enabled;
@@ -180,7 +190,9 @@ pub fn set_convolution_config(
         .engine
         .update_config(cfg.clone())
         .map_err(|e| e.to_string())?;
-    state.save_config();
+    if persist.unwrap_or(true) {
+        state.save_config();
+    }
     Ok(cfg)
 }
 
@@ -200,6 +212,7 @@ pub fn clear_convolution_ir(state: State<'_, AppState>) -> Result<AudioConfig, S
 pub fn set_crossfeed_config(
     state: State<'_, AppState>,
     crossfeed: CrossfeedConfig,
+    persist: Option<bool>,
 ) -> Result<AudioConfig, String> {
     let mut cfg = state.engine.config();
     cfg.dsp.crossfeed = crossfeed;
@@ -207,6 +220,8 @@ pub fn set_crossfeed_config(
         .engine
         .update_config(cfg.clone())
         .map_err(|e| e.to_string())?;
-    state.save_config();
+    if persist.unwrap_or(true) {
+        state.save_config();
+    }
     Ok(cfg)
 }

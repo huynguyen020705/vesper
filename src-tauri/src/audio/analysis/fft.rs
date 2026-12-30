@@ -152,17 +152,26 @@ pub struct SpectrogramData {
     pub bins: Vec<u8>,
 }
 
-/// Computes an offline spectrogram image for Inspect Spectrogram mode.
+/// Computes an offline spectrogram image for Inspect Spectrogram mode on a standalone file.
 pub fn compute_offline_spectrogram(
     path: &Path,
+    width_cols: usize,
+    height_bins: usize,
+) -> Result<SpectrogramData, AudioError> {
+    let req = TrackRequest::from_path(path);
+    compute_offline_spectrogram_for_request(&req, width_cols, height_bins)
+}
+
+/// Computes an offline spectrogram image respecting `.cue` and SACD `.iso` virtual track bounds.
+pub fn compute_offline_spectrogram_for_request(
+    req: &TrackRequest,
     width_cols: usize,
     height_bins: usize,
 ) -> Result<SpectrogramData, AudioError> {
     let width = width_cols.clamp(16, 1024);
     let height = height_bins.clamp(16, 512);
 
-    let req = TrackRequest::from_path(path);
-    let mut decoder = open_decoder(&req, DsdMode::Pcm)?;
+    let mut decoder = open_decoder(req, DsdMode::Pcm)?;
     let fmt = decoder.format().clone();
     let ch = fmt.channels.max(1) as usize;
 
@@ -276,4 +285,66 @@ fn build_log_band_edges(sample_rate: u32, fft_size: usize, bands: usize) -> Vec<
         edges.push((clamped0, clamped1));
     }
     edges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hound::{SampleFormat as HoundFormat, WavSpec, WavWriter};
+
+    #[test]
+    fn offline_spectrogram_respects_cue_virtual_track_range() {
+        let path = std::env::temp_dir().join(format!(
+            "vesper_spec_cue_{}.wav",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sr = 44_100u32;
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: HoundFormat::Int,
+        };
+        let mut w = WavWriter::create(&path, spec).expect("create wav");
+        // Track 1 (0..1s): 1 kHz; Track 2 (1..2s): 10 kHz.
+        for i in 0..sr {
+            let s = (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / sr as f64).sin() * 20_000.0;
+            w.write_sample(s as i16).expect("write t1");
+        }
+        for i in 0..sr {
+            let s = (2.0 * std::f64::consts::PI * 10_000.0 * i as f64 / sr as f64).sin() * 20_000.0;
+            w.write_sample(s as i16).expect("write t2");
+        }
+        w.finalize().expect("finalize");
+
+        let mut req_t2 = TrackRequest::from_path(&path);
+        req_t2.start_frame = Some(sr as u64);
+        req_t2.end_frame = Some((sr * 2) as u64);
+
+        let data = compute_offline_spectrogram_for_request(&req_t2, 32, 64)
+            .expect("spectrogram t2");
+        let _ = std::fs::remove_file(&path);
+
+        // Sum energy per frequency row across columns; peak row should sit near 10 kHz, not 1 kHz.
+        let mut row_totals = vec![0u64; data.height];
+        for col in 0..data.width {
+            for row in 0..data.height {
+                row_totals[row] += data.bins[col * data.height + row] as u64;
+            }
+        }
+        let peak_row = row_totals
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, v)| *v)
+            .map(|(r, _)| r)
+            .unwrap_or(0);
+        let peak_hz = (peak_row as f64 + 0.5) * (sr as f64 / 2.0) / data.height as f64;
+        assert!(
+            (peak_hz - 10_000.0).abs() < 1_000.0,
+            "expected Track 2 dominant frequency near 10 kHz, got {peak_hz:.0} Hz (row {peak_row})"
+        );
+    }
 }

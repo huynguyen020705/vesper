@@ -50,6 +50,7 @@ impl Default for DspLiveHandles {
 /// Orchestrates audio processing between decoder output and wire-format bytes.
 pub struct DspPipeline {
     bypass_active: bool,
+    source_sample_rate: u32,
     source_bit_depth: u16,
     wire_format: StreamFormatDescriptor,
     sample_format: SampleFormat,
@@ -70,6 +71,7 @@ pub struct DspPipeline {
     dsd_scratch_dop: Vec<i32>,
     dither: TpdfDither,
     dsp_scratch: Vec<f64>,
+    conv_scratch: Vec<f64>,
     resampled_scratch: Vec<f64>,
 }
 
@@ -183,6 +185,7 @@ impl DspPipeline {
 
         Ok(Self {
             bypass_active,
+            source_sample_rate: source.sample_rate,
             source_bit_depth: source.bit_depth,
             wire_format,
             sample_format: wire_format.to_sample_format(),
@@ -203,6 +206,7 @@ impl DspPipeline {
             dsd_scratch_dop: Vec::new(),
             dither: TpdfDither::new(config.dsp.dither),
             dsp_scratch: Vec::new(),
+            conv_scratch: Vec::new(),
             resampled_scratch: Vec::new(),
         })
     }
@@ -233,6 +237,31 @@ impl DspPipeline {
         } else {
             compute_replaygain_linear(mode, req)
         };
+    }
+
+    /// Updates live DSP coefficients in place without stopping the audio stream or reloading IR WAVs.
+    ///
+    /// Caller must ensure hardware topology, resampler/modulator settings, IR path/enable state,
+    /// and bypass state remain unchanged.
+    pub fn apply_live_config(&mut self, config: &AudioConfig, req: &TrackRequest) {
+        if self.bypass_active {
+            return;
+        }
+        let headroom_db = config.dsp.headroom_db.clamp(-6.0, 0.0);
+        self.headroom_linear = if headroom_db.abs() < 1e-6 {
+            1.0
+        } else {
+            10.0_f64.powf(headroom_db / 20.0)
+        };
+        self.replay_gain_linear = compute_replaygain_linear(config.dsp.replay_gain, req);
+        self.eq
+            .update(&config.dsp.eq, self.source_sample_rate, self.out_channels);
+        self.crossfeed
+            .update(self.source_sample_rate, config.dsp.crossfeed);
+        if let Some(conv) = &mut self.convolver {
+            let gain = 10.0_f64.powf(config.dsp.convolution.gain_db.clamp(-12.0, 6.0) / 20.0);
+            conv.set_gain_linear(gain);
+        }
     }
 
     /// Resets stateful DSP processors (e.g., after seeking).
@@ -286,7 +315,11 @@ impl DspPipeline {
         self.eq.process_in_place(&mut self.dsp_scratch);
 
         if let Some(conv) = &mut self.convolver {
-            conv.process_in_place(&mut self.dsp_scratch, self.out_channels);
+            conv.process_interleaved(&self.dsp_scratch, &mut self.conv_scratch, self.out_channels);
+            std::mem::swap(&mut self.dsp_scratch, &mut self.conv_scratch);
+            if self.dsp_scratch.is_empty() {
+                return Ok(0);
+            }
         }
 
         self.crossfeed.process_in_place(&mut self.dsp_scratch, self.out_channels);

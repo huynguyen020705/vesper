@@ -96,11 +96,11 @@ export function EqDrawer() {
     }
   };
 
-  const handleBandGain = (index: number, gainDb: number) => {
+  const handleBandGain = (index: number, gainDb: number, persist = true) => {
     const bands = eq.bands.map((b, i) =>
       i === index ? { ...b, gain_db: gainDb } : b,
     );
-    void updateEq({ ...eq, bands });
+    void updateEq({ ...eq, bands }, persist);
   };
 
   const handleResetEq = () => {
@@ -239,7 +239,12 @@ export function EqDrawer() {
                         value={[eq.preamp_db]}
                         onValueChange={(v) => {
                           if (typeof v[0] === "number") {
-                            void updateEq({ ...eq, preamp_db: v[0] });
+                            void updateEq({ ...eq, preamp_db: v[0] }, false);
+                          }
+                        }}
+                        onValueCommit={(v) => {
+                          if (typeof v[0] === "number") {
+                            void updateEq({ ...eq, preamp_db: v[0] }, true);
                           }
                         }}
                       />
@@ -272,7 +277,12 @@ export function EqDrawer() {
                             value={[band.gain_db]}
                             onValueChange={(v) => {
                               if (typeof v[0] === "number") {
-                                handleBandGain(idx, v[0]);
+                                handleBandGain(idx, v[0], false);
+                              }
+                            }}
+                            onValueCommit={(v) => {
+                              if (typeof v[0] === "number") {
+                                handleBandGain(idx, v[0], true);
                               }
                             }}
                           />
@@ -305,7 +315,10 @@ export function EqDrawer() {
                       step={0.5}
                       value={[config.dsp.headroom_db]}
                       onValueChange={(v) => {
-                        if (typeof v[0] === "number") void setHeadroomDb(v[0]);
+                        if (typeof v[0] === "number") void setHeadroomDb(v[0], false);
+                      }}
+                      onValueCommit={(v) => {
+                        if (typeof v[0] === "number") void setHeadroomDb(v[0], true);
                       }}
                     />
                     <span className="w-14 text-right text-xs tabular-mono text-[#818CF8]">
@@ -404,7 +417,12 @@ export function EqDrawer() {
                         value={[conv.gain_db]}
                         onValueChange={(v) => {
                           if (typeof v[0] === "number") {
-                            void setConvolutionConfig(conv.enabled, v[0]);
+                            void setConvolutionConfig(conv.enabled, v[0], false);
+                          }
+                        }}
+                        onValueCommit={(v) => {
+                          if (typeof v[0] === "number") {
+                            void setConvolutionConfig(conv.enabled, v[0], true);
                           }
                         }}
                       />
@@ -469,7 +487,12 @@ export function EqDrawer() {
                           value={[xf.fcut_hz]}
                           onValueChange={(v) => {
                             if (typeof v[0] === "number") {
-                              void setCrossfeedConfig({ ...xf, fcut_hz: v[0] });
+                              void setCrossfeedConfig({ ...xf, fcut_hz: v[0] }, false);
+                            }
+                          }}
+                          onValueCommit={(v) => {
+                            if (typeof v[0] === "number") {
+                              void setCrossfeedConfig({ ...xf, fcut_hz: v[0] }, true);
                             }
                           }}
                         />
@@ -490,7 +513,12 @@ export function EqDrawer() {
                           value={[xf.feed_db]}
                           onValueChange={(v) => {
                             if (typeof v[0] === "number") {
-                              void setCrossfeedConfig({ ...xf, feed_db: v[0] });
+                              void setCrossfeedConfig({ ...xf, feed_db: v[0] }, false);
+                            }
+                          }}
+                          onValueCommit={(v) => {
+                            if (typeof v[0] === "number") {
+                              void setCrossfeedConfig({ ...xf, feed_db: v[0] }, true);
                             }
                           }}
                         />

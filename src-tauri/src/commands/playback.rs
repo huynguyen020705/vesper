@@ -68,6 +68,7 @@ pub fn play_queue(
         if q.matches_track_ids(&track_ids) {
             let idx = start_index.min(q.entries.len() - 1);
             q.current_index = Some(idx);
+            q.clear_committed();
             q.invalidate_shuffle_next();
             q.entries.get(idx).map(|e| e.track.clone())
         } else {
@@ -149,8 +150,8 @@ pub fn remove_from_queue(
 ) -> Result<QueueSnapshot, String> {
     {
         let mut q = state.queue.lock();
-        if q.current_index == Some(index) {
-            return Err("cannot remove the currently playing track".to_owned());
+        if q.is_locked_index(index) {
+            return Err("cannot remove the currently playing or buffered gapless track".to_owned());
         }
         if q.remove_entry(index).is_none() {
             return Err("queue index out of range".to_owned());
@@ -180,6 +181,7 @@ pub fn seek_track(state: State<'_, AppState>, position_ms: u64) {
         }
         return;
     }
+    state.queue.lock().clear_committed();
     state.engine.seek(position_ms);
     if let Some(track) = state.queue.lock().current() {
         state.smtc.set_timeline(position_ms, track.duration_ms);

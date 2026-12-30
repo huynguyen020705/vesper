@@ -332,6 +332,8 @@ pub struct LyricLine {
 pub struct LyricsPayload {
     pub synced: bool,
     pub source: String,
+    #[serde(default)]
+    pub offset_ms: i64,
     pub lines: Vec<LyricLine>,
 }
 

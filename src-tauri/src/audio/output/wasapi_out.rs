@@ -521,8 +521,8 @@ pub fn run_wasapi_render_loop(
             break StreamExitReason::Stopped;
         }
 
-        let wait_ms = if draining_hw { 50 } else { 250 };
-        if let Err(e) = event_handle.wait_for_event(wait_ms) {
+        // 50 ms wait ensures fast stop/seek responsiveness without busy-spinning.
+        if let Err(e) = event_handle.wait_for_event(50) {
             // Timeouts are benign when idle, paused, or draining tail; only fail on real wait errors.
             if matches!(e, wasapi::WasapiError::EventTimeout) {
                 if draining_hw && client.get_current_padding().unwrap_or(0) == 0 {

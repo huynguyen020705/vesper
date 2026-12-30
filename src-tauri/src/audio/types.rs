@@ -640,6 +640,9 @@ pub enum NoticeLevel {
 pub enum AudioEngineEvent {
     StateChanged { state: PlaybackState },
     TrackStarted { path: PathBuf, format: AudioFormat },
+    /// Emitted immediately when a same-format gapless next track begins decoding into `ringbuf`
+    /// (ahead of `TrackFinished`), letting `AppState` lock it and preload the track after it.
+    GaplessCommitted { path: PathBuf },
     TrackFinished { path: PathBuf },
     SignalPathUpdated { signal_path: crate::audio::signal_path::SignalPath },
     ClipTelemetryUpdated { telemetry: ClipTelemetry },

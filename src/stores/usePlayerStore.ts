@@ -40,6 +40,7 @@ interface PlayerState {
   seedAutoDjFromTrack: (track: TrackRecord) => Promise<void>;
   setPlaybackState: (state: PlaybackState) => void;
   setCurrentTrack: (track: TrackRecord) => void;
+  updateCurrentTrackMetadata: (track: TrackRecord) => void;
 }
 
 export const usePlayerStore = create<PlayerState>((set, get) => ({
@@ -251,5 +252,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     set({ currentTrack: track });
     useProgressStore.getState().setDurationMs(track.durationMs);
     useProgressStore.getState().setPositionMs(0);
+  },
+  updateCurrentTrackMetadata: (track) => {
+    // Preserve live/paused `positionMs` when editing tags or cover art of the active track.
+    set({ currentTrack: track });
+    useProgressStore.getState().setDurationMs(track.durationMs);
   },
 }));

@@ -1,11 +1,9 @@
 //! Real-time FFT IPC Channel streaming and offline Spectrogram Inspector commands.
 
-use std::path::PathBuf;
-
 use tauri::ipc::Channel;
 use tauri::{State, WebviewWindow};
 
-use crate::audio::analysis::{compute_offline_spectrogram, SpectrogramData};
+use crate::audio::analysis::{compute_offline_spectrogram_for_request, SpectrogramData};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -41,9 +39,9 @@ pub async fn inspect_spectrogram(
     track_id: i64,
     path: Option<String>,
 ) -> Result<SpectrogramData, String> {
-    let resolved: PathBuf = state.resolve_track_path(track_id, path.as_deref())?;
+    let req = state.resolve_track_request(track_id, path.as_deref())?;
 
-    tokio::task::spawn_blocking(move || compute_offline_spectrogram(&resolved, 256, 128))
+    tokio::task::spawn_blocking(move || compute_offline_spectrogram_for_request(&req, 256, 128))
         .await
         .map_err(|e| format!("spectrogram task panicked: {e}"))?
         .map_err(|e| e.to_string())

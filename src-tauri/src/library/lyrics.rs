@@ -8,7 +8,7 @@ use lofty::file::TaggedFileExt;
 use lofty::probe::read_from_path;
 use lofty::tag::ItemKey;
 
-use crate::library::{LyricLine, LyricWord, LyricsPayload};
+use crate::library::{LibraryError, LyricLine, LyricWord, LyricsPayload};
 
 /// Loads synced `.lrc` sidecar lyrics if present next to `audio_path`,
 /// otherwise falls back to embedded lyrics tags via `lofty`.
@@ -18,12 +18,13 @@ pub fn load_lyrics_for_track(audio_path: &Path) -> LyricsPayload {
     if lrc_path.is_file()
         && let Ok(text) = fs::read_to_string(&lrc_path)
     {
-        let lines = parse_lrc(&text);
+        let (lines, offset_ms) = parse_lrc_with_offset(&text);
         if !lines.is_empty() {
             let synced = lines.iter().any(|l| l.time_ms.is_some());
             return LyricsPayload {
                 synced,
                 source: "lrc".to_owned(),
+                offset_ms,
                 lines,
             };
         }
@@ -34,11 +35,12 @@ pub fn load_lyrics_for_track(audio_path: &Path) -> LyricsPayload {
         && let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag())
         && let Some(raw) = tag.get_string(ItemKey::Lyrics)
     {
-        let lines = parse_lrc(raw);
+        let (lines, offset_ms) = parse_lrc_with_offset(raw);
         let synced = lines.iter().any(|l| l.time_ms.is_some());
         return LyricsPayload {
             synced,
             source: "embedded".to_owned(),
+            offset_ms,
             lines,
         };
     }
@@ -46,12 +48,65 @@ pub fn load_lyrics_for_track(audio_path: &Path) -> LyricsPayload {
     LyricsPayload {
         synced: false,
         source: "none".to_owned(),
+        offset_ms: 0,
         lines: Vec::new(),
     }
 }
 
+/// Updates or inserts the `[offset:<ms>]` header in a sibling `.lrc` sidecar file atomically,
+/// returning the reloaded [`LyricsPayload`] (or `Ok(None)` when no `.lrc` sidecar exists).
+pub fn save_lrc_offset(
+    audio_path: &Path,
+    offset_ms: i64,
+) -> Result<Option<LyricsPayload>, LibraryError> {
+    let lrc_path = audio_path.with_extension("lrc");
+    if !lrc_path.is_file() {
+        return Ok(None);
+    }
+    let clamped = offset_ms.clamp(-60_000, 60_000);
+    let raw = fs::read_to_string(&lrc_path)?;
+    let had_crlf = raw.contains("\r\n");
+    let nl = if had_crlf { "\r\n" } else { "\n" };
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let is_offset_tag = trimmed
+            .strip_prefix("[offset:")
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some();
+        if is_offset_tag {
+            if !replaced && clamped != 0 {
+                lines.push(format!("[offset:{clamped}]"));
+                replaced = true;
+            }
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    if !replaced && clamped != 0 {
+        lines.insert(0, format!("[offset:{clamped}]"));
+    }
+
+    let mut out = lines.join(nl);
+    if raw.ends_with('\n') && !out.ends_with('\n') {
+        out.push_str(nl);
+    }
+    let tmp = lrc_path.with_extension("lrc.tmp");
+    fs::write(&tmp, out)?;
+    fs::rename(&tmp, &lrc_path)?;
+
+    Ok(Some(load_lyrics_for_track(audio_path)))
+}
+
 /// Parses LRC-formatted text (supporting `[mm:ss.xx]`, Enhanced LRC `<mm:ss.xx>`, or plain text).
 pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
+    parse_lrc_with_offset(text).0
+}
+
+/// Parses LRC-formatted text and also returns the parsed `[offset:+/-ms]` value.
+pub fn parse_lrc_with_offset(text: &str) -> (Vec<LyricLine>, i64) {
     let mut out = Vec::new();
     let mut offset_ms: i64 = 0;
 
@@ -125,7 +180,7 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
     if out.iter().any(|l| l.time_ms.is_some()) {
         out.sort_by_key(|l| l.time_ms.unwrap_or(u64::MAX));
     }
-    out
+    (out, offset_ms)
 }
 
 /// Parses inline Enhanced LRC `<mm:ss.xx>word` spans, returning `(clean_text, words)`.
@@ -207,4 +262,49 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
         _ => frac[..3].parse::<u64>().ok()?,
     };
     Some((mm * 60 + ss) * 1000 + ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_lrc_offset_roundtrip_insert_update_and_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_lrc_off_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let audio = dir.join("song.flac");
+        let lrc = dir.join("song.lrc");
+        fs::write(&lrc, "[00:05.00]Hello\n[00:10.00]World\n").expect("write lrc");
+
+        let p1 = save_lrc_offset(&audio, 500)
+            .expect("save +500")
+            .expect("sidecar present");
+        assert_eq!(p1.offset_ms, 500);
+        assert_eq!(p1.lines[0].time_ms, Some(5_500));
+
+        let p2 = save_lrc_offset(&audio, -250)
+            .expect("save -250")
+            .expect("sidecar present");
+        assert_eq!(p2.offset_ms, -250);
+        assert_eq!(p2.lines[0].time_ms, Some(4_750));
+
+        let p3 = save_lrc_offset(&audio, 0)
+            .expect("clear offset")
+            .expect("sidecar present");
+        assert_eq!(p3.offset_ms, 0);
+        assert_eq!(p3.lines[0].time_ms, Some(5_000));
+        assert!(!fs::read_to_string(&lrc).expect("read").contains("[offset:"));
+
+        assert!(save_lrc_offset(&dir.join("missing.flac"), 250)
+            .expect("missing sidecar ok")
+            .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

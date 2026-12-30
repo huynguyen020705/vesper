@@ -250,13 +250,13 @@ pub fn analyze_track_loudness_and_dr(req: &TrackRequest) -> Result<TrackAnalysis
     })
 }
 
-/// Spawns a cancellable low-priority background scan for unanalyzed (or all) tracks.
+/// Spawns a cancellable bounded worker pool (2–4 threads) for unanalyzed (or all) tracks.
 pub fn spawn_analysis_worker(
     db: Arc<LibraryDb>,
     is_running: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
     force: bool,
-    mut on_progress: impl FnMut(AnalysisProgress) + Send + 'static,
+    on_progress: impl FnMut(AnalysisProgress) + Send + 'static,
 ) {
     if is_running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -269,51 +269,95 @@ pub fn spawn_analysis_worker(
     let _ = std::thread::Builder::new()
         .name("vesper-r128-dr".to_owned())
         .spawn(move || {
-            let tracks = db.get_unanalyzed_tracks(force).unwrap_or_default();
+            let tracks = Arc::new(db.get_unanalyzed_tracks(force).unwrap_or_default());
             let total = tracks.len();
-            let mut touched_albums = BTreeSet::<(String, String)>::new();
+            let touched_albums = Arc::new(parking_lot::Mutex::new(BTreeSet::<(String, String)>::new()));
+            let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let progress_cb = Arc::new(parking_lot::Mutex::new(on_progress));
 
-            for (idx, t) in tracks.iter().enumerate() {
-                if cancel_flag.load(Ordering::Acquire) {
-                    break;
+            if total > 0 {
+                let num_workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2)
+                    .clamp(2, 4)
+                    .min(total);
+
+                let mut handles = Vec::with_capacity(num_workers);
+                for w_idx in 0..num_workers {
+                    let tracks = Arc::clone(&tracks);
+                    let db = Arc::clone(&db);
+                    let cancel_flag = Arc::clone(&cancel_flag);
+                    let touched = Arc::clone(&touched_albums);
+                    let cursor = Arc::clone(&next_idx);
+                    let done = Arc::clone(&completed);
+                    let cb = Arc::clone(&progress_cb);
+
+                    let handle = std::thread::Builder::new()
+                        .name(format!("vesper-r128-w{w_idx}"))
+                        .spawn(move || {
+                            loop {
+                                if cancel_flag.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                                let Some(t) = tracks.get(idx) else {
+                                    break;
+                                };
+                                let req = TrackRequest {
+                                    path: std::path::PathBuf::from(&t.path),
+                                    start_frame: t.cue_start_frame,
+                                    end_frame: t.cue_end_frame,
+                                    replay_gain_track_db: t.replay_gain_track_db,
+                                    replay_gain_album_db: t.replay_gain_album_db,
+                                    replay_gain_peak: t.replay_gain_peak,
+                                    iso_area: t.iso_area.clone(),
+                                    iso_track_index: t.iso_track_index,
+                                    iso_start_lsn: t.iso_start_lsn,
+                                    iso_end_lsn: t.iso_end_lsn,
+                                };
+                                if let Ok(res) = analyze_track_loudness_and_dr(&req) {
+                                    let _ = db.update_track_analysis(
+                                        t.id,
+                                        res.replay_gain_track_db,
+                                        res.true_peak_dbtp,
+                                        res.dr_score,
+                                    );
+                                    touched
+                                        .lock()
+                                        .insert((t.album.clone(), t.album_artist.clone()));
+                                }
+                                let analyzed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                (cb.lock())(AnalysisProgress {
+                                    analyzed,
+                                    total,
+                                    current_title: t.title.clone(),
+                                    running: true,
+                                });
+                            }
+                        });
+                    if let Ok(h) = handle {
+                        handles.push(h);
+                    }
                 }
-                on_progress(AnalysisProgress {
-                    analyzed: idx,
-                    total,
-                    current_title: t.title.clone(),
-                    running: true,
-                });
-
-                let req = TrackRequest {
-                    path: std::path::PathBuf::from(&t.path),
-                    start_frame: t.cue_start_frame,
-                    end_frame: t.cue_end_frame,
-                    replay_gain_track_db: t.replay_gain_track_db,
-                    replay_gain_album_db: t.replay_gain_album_db,
-                    replay_gain_peak: t.replay_gain_peak,
-                    iso_area: t.iso_area.clone(),
-                    iso_track_index: t.iso_track_index,
-                    iso_start_lsn: t.iso_start_lsn,
-                    iso_end_lsn: t.iso_end_lsn,
-                };
-                if let Ok(res) = analyze_track_loudness_and_dr(&req) {
-                    let _ = db.update_track_analysis(
-                        t.id,
-                        res.replay_gain_track_db,
-                        res.true_peak_dbtp,
-                        res.dr_score,
-                    );
-                    touched_albums.insert((t.album.clone(), t.album_artist.clone()));
+                for h in handles {
+                    let _ = h.join();
                 }
             }
 
-            for (album, artist) in touched_albums {
+            let albums: Vec<(String, String)> = touched_albums.lock().iter().cloned().collect();
+            for (album, artist) in albums {
                 let _ = db.update_album_analysis(&album, &artist);
             }
 
             is_running.store(false, Ordering::Release);
-            on_progress(AnalysisProgress {
-                analyzed: total,
+            let final_done = completed.load(Ordering::Relaxed);
+            (progress_cb.lock())(AnalysisProgress {
+                analyzed: if cancel_flag.load(Ordering::Acquire) {
+                    final_done
+                } else {
+                    total
+                },
                 total,
                 current_title: String::new(),
                 running: false,

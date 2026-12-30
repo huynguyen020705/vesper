@@ -229,9 +229,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.17_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.17_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.17_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.18_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.18_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.18_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v4 with a `.bak-v<N>` backup saved alongside the database.
@@ -261,6 +261,11 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.18 — Gapless/DSP Hardening, Live Updates, Virtualized Library & Lyrics Offset
+- **Audio Engine & Real-Time DSP:** Added zero-glitch live DSP updates (`DspPipeline::apply_live_config` for EQ, headroom, crossfeed, and convolution gain without stopping the audio stream) and split DSP slider persistence (`onValueChange` live / `onValueCommit` save); added `SeekMs` coalescing and lowered WASAPI `wait_for_event` timeout to `50 ms`; compensated `PartitionedConvolver`'s `2048`-frame startup latency in `process_interleaved()` and `flush()`; synchronized `PendingGaplessBoundary` with `PlayQueue` (`AudioEngineEvent::GaplessCommitted` + `committed_next_indices`) so ultra-short tracks (`< 600 ms`) and queue mutations stay aligned with audible output.
+- **Correctness, Virtual Tracks & Scaling:** Fixed `CommandPalette` (`Ctrl+K`) to search the entire library before capping rendered results; preserved playback `positionMs` on active/paused tag or cover edits via `player://track-metadata-updated` and `SmtcController::set_track_with_position`; expanded external `.cue` and SACD `.iso` virtual tracks on `Open With` / drag-and-drop; fixed separator-bounded & wildcard-escaped folder queries and switched `get_folder_tree()` to single-column SQL; fixed offline spectrogram inspection to respect `.cue` / `.iso` virtual track ranges; persisted post-tag-write `modified_secs` to prevent rescan loops; parallelized background R128/DR analysis (`2–4` worker threads); row-virtualized `AlbumGrid` with `@tanstack/react-virtual`.
+- **UX & Polish:** Moved Windows SMTC WinRT calls onto an async background worker (`vesper-smtc`) with update coalescing; guarded Taskbar Island event listeners for React StrictMode; replaced the 5-item playlist cap in track context menus with a scrollable **Add to Playlist** submenu; added synced lyrics `±0.25s` offset controls (atomic `[offset:...]` save for `.lrc` sidecars or in-session adjustment for embedded lyrics).
 
 ### v0.4.17 — Gapless/Convolution/DoP Polish, Batch I/O & Modular UI
 - **Audio Engine & DSP:** Eliminated silence gaps during same-format gapless upsampling by skipping `DspPipeline::flush()` when transitioning between matching stream formats; added `PartitionedConvolver::flush()` to emit full IR decay tails; enabled PCM → DSD via DoP v1.1 on WASAPI Exclusive (with safe PCM fallback warning) and upgraded `SigmaDeltaModulator` with an 8× windowed-sinc pre-upsampling stage (`352.8 / 384 kHz`); added live decoder reopen on `dsd_pcm` changes, zero-alloc WASAPI `drain_before_exit` hardware padding drain, and seek-boundary recovery during the final gapless ring-buffer tail.

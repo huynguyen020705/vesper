@@ -221,6 +221,7 @@ export interface LyricLine {
 export interface LyricsPayload {
   synced: boolean;
   source: string;
+  offsetMs?: number;
   lines: LyricLine[];
 }
 

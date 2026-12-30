@@ -37,6 +37,9 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 
@@ -442,18 +445,25 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                   {playlists.length > 0 && (
                     <>
                       <ContextMenuSeparator />
-                      {playlists.slice(0, 5).map((pl) => (
-                        <ContextMenuItem
-                          key={pl.id}
-                          onSelect={() => {
-                            void addTrackToPlaylist(pl.id, track.id);
-                            toast.success(`Added to "${pl.name}"`);
-                          }}
-                        >
+                      <ContextMenuSub>
+                        <ContextMenuSubTrigger>
                           <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
-                          <span className="truncate">Add to {pl.name}</span>
-                        </ContextMenuItem>
-                      ))}
+                          <span>Add to Playlist</span>
+                        </ContextMenuSubTrigger>
+                        <ContextMenuSubContent className="max-h-60 overflow-y-auto">
+                          {playlists.map((pl) => (
+                            <ContextMenuItem
+                              key={pl.id}
+                              onSelect={() => {
+                                void addTrackToPlaylist(pl.id, track.id);
+                                toast.success(`Added to "${pl.name}"`);
+                              }}
+                            >
+                              <span className="truncate">{pl.name}</span>
+                            </ContextMenuItem>
+                          ))}
+                        </ContextMenuSubContent>
+                      </ContextMenuSub>
                     </>
                   )}
                   <ContextMenuSeparator />

@@ -308,6 +308,7 @@ pub fn run() {
             commands::library::remove_track_from_playlist,
             commands::library::get_playlist_tracks,
             commands::library::get_lyrics,
+            commands::library::set_lyrics_offset,
             commands::library::get_embedded_lyrics,
             commands::library::start_loudness_scan,
             commands::library::cancel_loudness_scan,
@@ -418,6 +419,9 @@ fn spawn_event_bridge(
                     }
                     AudioEngineEvent::Error { message } => {
                         let _ = app.emit("audio://error", message);
+                    }
+                    AudioEngineEvent::GaplessCommitted { .. } => {
+                        app.state::<AppState>().on_gapless_committed();
                     }
                     AudioEngineEvent::TrackFinished { .. } => {
                         app.state::<AppState>().advance_on_track_finished(&app);

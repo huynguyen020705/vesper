@@ -3,5 +3,6 @@
 pub mod fft;
 
 pub use fft::{
-    compute_offline_spectrogram, RealtimeFftAnalyzer, SpectrogramData, FFT_BANDS, FFT_SIZE,
+    compute_offline_spectrogram, compute_offline_spectrogram_for_request, RealtimeFftAnalyzer,
+    SpectrogramData, FFT_BANDS, FFT_SIZE,
 };

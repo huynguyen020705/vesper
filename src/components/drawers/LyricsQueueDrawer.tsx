@@ -246,12 +246,15 @@ export function SyncedLyricsPanel({
   trackId,
   variant = "drawer",
   preloadedLyrics,
+  onLyricsUpdated,
 }: {
   trackId: number | null;
   variant?: "drawer" | "immersive" | "fullscreen";
   preloadedLyrics?: LyricsPayload | null;
+  onLyricsUpdated?: (next: LyricsPayload) => void;
 }) {
   const [fetchedLyrics, setFetchedLyrics] = useState<LyricsPayload | null>(null);
+  const [sessionOffsetMs, setSessionOffsetMs] = useState(0);
   const lyrics = preloadedLyrics !== undefined ? preloadedLyrics : fetchedLyrics;
   const currentTrackPath = usePlayerStore((s) =>
     s.currentTrack && s.currentTrack.id === trackId ? s.currentTrack.path : null,
@@ -259,7 +262,12 @@ export function SyncedLyricsPanel({
   const seek = usePlayerStore((s) => s.seek);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const activeRef = useRef<HTMLButtonElement | null>(null);
-  const clockMs = useSmoothClockMs(Boolean(lyrics?.synced), trackId);
+  const rawClockMs = useSmoothClockMs(Boolean(lyrics?.synced), trackId);
+  const clockMs = Math.max(0, rawClockMs - sessionOffsetMs);
+
+  useEffect(() => {
+    setSessionOffsetMs(0);
+  }, [trackId]);
 
   useEffect(() => {
     if (preloadedLyrics !== undefined) return;
@@ -285,6 +293,29 @@ export function SyncedLyricsPanel({
   useEffect(() => {
     containerRef.current?.scrollTo({ top: 0, behavior: "auto" });
   }, [trackId]);
+
+  const activeOffsetMs =
+    lyrics?.source === "lrc" ? (lyrics.offsetMs ?? 0) : sessionOffsetMs;
+
+  const adjustOffset = async (nextOffsetMs: number) => {
+    if (!lyrics || trackId === null) return;
+    const clamped = Math.max(-60_000, Math.min(60_000, Math.round(nextOffsetMs)));
+    if (lyrics.source === "lrc") {
+      try {
+        const updated = await api.setLyricsOffset(trackId, clamped, currentTrackPath);
+        if (updated) {
+          if (preloadedLyrics === undefined) {
+            setFetchedLyrics(updated);
+          }
+          onLyricsUpdated?.(updated);
+        }
+      } catch {
+        setSessionOffsetMs(clamped - (lyrics.offsetMs ?? 0));
+      }
+    } else {
+      setSessionOffsetMs(clamped);
+    }
+  };
 
   const activeIdx =
     lyrics?.synced
@@ -323,72 +354,125 @@ export function SyncedLyricsPanel({
   }
 
   return (
-    <div
-      ref={containerRef}
-      className={cn(
-        "overflow-y-auto overscroll-contain no-scrollbar px-3",
-        fullscreen
-          ? "h-full py-[28vh] space-y-6 text-left"
-          : immersive
-            ? "h-full py-[20vh] space-y-4 text-left"
-            : "max-h-[54vh] py-4 space-y-2.5 text-center",
-      )}
-    >
-      {lyrics.lines.map((line, idx) => {
-        const active = idx === activeIdx;
-        const past = activeIdx >= 0 && idx < activeIdx;
-        const nextTimeMs =
-          lyrics.lines.slice(idx + 1).find((l) => l.timeMs !== null)?.timeMs ?? null;
-
-        return (
+    <div className={cn("relative flex flex-col", immersive ? "h-full min-h-0" : "")}>
+      {lyrics.synced && (
+        <div
+          className={cn(
+            "flex items-center gap-1 text-[10.5px] tabular-mono text-[#8A8F98] select-none",
+            immersive ? "justify-end px-3 pb-1 shrink-0" : "justify-center pb-1.5",
+          )}
+        >
           <button
-            key={`${idx}-${line.timeMs ?? "u"}`}
-            ref={active ? activeRef : undefined}
             type="button"
-            onClick={() => {
-              if (line.timeMs !== null) void seek(line.timeMs);
-            }}
-            className={cn(
-              "block w-full rounded-lg transition-all duration-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#818CF8]/60",
-              fullscreen
-                ? cn(
-                    "px-4 py-1 text-left leading-tight tracking-[-0.02em]",
-                    active
-                      ? "text-[34px] font-semibold"
-                      : past
-                        ? "text-[24px] font-medium text-[#8A8F98]/38 hover:text-[#F3F4F6]/80"
-                        : "text-[24px] font-medium text-[#8A8F98]/58 hover:text-[#F3F4F6]/88",
-                  )
-                : immersive
-                  ? cn(
-                      "px-3 py-1 text-left leading-snug tracking-[-0.015em]",
-                      active
-                        ? "text-[26px] font-semibold"
-                        : past
-                          ? "text-[19px] font-medium text-[#8A8F98]/42 hover:text-[#F3F4F6]/85"
-                          : "text-[19px] font-medium text-[#8A8F98]/62 hover:text-[#F3F4F6]/90",
-                    )
-                  : cn(
-                      "px-3 py-1 text-center",
-                      active
-                        ? "text-[16.5px] font-semibold"
-                        : "text-[13.5px] text-[#8A8F98]/70 hover:text-[#F3F4F6]",
-                    ),
-            )}
+            onClick={() => void adjustOffset(activeOffsetMs - 250)}
+            className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 hover:bg-white/[0.08] hover:text-[#F3F4F6] transition-colors"
+            title={
+              lyrics.source === "lrc"
+                ? "Shift .lrc earlier by 250 ms (saved to file)"
+                : "Shift lyrics earlier by 250 ms (session only)"
+            }
           >
-            {active && lyrics.synced ? (
-              <WordSweepLine
-                line={line}
-                nextLineTimeMs={nextTimeMs}
-                clockMs={clockMs}
-                variant={variant}
-              />
-            ) : (
-              line.text || "·"
-            )}
+            -0.25s
           </button>
-        );
-      })}
+          <button
+            type="button"
+            onClick={() => void adjustOffset(0)}
+            className={cn(
+              "min-w-[52px] rounded px-1.5 py-0.5 text-center transition-colors",
+              activeOffsetMs !== 0
+                ? "border border-[#818CF8]/40 bg-[#818CF8]/12 text-[#C7D2FE] hover:bg-[#818CF8]/20"
+                : "text-[#5B6069] hover:text-[#8A8F98]",
+            )}
+            title="Reset lyric timing offset to 0 ms"
+          >
+            {activeOffsetMs === 0
+              ? "0.00s"
+              : `${activeOffsetMs > 0 ? "+" : ""}${(activeOffsetMs / 1000).toFixed(2)}s`}
+          </button>
+          <button
+            type="button"
+            onClick={() => void adjustOffset(activeOffsetMs + 250)}
+            className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 hover:bg-white/[0.08] hover:text-[#F3F4F6] transition-colors"
+            title={
+              lyrics.source === "lrc"
+                ? "Shift .lrc later by 250 ms (saved to file)"
+                : "Shift lyrics later by 250 ms (session only)"
+            }
+          >
+            +0.25s
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={containerRef}
+        className={cn(
+          "overflow-y-auto overscroll-contain no-scrollbar px-3",
+          fullscreen
+            ? "flex-1 min-h-0 py-[28vh] space-y-6 text-left"
+            : immersive
+              ? "flex-1 min-h-0 py-[20vh] space-y-4 text-left"
+              : "max-h-[54vh] py-4 space-y-2.5 text-center",
+        )}
+      >
+        {lyrics.lines.map((line, idx) => {
+          const active = idx === activeIdx;
+          const past = activeIdx >= 0 && idx < activeIdx;
+          const nextTimeMs =
+            lyrics.lines.slice(idx + 1).find((l) => l.timeMs !== null)?.timeMs ?? null;
+
+          return (
+            <button
+              key={`${idx}-${line.timeMs ?? "u"}`}
+              ref={active ? activeRef : undefined}
+              type="button"
+              onClick={() => {
+                if (line.timeMs !== null) {
+                  void seek(Math.max(0, line.timeMs + (lyrics.source === "lrc" ? 0 : sessionOffsetMs)));
+                }
+              }}
+              className={cn(
+                "block w-full rounded-lg transition-all duration-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#818CF8]/60",
+                fullscreen
+                  ? cn(
+                      "px-4 py-1 text-left leading-tight tracking-[-0.02em]",
+                      active
+                        ? "text-[34px] font-semibold"
+                        : past
+                          ? "text-[24px] font-medium text-[#8A8F98]/38 hover:text-[#F3F4F6]/80"
+                          : "text-[24px] font-medium text-[#8A8F98]/58 hover:text-[#F3F4F6]/88",
+                    )
+                  : immersive
+                    ? cn(
+                        "px-3 py-1 text-left leading-snug tracking-[-0.015em]",
+                        active
+                          ? "text-[26px] font-semibold"
+                          : past
+                            ? "text-[19px] font-medium text-[#8A8F98]/42 hover:text-[#F3F4F6]/85"
+                            : "text-[19px] font-medium text-[#8A8F98]/62 hover:text-[#F3F4F6]/90",
+                      )
+                    : cn(
+                        "px-3 py-1 text-center",
+                        active
+                          ? "text-[16.5px] font-semibold"
+                          : "text-[13.5px] text-[#8A8F98]/70 hover:text-[#F3F4F6]",
+                      ),
+              )}
+            >
+              {active && lyrics.synced ? (
+                <WordSweepLine
+                  line={line}
+                  nextLineTimeMs={nextTimeMs}
+                  clockMs={clockMs}
+                  variant={variant}
+                />
+              ) : (
+                line.text || "·"
+              )}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

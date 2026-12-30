@@ -73,6 +73,22 @@ impl Bs2bCrossfeed {
         }
     }
 
+    /// Updates BS2B parameters live, preserving delay states when staying enabled.
+    pub fn update(&mut self, sample_rate: u32, config: CrossfeedConfig) {
+        let was_enabled = self.enabled;
+        let fresh = Self::new(sample_rate, config);
+        self.enabled = fresh.enabled;
+        self.a0_lo = fresh.a0_lo;
+        self.b1_lo = fresh.b1_lo;
+        self.a0_hi = fresh.a0_hi;
+        self.a1_hi = fresh.a1_hi;
+        self.b1_hi = fresh.b1_hi;
+        self.gain = fresh.gain;
+        if was_enabled != self.enabled {
+            self.reset();
+        }
+    }
+
     /// True if crossfeed processing is active.
     pub const fn is_enabled(&self) -> bool {
         self.enabled

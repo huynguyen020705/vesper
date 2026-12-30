@@ -347,8 +347,14 @@ fn position_ms_consistent_under_upsampling_and_seek() {
     assert!(playing, "engine should enter Playing state");
 
     engine.seek(1500);
-    thread::sleep(Duration::from_millis(250));
-    let pos = engine.position_ms();
+    let mut pos = 0u64;
+    for _ in 0..30 {
+        thread::sleep(Duration::from_millis(20));
+        pos = engine.position_ms();
+        if pos >= 1400 {
+            break;
+        }
+    }
     assert!(
         (1400..=2400).contains(&pos),
         "position_ms after seek(1500) under upsampling should be ~1500-1800ms, got {pos}ms"
@@ -391,8 +397,14 @@ fn mid_track_switch_after_seek_resets_position_to_zero() {
     assert!(playing, "engine should enter Playing state for track A");
 
     engine.seek(1500);
-    thread::sleep(Duration::from_millis(200));
-    let pos_a = engine.position_ms();
+    let mut pos_a = 0u64;
+    for _ in 0..30 {
+        thread::sleep(Duration::from_millis(20));
+        pos_a = engine.position_ms();
+        if pos_a >= 1400 {
+            break;
+        }
+    }
     assert!(
         pos_a >= 1400,
         "expected track A position >= 1400ms after seek, got {pos_a}ms"

@@ -1,6 +1,6 @@
 //! Shared Tauri managed application state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -64,6 +64,9 @@ pub struct QueueSnapshot {
 pub struct PlayQueue {
     pub entries: Vec<QueueEntry>,
     pub current_index: Option<usize>,
+    /// FIFO queue indices already handed to the decoder/ringbuf ahead of `current_index`
+    /// while waiting for `TrackFinished` to fire at the DAC boundary.
+    pub committed_next_indices: VecDeque<usize>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     shuffle_next: Option<usize>,
@@ -75,6 +78,7 @@ impl Default for PlayQueue {
         Self {
             entries: Vec::new(),
             current_index: None,
+            committed_next_indices: VecDeque::new(),
             shuffle: false,
             repeat: RepeatMode::Off,
             shuffle_next: None,
@@ -90,6 +94,7 @@ impl PlayQueue {
         Self {
             entries: Vec::new(),
             current_index: None,
+            committed_next_indices: VecDeque::new(),
             shuffle: false,
             repeat: RepeatMode::Off,
             shuffle_next: None,
@@ -114,6 +119,7 @@ impl PlayQueue {
         let len = entries.len();
         self.entries = entries;
         self.current_index = (len > 0).then(|| start_index.min(len - 1));
+        self.committed_next_indices.clear();
         self.shuffle_next = None;
     }
 
@@ -128,7 +134,26 @@ impl PlayQueue {
             })
             .collect();
         self.current_index = (len > 0).then(|| start_index.min(len - 1));
+        self.committed_next_indices.clear();
         self.shuffle_next = None;
+    }
+
+    /// Clears all pending ringbuf-committed gapless indices (e.g., on Stop/Seek/manual jump).
+    pub fn clear_committed(&mut self) {
+        self.committed_next_indices.clear();
+    }
+
+    /// Returns `true` if `index` is the currently audible track or already committed to `ringbuf`.
+    pub fn is_locked_index(&self, index: usize) -> bool {
+        self.current_index == Some(index) || self.committed_next_indices.contains(&index)
+    }
+
+    /// Effective tail index (the last track already committed to `ringbuf`, else `current_index`).
+    fn committed_tail(&self) -> Option<usize> {
+        self.committed_next_indices
+            .back()
+            .copied()
+            .or(self.current_index)
     }
 
     /// Returns `true` if `track_ids` matches the exact sequence currently in the queue.
@@ -141,27 +166,39 @@ impl PlayQueue {
                 .all(|(entry, id)| entry.track.id == *id)
     }
 
-    /// Inserts a `User` track immediately after `current_index` (or appends when stopped).
+    /// Inserts a `User` track immediately after the active / last-committed track so
+    /// *Play Next* never desyncs already-buffered gapless audio from the queue UI.
     pub fn insert_next_user(&mut self, track: TrackRecord) {
         let entry = QueueEntry {
             track,
             origin: QueueOrigin::User,
         };
-        match self.current_index {
-            Some(idx) if idx < self.entries.len() => self.entries.insert(idx + 1, entry),
-            _ => self.entries.push(entry),
+        let insert_at = match self.committed_tail() {
+            Some(idx) if idx < self.entries.len() => idx + 1,
+            _ => self.entries.len(),
+        };
+        self.entries.insert(insert_at, entry);
+        if let Some(cur) = self.current_index
+            && insert_at <= cur
+        {
+            self.current_index = Some(cur + 1);
+        }
+        for c in &mut self.committed_next_indices {
+            if insert_at <= *c {
+                *c += 1;
+            }
         }
         self.shuffle_next = None;
     }
 
     /// Inserts a `User` track at the end of the contiguous upcoming `User` block,
-    /// strictly before the first upcoming `AutoDj` track.
+    /// strictly after any committed tracks and before the first upcoming `AutoDj` track.
     pub fn insert_last_user(&mut self, track: TrackRecord) {
         let entry = QueueEntry {
             track,
             origin: QueueOrigin::User,
         };
-        let start = self.current_index.map(|i| i + 1).unwrap_or(0);
+        let start = self.committed_tail().map(|i| i + 1).unwrap_or(0);
         let mut insert_at = start.min(self.entries.len());
         while insert_at < self.entries.len()
             && self.entries[insert_at].origin == QueueOrigin::User
@@ -169,10 +206,15 @@ impl PlayQueue {
             insert_at += 1;
         }
         self.entries.insert(insert_at, entry);
+        for c in &mut self.committed_next_indices {
+            if insert_at <= *c {
+                *c += 1;
+            }
+        }
         self.shuffle_next = None;
     }
 
-    /// Removes the entry at `index`, keeping `current_index` aligned.
+    /// Removes the entry at `index`, keeping `current_index` and committed indices aligned.
     pub fn remove_entry(&mut self, index: usize) -> Option<QueueEntry> {
         if index >= self.entries.len() {
             return None;
@@ -187,41 +229,74 @@ impl PlayQueue {
                 self.current_index = Some(self.entries.len() - 1);
             }
         }
+        self.committed_next_indices.retain(|&c| c != index);
+        for c in &mut self.committed_next_indices {
+            if *c > index {
+                *c -= 1;
+            }
+        }
         self.shuffle_next = None;
         Some(removed)
     }
 
-    /// Trims history entries strictly before `current_index` down to `retain_history`,
-    /// updating `current_index` accurately. Returns the number of entries removed.
+    /// Trims history entries strictly before `min(current_index, committed_next_indices)` down
+    /// to `retain_history`, updating indices accurately. Returns the number of entries removed.
     pub fn trim_history(&mut self, retain_history: usize) -> usize {
         let Some(cur) = self.current_index else {
             return 0;
         };
-        if cur <= retain_history {
+        let guard_idx = self
+            .committed_next_indices
+            .iter()
+            .copied()
+            .min()
+            .map_or(cur, |m| m.min(cur));
+        if guard_idx <= retain_history {
             return 0;
         }
-        let drop_count = cur - retain_history;
+        let drop_count = guard_idx - retain_history;
         self.entries.drain(0..drop_count);
         self.current_index = Some(cur - drop_count);
+        for c in &mut self.committed_next_indices {
+            *c -= drop_count;
+        }
         self.shuffle_next = None;
         drop_count
     }
 
-    /// Removes all upcoming `AutoDj` entries strictly after `current_index`,
-    /// preserving all `User` entries. Returns the number of entries removed.
+    /// Removes all upcoming `AutoDj` entries strictly after `current_index` (except any entry
+    /// already committed to the ring buffer), preserving all `User` entries.
     pub fn clear_upcoming_auto_dj(&mut self) -> usize {
         let before = self.entries.len();
         let cur = self.current_index;
-        let mut idx = 0usize;
-        self.entries.retain(|entry| {
-            let keep = match cur {
-                Some(c) if idx > c => entry.origin != QueueOrigin::AutoDj,
-                None => entry.origin != QueueOrigin::AutoDj,
-                _ => true,
+        let old_entries = std::mem::take(&mut self.entries);
+        let mut new_entries = Vec::with_capacity(old_entries.len());
+        let mut index_map = vec![None::<usize>; old_entries.len()];
+        for (idx, entry) in old_entries.into_iter().enumerate() {
+            let locked = self.committed_next_indices.contains(&idx);
+            let keep = if locked {
+                true
+            } else {
+                match cur {
+                    Some(c) if idx > c => entry.origin != QueueOrigin::AutoDj,
+                    None => entry.origin != QueueOrigin::AutoDj,
+                    _ => true,
+                }
             };
-            idx += 1;
-            keep
-        });
+            if keep {
+                index_map[idx] = Some(new_entries.len());
+                new_entries.push(entry);
+            }
+        }
+        self.entries = new_entries;
+        self.current_index = cur.and_then(|c| index_map.get(c).copied().flatten());
+        let mut next_committed = VecDeque::with_capacity(self.committed_next_indices.len());
+        for old_idx in self.committed_next_indices.drain(..) {
+            if let Some(Some(mapped)) = index_map.get(old_idx) {
+                next_committed.push_back(*mapped);
+            }
+        }
+        self.committed_next_indices = next_committed;
         self.shuffle_next = None;
         before - self.entries.len()
     }
@@ -240,16 +315,19 @@ impl PlayQueue {
         self.shuffle_next = None;
     }
 
-    /// Computes the next track index respecting `repeat` and `shuffle` without advancing.
+    /// Computes the next track index after `base` respecting `repeat` and `shuffle`.
     ///
     /// When `shuffle` is enabled, the chosen index is cached in `shuffle_next` so
-    /// `sync_gapless_preload()` and `TrackFinished` always agree on the same track.
-    pub fn peek_next_index(&mut self) -> Option<usize> {
+    /// `sync_gapless_preload()` and `commit_next_gapless()` / `TrackFinished` agree.
+    pub fn peek_next_index_from(&mut self, base: Option<usize>) -> Option<usize> {
         let len = self.entries.len();
         if len == 0 {
             return None;
         }
-        let cur = self.current_index?;
+        let cur = base?;
+        if cur >= len {
+            return None;
+        }
         if self.repeat == RepeatMode::One {
             return Some(cur);
         }
@@ -276,10 +354,26 @@ impl PlayQueue {
         }
     }
 
+    /// Computes the next track index after `current_index` respecting `repeat` and `shuffle`.
+    pub fn peek_next_index(&mut self) -> Option<usize> {
+        self.peek_next_index_from(self.current_index)
+    }
+
+    /// Records the next gapless track as committed to the ring buffer (ahead of `TrackFinished`)
+    /// so ultra-short tracks (`< 600 ms`) can immediately preload the track after them.
+    pub fn commit_next_gapless(&mut self) -> Option<usize> {
+        let base = self.committed_tail();
+        let next = self.peek_next_index_from(base)?;
+        self.committed_next_indices.push_back(next);
+        self.shuffle_next = None;
+        Some(next)
+    }
+
     /// Advances `current_index` to the next track index and clears any cached shuffle pick.
     pub fn advance_to_next_index(&mut self) -> Option<usize> {
         let next = self.peek_next_index()?;
         self.current_index = Some(next);
+        self.committed_next_indices.clear();
         self.shuffle_next = None;
         Some(next)
     }
@@ -421,7 +515,8 @@ impl AppState {
     }
 
     /// Reloads updated metadata/cover paths from SQLite into matching entries in `self.queue`,
-    /// refreshing SMTC and emitting `player://track-changed` / `player://queue-updated`.
+    /// preserving the live playback position on SMTC and emitting `player://track-metadata-updated`
+    /// (instead of `player://track-changed`) so Seekbar & Synced Lyrics never jump back to `0`.
     pub fn refresh_queue_tracks_from_db(&self, app: &AppHandle, updated_ids: &[i64]) {
         if updated_ids.is_empty() {
             return;
@@ -452,12 +547,54 @@ impl AppState {
         }
 
         if let Some(cur) = current_updated {
-            self.smtc.set_track(&cur);
-            let _ = app.emit("player://track-changed", &cur);
+            let pos_ms = if self.engine.state() == PlaybackState::Stopped
+                && self.has_restored_session.load(Ordering::Acquire)
+            {
+                self.restored_position_ms.load(Ordering::Acquire)
+            } else {
+                self.engine.position_ms()
+            };
+            self.smtc.set_track_with_position(&cur, pos_ms);
+            let _ = app.emit("player://track-metadata-updated", &cur);
         }
         if any_changed {
             self.emit_queue_updated(app);
         }
+    }
+
+    /// Resolves a full [`TrackRequest`] (preserving `.cue` / SACD `.iso` virtual selectors)
+    /// for offline spectrogram inspection.
+    pub fn resolve_track_request(
+        &self,
+        track_id: i64,
+        explicit_path: Option<&str>,
+    ) -> Result<TrackRequest, String> {
+        if track_id > 0
+            && let Ok(Some(t)) = self.db.get_track_by_id(track_id)
+        {
+            return Ok(track_to_request(&t));
+        }
+        if let Some(req) = self
+            .queue
+            .lock()
+            .entries
+            .iter()
+            .find(|e| e.track.id == track_id)
+            .map(|e| track_to_request(&e.track))
+            && req.path.exists()
+        {
+            return Ok(req);
+        }
+        if let Some(p) = explicit_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                let pb = PathBuf::from(trimmed);
+                if pb.exists() {
+                    return Ok(TrackRequest::from_path(pb));
+                }
+            }
+        }
+        Err("track not found".to_owned())
     }
 
     /// Clears the lazy restored-session marker once live playback begins or replaces the queue.
@@ -556,15 +693,27 @@ impl AppState {
         let _ = app.emit("player://queue-updated", snap);
     }
 
-    /// Updates gapless preload for the upcoming track in the queue.
+    /// Updates gapless preload for the track following the last ringbuf-committed entry (or current).
     pub fn sync_gapless_preload(&self) {
         let next_req = {
             let mut q = self.queue.lock();
-            q.peek_next_index()
+            let base = q.committed_tail();
+            q.peek_next_index_from(base)
                 .and_then(|idx| q.entries.get(idx))
                 .map(|e| track_to_request(&e.track))
         };
         let _ = self.engine.preload_next(next_req);
+    }
+
+    /// Invoked immediately when `AudioEngineEvent::GaplessCommitted` fires: records the
+    /// already-buffered next track in `PlayQueue` and immediately preloads the track after it
+    /// so ultra-short tracks (`< 600 ms`) chain cleanly without stopping playback.
+    pub fn on_gapless_committed(&self) {
+        let committed = self.queue.lock().commit_next_gapless();
+        if committed.is_some() {
+            let _ = self.maintain_auto_dj_queue(None);
+            self.sync_gapless_preload();
+        }
     }
 
     /// Trims history and replenishes upcoming `AutoDj` entries when Auto-DJ is enabled.
@@ -637,9 +786,21 @@ impl AppState {
 
         let next_track = {
             let mut q = self.queue.lock();
-            q.advance_to_next_index()
-                .and_then(|idx| q.entries.get(idx))
-                .map(|e| e.track.clone())
+            if let Some(idx) = q.committed_next_indices.pop_front() {
+                if idx < q.entries.len() {
+                    q.current_index = Some(idx);
+                    q.shuffle_next = None;
+                    q.entries.get(idx).map(|e| e.track.clone())
+                } else {
+                    q.advance_to_next_index()
+                        .and_then(|i| q.entries.get(i))
+                        .map(|e| e.track.clone())
+                }
+            } else {
+                q.advance_to_next_index()
+                    .and_then(|idx| q.entries.get(idx))
+                    .map(|e| e.track.clone())
+            }
         };
 
         let _ = self.maintain_auto_dj_queue(None);
@@ -664,9 +825,21 @@ impl AppState {
 
         let next_track = {
             let mut q = self.queue.lock();
-            q.advance_to_next_index()
-                .and_then(|idx| q.entries.get(idx))
-                .map(|e| e.track.clone())
+            if let Some(idx) = q.committed_next_indices.pop_front() {
+                if idx < q.entries.len() {
+                    q.current_index = Some(idx);
+                    q.shuffle_next = None;
+                    q.entries.get(idx).map(|e| e.track.clone())
+                } else {
+                    q.advance_to_next_index()
+                        .and_then(|i| q.entries.get(i))
+                        .map(|e| e.track.clone())
+                }
+            } else {
+                q.advance_to_next_index()
+                    .and_then(|idx| q.entries.get(idx))
+                    .map(|e| e.track.clone())
+            }
         };
 
         let Some(track) = next_track else {
@@ -702,6 +875,7 @@ impl AppState {
                 return Ok(None);
             };
             q.current_index = Some(idx);
+            q.clear_committed();
             q.invalidate_shuffle_next();
             q.entries.get(idx).map(|e| e.track.clone())
         };
@@ -905,5 +1079,59 @@ mod tests {
 
         let next_peek = q.peek_next_index().expect("next shuffle pick");
         assert_ne!(next_peek, advanced);
+    }
+
+    #[test]
+    fn short_track_gapless_chain_and_insert_next_keep_indices_aligned() {
+        let mut q = PlayQueue::new_with_seed(7);
+        // Tracks: A(1), B(2, <200ms), C(3), D(4)
+        q.set_user_queue(
+            vec![
+                mk_track(1, "A"),
+                mk_track(2, "B-short"),
+                mk_track(3, "C"),
+                mk_track(4, "D"),
+            ],
+            0,
+        );
+
+        // Orchestrator commits B into ringbuf while A is still playing.
+        let c1 = q.commit_next_gapless();
+        assert_eq!(c1, Some(1));
+        assert!(q.is_locked_index(0));
+        assert!(q.is_locked_index(1));
+        assert!(!q.is_locked_index(2));
+
+        // B is so short it also commits C before TrackFinished(A) arrives.
+        let c2 = q.commit_next_gapless();
+        assert_eq!(c2, Some(2));
+        assert_eq!(
+            q.committed_next_indices.iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // Inserting Play Next (99) during active boundary must go AFTER committed C (index 3),
+        // keeping A(0), B(1), C(2) locked and intact.
+        q.insert_next_user(mk_track(99, "PlayNext"));
+        let ids: Vec<i64> = q.entries.iter().map(|e| e.track.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 99, 4]);
+        assert_eq!(q.current_index, Some(0));
+        assert_eq!(
+            q.committed_next_indices.iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // History trim must never delete A(0) or committed B(1)/C(2).
+        assert_eq!(q.trim_history(0), 0);
+
+        // Popping TrackFinished(A) advances cleanly to B(1), then TrackFinished(B) to C(2).
+        let idx_b = q.committed_next_indices.pop_front().expect("pop B");
+        q.current_index = Some(idx_b);
+        assert_eq!(q.current().map(|t| t.id), Some(2));
+
+        let idx_c = q.committed_next_indices.pop_front().expect("pop C");
+        q.current_index = Some(idx_c);
+        assert_eq!(q.current().map(|t| t.id), Some(3));
+        assert_eq!(q.peek_next_index(), Some(3)); // PlayNext (id 99) plays right after C!
     }
 }
