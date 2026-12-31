@@ -341,6 +341,10 @@ impl TaskbarIslandController {
         Self::default()
     }
 
+    pub fn is_actually_visible(&self) -> bool {
+        self.runtime.lock().actually_visible
+    }
+
     pub fn shutdown(&self) {
         let mut rt = self.runtime.lock();
         rt.stop_watcher = true;

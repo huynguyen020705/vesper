@@ -229,12 +229,12 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.21_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.21_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.21_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.22_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.22_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.22_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
-> **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v4 with a `.bak-v<N>` backup saved alongside the database.
+> **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v5 with a `.bak-v<N>` backup saved alongside the database.
 
 ---
 
@@ -250,7 +250,7 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 | `N` | Toggle Now Playing view |
 | `F` | Toggle Fullscreen *(inside Now Playing)* |
 | `E` | Toggle WASAPI Exclusive / Shared mode |
-| `M` | Mute / Unmute *(Shared mode)* |
+| `M` | Mute / Unmute *(Shared, Hardware & 64-bit Software Volume)* |
 | `O` | Open Audio Output, Memory Play, DSD & **Tray & Island** drawer |
 | `S` | Open Signal Path & Spectrogram drawer |
 | `G` | Open DSP Studio drawer (EQ / Headroom / Convolution / BS2B) |
@@ -261,6 +261,11 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.22 — Exclude from Auto-DJ, Resilience, SACD Framing & Background Efficiency
+- **Exclude from Auto-DJ (SQLite v5):** Added per-track and per-album exclusion (`exclude_from_auto_dj` column + `idx_tracks_exclude_auto_dj`, automatic `.bak-v4` migration backup, preserved across rescans), strict filtering across both `Track` and `Album` Auto-DJ units, immediate removal of matching upcoming Auto-DJ entries (`PlayQueue::remove_upcoming_auto_dj_by_ids`), ContextMenu / Album Detail toggles and `Ban` badges, and a collapsible **Excluded Tracks** list with **Restore** buttons inside the Auto-DJ drawer.
+- **Data Safety, Hardware Resilience & SACD:** Updated `LibraryDb::prune_missing_files()` to release the DB lock before filesystem checks and protect tracks under offline `watched_folders` (USB HDD / NAS); added orphan `.cue` virtual track cleanup on rescan when a `.cue` sheet is removed while backing audio remains; added `LostSession` recovery so `Resume` / `SeekMs` restore the exact audible position after USB DAC hot-unplug/reconnect; implemented strict Scarlet Book 2048-byte sector header extraction (`extract_scarlet_book_sector_audio`) and `SACDTTxt` `u16` BE offset-table title parsing; hardened global shortcuts with modifier/modal/drawer guards and smart `M` mute/unmute across `WasapiShared`, `HardwareEndpoint`, and `Software64BitDithered`.
+- **Performance, Idle CPU & Gapless:** Switched idle/paused `vesper-audio-orch` to zero-wakeup `crossbeam_channel::select!` with adaptive `4..=12 ms` ringbuf backpressure; added `try_preload_track_abortable` to cancel stale foreground Memory Play preloads on rapid track changes; updated `vesper-fft-stream` to park on `fft_wake.wait()` with shutdown checks; initialized Taskbar Island `islandVisible` to `false` synced via `ui://island-visibility`; added `DEVICE_RATE_CACHE` invalidated on `DeviceNotification`; added incremental folder cover art sync without Force Rescan; hoisted `Intl.Collator` out of sort loops; enabled same-rate 16-bit ↔ 24-bit gapless swaps without tearing down the DAC stream.
 
 ### v0.4.21 — DSP/Decoder Accuracy, Performance, Security & UI Polish
 - **Audio, DSP & Decoders:** Added IR sample-rate gain compensation (`info.sample_rate / target_rate`) in `PartitionedConvolver::from_config()` preserving unity DC gain across resampled IRs; added zero-alloc DoP v1.1 silence (`fill_silence_or_dop` / `sync_dop_phase`) across all 4 WASAPI silence sites with frame-aligned initial priming; fixed 4 WavPack issues (`rate_shift` & multi-channel non-final DSD block assembly, compact `CompactWvPcm` eliminating dual buffers and the 32-bit float `-48 dB` mismatch, `.cue` windowing, `is_memory_cached() -> true`); fixed SACD ISO premature EOF via `pending_dsd` carry-over; upgraded `DsdDecoder` with 64 KiB `BufReader`, reusable `planar_scratch`, and `.cue` bounds; aligned `TpdfDither` quantization scale to `2^(N-1)`.

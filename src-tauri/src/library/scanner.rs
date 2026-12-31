@@ -68,12 +68,12 @@ pub fn scan_folders_with_options(
     } else {
         db.get_iso_modified_map().unwrap_or_default()
     };
-    let mut cover_cache = HashMap::<PathBuf, Option<String>>::new();
-    let mut get_folder_cover = |dir: &Path| -> Option<String> {
+    let mut cover_cache = HashMap::<PathBuf, (Option<String>, i64)>::new();
+    let mut get_folder_cover_meta = |dir: &Path| -> (Option<String>, i64) {
         if let Some(cached) = cover_cache.get(dir) {
             return cached.clone();
         }
-        let found = find_folder_cover(dir, covers_dir);
+        let found = find_folder_cover_with_mtime(dir, covers_dir);
         cover_cache.insert(dir.to_path_buf(), found.clone());
         found
     };
@@ -87,17 +87,32 @@ pub fn scan_folders_with_options(
         found
     };
     let existing_booklets = db.get_booklet_map().unwrap_or_default();
+    let existing_covers = db.get_cover_map().unwrap_or_default();
+    let all_cue_paths: Vec<String> = db
+        .get_cue_modified_map()
+        .unwrap_or_default()
+        .into_keys()
+        .collect();
     let mut booklet_updates = Vec::<(String, Option<String>)>::new();
+    let mut cover_updates = Vec::<(String, Option<String>)>::new();
 
     let mut cue_files = Vec::<PathBuf>::new();
     let mut iso_files = Vec::<PathBuf>::new();
     let mut audio_files = Vec::<PathBuf>::new();
+    let mut online_roots = Vec::<String>::new();
 
     for folder in folders {
         let root = Path::new(folder);
         if !root.exists() {
             continue;
         }
+        online_roots.push(
+            folder
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase(),
+        );
         for entry in WalkDir::new(root).follow_links(true).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() {
                 continue;
@@ -182,7 +197,7 @@ pub fn scan_folders_with_options(
             // Clear stale CUE rows for this audio file before inserting the updated sheet.
             let _ = db.delete_cue_tracks_for_path(&audio_key);
             let folder_cover = folder_cover_opt
-                .get_or_insert_with(|| cue_path.parent().and_then(&mut get_folder_cover))
+                .get_or_insert_with(|| cue_path.parent().and_then(|d| get_folder_cover_meta(d).0))
                 .clone();
             let detected_booklet = audio_file.parent().and_then(&mut get_album_booklet);
 
@@ -264,7 +279,7 @@ pub fn scan_folders_with_options(
         let Ok(iso_tracks) = parse_sacd_iso_tracks(iso_path) else {
             continue;
         };
-        let folder_cover = iso_path.parent().and_then(&mut get_folder_cover);
+        let folder_cover = iso_path.parent().and_then(|d| get_folder_cover_meta(d).0);
         let iso_booklet = iso_path.parent().and_then(&mut get_album_booklet);
         for st in iso_tracks {
             batch.push(NewTrack {
@@ -302,6 +317,35 @@ pub fn scan_folders_with_options(
         }
     }
 
+    // 1c. Delete orphaned `.cue` virtual tracks whose `.cue` file was removed while the
+    // backing `.wav`/`.flac` remains inside an online watched folder.
+    let cue_ref_norm: HashSet<String> = cue_referenced
+        .iter()
+        .map(|p| {
+            p.to_string_lossy()
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        })
+        .collect();
+    for cue_audio_path in &all_cue_paths {
+        let norm = cue_audio_path
+            .trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        let is_online = online_roots.iter().any(|r| {
+            norm == *r
+                || norm
+                    .strip_prefix(r.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\'))
+        });
+        if is_online && !cue_ref_norm.contains(&norm) {
+            let _ = db.delete_cue_tracks_for_path(cue_audio_path);
+        }
+    }
+
     // 2. Index standalone audio files not already expanded by a `.cue` sheet.
     for path in &audio_files {
         scanned += 1;
@@ -315,7 +359,7 @@ pub fn scan_folders_with_options(
             continue;
         }
         // Incremental scan: skip standalone files whose on-disk mtime matches SQLite,
-        // while still syncing newly added or removed album booklets via the directory cache.
+        // while still syncing newly added or removed album booklets & folder covers via cache.
         if !force_rescan {
             let path_key = path.to_string_lossy().into_owned();
             let modified_secs = fs::metadata(path)
@@ -329,7 +373,22 @@ pub fn scan_folders_with_options(
             {
                 let detected = path.parent().and_then(&mut get_album_booklet);
                 if existing_booklets.get(&path_key).cloned().flatten() != detected {
-                    booklet_updates.push((path_key, detected));
+                    booklet_updates.push((path_key.clone(), detected));
+                }
+                if let Some(parent) = path.parent() {
+                    let (detected_cover, cover_mtime) = get_folder_cover_meta(parent);
+                    if let Some(ref new_cov) = detected_cover {
+                        let cur_cov = existing_covers.get(&path_key).and_then(|c| c.as_deref());
+                        let missing_cache = cur_cov.is_some_and(|c| !Path::new(c).exists());
+                        let should_sync = cur_cov.is_none()
+                            || missing_cache
+                            || (cover_mtime > modified_secs
+                                && cur_cov != Some(new_cov.as_str())
+                                && !has_embedded_front_cover(path));
+                        if should_sync {
+                            cover_updates.push((path_key, Some(new_cov.clone())));
+                        }
+                    }
                 }
                 continue;
             }
@@ -343,7 +402,7 @@ pub fn scan_folders_with_options(
         {
             continue;
         }
-        let folder_cover = path.parent().and_then(&mut get_folder_cover);
+        let folder_cover = path.parent().and_then(|d| get_folder_cover_meta(d).0);
         let booklet = path.parent().and_then(&mut get_album_booklet);
         let track =
             inspect_audio_file_with_booklet(path, covers_dir, folder_cover.as_deref(), booklet);
@@ -361,6 +420,9 @@ pub fn scan_folders_with_options(
 
     if !booklet_updates.is_empty() {
         let _ = db.batch_update_booklet_paths(&booklet_updates);
+    }
+    if !cover_updates.is_empty() {
+        let _ = db.batch_update_cover_paths(&cover_updates);
     }
 
     let _ = db.prune_missing_files();
@@ -934,7 +996,7 @@ pub(crate) fn cache_cover_file(src_path: &Path, covers_dir: &Path) -> Option<Str
     cache_cover_art(&bytes, covers_dir)
 }
 
-pub(crate) fn find_folder_cover(dir: &Path, covers_dir: &Path) -> Option<String> {
+fn find_folder_cover_with_mtime(dir: &Path, covers_dir: &Path) -> (Option<String>, i64) {
     const NAMES: &[&str] = &[
         "cover.jpg",
         "cover.png",
@@ -948,10 +1010,35 @@ pub(crate) fn find_folder_cover(dir: &Path, covers_dir: &Path) -> Option<String>
     for name in NAMES {
         let candidate = dir.join(name);
         if candidate.is_file() {
-            return cache_cover_file(&candidate, covers_dir);
+            let mtime = fs::metadata(&candidate)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            return (cache_cover_file(&candidate, covers_dir), mtime);
         }
     }
-    None
+    (None, 0)
+}
+
+fn has_embedded_front_cover(path: &Path) -> bool {
+    let Ok(tagged) = read_lofty_sniffed(path) else {
+        return false;
+    };
+    tagged
+        .primary_tag()
+        .or_else(|| tagged.first_tag())
+        .is_some_and(|tag| {
+            tag.pictures()
+                .iter()
+                .any(|p| p.pic_type() == PictureType::CoverFront)
+                || !tag.pictures().is_empty()
+        })
+}
+
+pub(crate) fn find_folder_cover(dir: &Path, covers_dir: &Path) -> Option<String> {
+    find_folder_cover_with_mtime(dir, covers_dir).0
 }
 
 fn read_lofty_sniffed(path: &Path) -> Result<lofty::file::TaggedFile, lofty::error::FileParseError> {
@@ -1315,6 +1402,103 @@ FILE "disc.wav" WAVE
         fs::remove_dir_all(&booklet_dir).expect("rm booklet");
         scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {}).expect("scan 3");
         assert_eq!(db.get_all_tracks().unwrap()[0].booklet_path, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_cue_removes_orphan_virtual_tracks_and_rescan_indexes_standalone() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_orphan_cue_{}",
+            std::process::id()
+        ));
+        let music = dir.join("music");
+        let covers = dir.join("covers");
+        fs::create_dir_all(&music).expect("mkdir");
+        let wav = music.join("disc.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&wav, spec).expect("wav");
+        for _ in 0..(44_100 * 2) {
+            w.write_sample(0i16).expect("s");
+        }
+        w.finalize().expect("fin");
+
+        let cue = music.join("disc.cue");
+        fs::write(
+            &cue,
+            r#"PERFORMER "Art"
+TITLE "Alb"
+FILE "disc.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "T1"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "T2"
+    INDEX 01 00:01:00
+"#,
+        )
+        .expect("cue");
+
+        let db = LibraryDb::open(Path::new(":memory:")).expect("db");
+        let folder = music.to_string_lossy().into_owned();
+        db.add_watched_folder(&folder).expect("add");
+        assert_eq!(
+            scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {}).unwrap(),
+            2
+        );
+
+        // Delete the `.cue` while keeping `disc.wav`. Rescan must drop both CUE rows
+        // and leave exactly 1 standalone track.
+        fs::remove_file(&cue).expect("rm cue");
+        assert_eq!(
+            scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {}).unwrap(),
+            1
+        );
+        let remaining = db.get_all_tracks().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].cue_start_frame, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_scan_syncs_newly_added_folder_cover_without_force() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_inc_cover_{}",
+            std::process::id()
+        ));
+        let music = dir.join("album");
+        let covers = dir.join("covers");
+        fs::create_dir_all(&music).expect("mkdir");
+        let wav = music.join("track.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&wav, spec).expect("wav");
+        for _ in 0..4410 {
+            w.write_sample(0i16).expect("s");
+        }
+        w.finalize().expect("fin");
+
+        let db = LibraryDb::open(Path::new(":memory:")).expect("db");
+        let folder = dir.to_string_lossy().into_owned();
+        db.add_watched_folder(&folder).expect("add");
+
+        scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {}).expect("scan 1");
+        assert_eq!(db.get_all_tracks().unwrap()[0].cover_path, None);
+
+        // Minimal PNG header bytes.
+        fs::write(music.join("cover.png"), b"\x89PNG\r\n\x1a\nfake").expect("cover");
+        scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {}).expect("scan 2");
+        assert!(db.get_all_tracks().unwrap()[0].cover_path.is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

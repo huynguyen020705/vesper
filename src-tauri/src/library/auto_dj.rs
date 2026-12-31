@@ -350,6 +350,7 @@ pub fn resolve_source_pool(
     }
     .map_err(|e| format!("failed to load Auto-DJ source pool: {e}"))?;
 
+    tracks.retain(|t| !t.exclude_from_auto_dj);
     if let Some(ref filter) = config.custom_filter {
         tracks.retain(|t| matches_focus_filter(t, filter));
     }
@@ -377,14 +378,19 @@ pub fn select_upcoming_tracks(
     now_secs: i64,
     rng: &mut SplitMix64,
 ) -> Result<Vec<TrackRecord>, String> {
-    if pool.is_empty() {
+    let eligible: Vec<TrackRecord> = pool
+        .iter()
+        .filter(|t| !t.exclude_from_auto_dj)
+        .cloned()
+        .collect();
+    if eligible.is_empty() {
         return Err("Auto-DJ source pool is empty".to_owned());
     }
     if count == 0 {
         return Ok(Vec::new());
     }
 
-    let id_range = pool_id_range(pool);
+    let id_range = pool_id_range(&eligible);
     let mut recent: Vec<TrackRecord> = context_history.to_vec();
     let mut queued: HashSet<i64> = upcoming_ids.clone();
 
@@ -394,7 +400,7 @@ pub fn select_upcoming_tracks(
             for _ in 0..count {
                 let seed = recent.last();
                 let picked = pick_next_track(
-                    pool, &recent, &queued, seed, config, now_secs, id_range, rng,
+                    &eligible, &recent, &queued, seed, config, now_secs, id_range, rng,
                 );
                 let Some(track) = picked else {
                     break;
@@ -406,7 +412,7 @@ pub fn select_upcoming_tracks(
             Ok(chosen)
         }
         AutoDjUnit::Album => {
-            let albums = group_and_sort_albums(pool);
+            let albums = group_and_sort_albums(&eligible);
             if albums.is_empty() {
                 return Err("Auto-DJ source pool is empty".to_owned());
             }
@@ -892,6 +898,7 @@ mod tests {
             iso_track_index: None,
             iso_start_lsn: None,
             iso_end_lsn: None,
+            exclude_from_auto_dj: false,
         }
     }
 
@@ -1156,5 +1163,67 @@ mod tests {
             .expect("must pick a track");
             assert_eq!(picked.id, 2, "Tier 3 must not repeat immediate prev track 1");
         }
+    }
+
+    #[test]
+    fn excluded_tracks_and_albums_never_appear_in_auto_dj_output() {
+        let mut t1 = mk_track(1, "Keep1", "A", "Alb1", 44_100, Some(1), Some(1));
+        let mut t2 = mk_track(2, "SweepTest", "Test", "TestAlb", 44_100, Some(1), Some(1));
+        t2.exclude_from_auto_dj = true;
+        let mut t3 = mk_track(3, "MixedKeep", "B", "MixedAlb", 44_100, Some(1), Some(1));
+        let mut t4 = mk_track(4, "MixedExcl", "B", "MixedAlb", 44_100, Some(2), Some(1));
+        t4.exclude_from_auto_dj = true;
+        t1.id = 1;
+        t3.id = 3;
+
+        let pool = vec![t1.clone(), t2, t3, t4];
+        let mut rng = SplitMix64::new(42);
+        let picked_tracks = select_upcoming_tracks(
+            &pool,
+            &[],
+            &HashSet::new(),
+            10,
+            &AutoDjConfig {
+                unit: AutoDjUnit::Track,
+                ..Default::default()
+            },
+            1_700_000_000,
+            &mut rng,
+        )
+        .expect("select track unit");
+        assert!(picked_tracks.iter().all(|t| !t.exclude_from_auto_dj));
+        assert!(picked_tracks.iter().all(|t| t.id == 1 || t.id == 3));
+
+        let picked_albums = select_upcoming_tracks(
+            &pool,
+            &[],
+            &HashSet::new(),
+            6,
+            &AutoDjConfig {
+                unit: AutoDjUnit::Album,
+                ..Default::default()
+            },
+            1_700_000_000,
+            &mut rng,
+        )
+        .expect("select album unit");
+        assert!(picked_albums.iter().all(|t| !t.exclude_from_auto_dj));
+        assert!(picked_albums.iter().all(|t| t.id == 1 || t.id == 3));
+
+        // When every track in the pool is excluded, return Err instead of picking excluded tracks.
+        let mut only_excl = t1;
+        only_excl.exclude_from_auto_dj = true;
+        assert!(
+            select_upcoming_tracks(
+                &[only_excl],
+                &[],
+                &HashSet::new(),
+                1,
+                &AutoDjConfig::default(),
+                1_700_000_000,
+                &mut rng,
+            )
+            .is_err()
+        );
     }
 }

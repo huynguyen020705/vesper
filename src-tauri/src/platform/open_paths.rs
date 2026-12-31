@@ -86,6 +86,7 @@ fn new_track_to_record(id: i64, nt: NewTrack) -> TrackRecord {
         iso_track_index: nt.iso_track_index,
         iso_start_lsn: nt.iso_start_lsn,
         iso_end_lsn: nt.iso_end_lsn,
+        exclude_from_auto_dj: false,
     }
 }
 

@@ -201,6 +201,7 @@ fn tag_editor_lofty_roundtrip_and_virtual_track_guard() {
         iso_track_index: None,
         iso_start_lsn: None,
         iso_end_lsn: None,
+        exclude_from_auto_dj: false,
     };
 
     let payload = TagEditPayload {

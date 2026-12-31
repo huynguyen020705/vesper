@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { BarChart3, BookOpen, Disc3, Pencil, Play } from "lucide-react";
+import { Ban, BarChart3, BookOpen, Disc3, Pencil, Play } from "lucide-react";
 import { toast } from "sonner";
 import {
   formatDurationMs,
@@ -9,6 +9,7 @@ import {
 } from "@/lib/format";
 import { api, coverUrl } from "@/lib/tauri";
 import type { AlbumSummary, BookletInfo, TrackRecord } from "@/lib/types";
+import { useLibraryStore } from "@/stores/useLibraryStore";
 import { BookletViewerModal } from "@/components/library/BookletViewerModal";
 import { TrackListVirtual } from "@/components/library/TrackListVirtual";
 import { Badge } from "@/components/ui/badge";
@@ -55,6 +56,30 @@ export function AlbumDetailView({
     null;
   const [activeBooklet, setActiveBooklet] = useState<BookletInfo | null>(null);
   const [openingBooklet, setOpeningBooklet] = useState(false);
+  const [togglingExclude, setTogglingExclude] = useState(false);
+  const refreshAll = useLibraryStore((s) => s.refreshAll);
+  const allExcluded =
+    detailTracks.length > 0
+      ? detailTracks.every((t) => Boolean(t.excludeFromAutoDj))
+      : Boolean(albumMeta?.allExcludedFromAutoDj);
+
+  const handleToggleAlbumExclude = () => {
+    if (togglingExclude || detailTracks.length === 0) return;
+    const nextExcluded = !allExcluded;
+    setTogglingExclude(true);
+    void api
+      .setAlbumExcludeFromAutoDj(selectedAlbum.album, selectedAlbum.albumArtist, nextExcluded)
+      .then(async () => {
+        await refreshAll();
+        toast.success(
+          nextExcluded
+            ? `Excluded "${selectedAlbum.album}" from Auto-DJ`
+            : `Included "${selectedAlbum.album}" in Auto-DJ`,
+        );
+      })
+      .catch((e) => toast.error(String(e)))
+      .finally(() => setTogglingExclude(false));
+  };
 
   useEffect(() => {
     setActiveBooklet(null);
@@ -108,6 +133,12 @@ export function AlbumDetailView({
             )}
             {typeof albumMeta?.albumDrScore === "number" && (
               <Badge variant="bitperfect">DR{albumMeta.albumDrScore}</Badge>
+            )}
+            {allExcluded && (
+              <Badge variant="default" className="gap-1 text-[#8A8F98]">
+                <Ban className="h-3 w-3" strokeWidth={1.5} />
+                <span>Excluded from Auto-DJ</span>
+              </Badge>
             )}
           </div>
 
@@ -233,6 +264,16 @@ export function AlbumDetailView({
             >
               <Pencil className="h-3.5 w-3.5 text-[#8A8F98]" strokeWidth={1.5} />
               <span>Edit Album Tags</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={detailTracks.length === 0 || togglingExclude}
+              onClick={handleToggleAlbumExclude}
+              className={allExcluded ? "text-[#C7D2FE]" : undefined}
+            >
+              <Ban className="h-3.5 w-3.5 text-[#8A8F98]" strokeWidth={1.5} />
+              <span>{allExcluded ? "Include in Auto-DJ" : "Exclude from Auto-DJ"}</span>
             </Button>
           </div>
         </div>

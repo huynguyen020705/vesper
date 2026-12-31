@@ -236,7 +236,12 @@ pub fn open_external_paths(app: AppHandle, paths: Vec<String>) -> Result<usize, 
 }
 
 #[tauri::command]
-pub fn get_taskbar_island_config(state: State<'_, AppState>) -> TaskbarIslandConfig {
+pub fn get_taskbar_island_config(app: AppHandle, state: State<'_, AppState>) -> TaskbarIslandConfig {
+    let _ = app.emit_to(
+        taskbar_island::ISLAND_WINDOW_LABEL,
+        "ui://island-visibility",
+        state.island_controller.is_actually_visible(),
+    );
     state.taskbar_island_config.lock().clone()
 }
 

@@ -254,6 +254,9 @@ pub fn run() {
             commands::playback::toggle_auto_dj,
             commands::playback::regenerate_auto_dj_upcoming,
             commands::playback::seed_auto_dj_from_track,
+            commands::playback::set_track_exclude_from_auto_dj,
+            commands::playback::set_album_exclude_from_auto_dj,
+            commands::playback::get_excluded_auto_dj_tracks,
             // Audio Settings
             commands::audio_settings::list_audio_devices,
             commands::audio_settings::get_audio_config,
@@ -506,8 +509,14 @@ fn spawn_fft_streamer(
                             break channels;
                         }
                         while cons.pop_slice(&mut drain) > 0 {}
-                        // Park deeply until playback starts or a window subscribes to FFT.
-                        fft_wake.wait_for(&mut map, Duration::from_secs(5));
+                        // Park deeply until playback starts, a window subscribes, or engine shuts down.
+                        if engine.is_shutdown() {
+                            return;
+                        }
+                        fft_wake.wait(&mut map);
+                        if engine.is_shutdown() {
+                            return;
+                        }
                     }
                 };
                 // ~45 fps binary fan-out to subscribed windows (`main` / `taskbar-island`).

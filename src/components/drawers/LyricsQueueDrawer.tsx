@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Drawer } from "vaul";
-import { ListMusic, RefreshCw, Sparkles, X } from "lucide-react";
+import { Ban, ChevronDown, ListMusic, RefreshCw, Sparkles, Undo2, X } from "lucide-react";
 import { api } from "@/lib/tauri";
 import { formatDurationMs } from "@/lib/format";
 import type {
@@ -14,6 +14,7 @@ import type {
   LyricsPayload,
   LyricsQueueTab,
   QueueEntry,
+  TrackRecord,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useLibraryStore } from "@/stores/useLibraryStore";
@@ -989,6 +990,97 @@ function AutoDjSettingsPanel() {
           />
         </div>
       </div>
+
+      <ExcludedTracksSection />
+    </div>
+  );
+}
+
+function ExcludedTracksSection() {
+  const libraryVersion = useLibraryStore((s) => s.libraryVersion);
+  const patchTrack = useLibraryStore((s) => s.patchTrack);
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<TrackRecord[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getExcludedAutoDjTracks()
+      .then((res) => {
+        if (!cancelled) setItems(res);
+      })
+      .catch(() => {
+        if (!cancelled) setItems([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [libraryVersion]);
+
+  const handleRestore = (track: TrackRecord) => {
+    void api
+      .setTrackExcludeFromAutoDj(track.id, false)
+      .then((updated) => {
+        patchTrack(updated);
+        setItems((prev) => prev.filter((t) => t.id !== track.id));
+      })
+      .catch(() => undefined);
+  };
+
+  return (
+    <div className="rounded-xl border border-white/[0.08] bg-[#0A0B0D]/40">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[12px] font-medium text-[#D1D5DB] hover:bg-white/[0.03]"
+      >
+        <span className="inline-flex items-center gap-2">
+          <Ban className="h-3.5 w-3.5 text-[#8A8F98]" strokeWidth={1.5} />
+          <span>Excluded Tracks ({items.length})</span>
+        </span>
+        <ChevronDown
+          className={cn(
+            "h-3.5 w-3.5 text-[#8A8F98] transition-transform",
+            open && "rotate-180",
+          )}
+          strokeWidth={1.5}
+        />
+      </button>
+
+      {open && (
+        <div className="border-t border-white/[0.06] px-2.5 py-2">
+          {items.length === 0 ? (
+            <div className="py-3 text-center text-[11px] text-[#5B6069]">
+              No excluded tracks. Right-click any track or album to exclude it from Auto-DJ.
+            </div>
+          ) : (
+            <div className="max-h-44 space-y-1 overflow-y-auto">
+              {items.map((t) => (
+                <div
+                  key={t.id}
+                  className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.04]"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-[12px] text-[#F3F4F6]">{t.title}</div>
+                    <div className="truncate text-[10.5px] text-[#8A8F98]">
+                      {t.artist} · {t.album}
+                    </div>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleRestore(t)}
+                    title="Include back in Auto-DJ"
+                  >
+                    <Undo2 className="h-3 w-3" strokeWidth={1.5} />
+                    <span>Restore</span>
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

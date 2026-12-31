@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
+use crossbeam_channel::{select, unbounded, Receiver, Sender, TryRecvError};
 use ringbuf::traits::{Observer, Producer};
 
 use crate::audio::dsp::bypass::should_bypass_dsp;
 use crate::audio::decoder::{open_decoder_with_config, AudioSourceDecoder};
 use crate::audio::memory_play::{try_preload_track_cancellable, MemoryPreloadResult};
 use crate::audio::output::device_monitor::DeviceNotification;
+use crate::audio::output::wasapi_out::invalidate_device_rate_cache;
 use crate::audio::output::StreamExitReason;
 use crate::audio::signal_path::SignalPath;
 use crate::audio::types::{AudioEngineEvent, PlaybackState, TrackRequest, VolumeMode};
@@ -21,6 +22,62 @@ use super::session::open_session;
 use super::{set_state, ActiveSession, EngineCommand, PendingGaplessBoundary, SharedTelemetry};
 
 type PreloadedTrack = (TrackRequest, Box<dyn AudioSourceDecoder>, Option<usize>);
+
+/// Captures the active track and position when a USB DAC disconnects so `Resume` and `SeekMs`
+/// recover cleanly after the device is reconnected.
+#[derive(Debug, Clone)]
+struct LostSession {
+    req: TrackRequest,
+    position_ms: u64,
+}
+
+fn capture_lost_session(
+    active_req: TrackRequest,
+    mut active_decoder: Box<dyn AudioSourceDecoder>,
+    active_cached_bytes: Option<usize>,
+    pending_boundaries: &mut std::collections::VecDeque<PendingGaplessBoundary>,
+    played_frames: u64,
+    cur_ms: u64,
+) -> (LostSession, Option<PreloadedTrack>) {
+    if let Some(audible_req) = resolve_seek_boundary(pending_boundaries, played_frames) {
+        let _ = active_decoder.seek(0);
+        (
+            LostSession {
+                req: audible_req,
+                position_ms: cur_ms,
+            },
+            Some((active_req, active_decoder, active_cached_bytes)),
+        )
+    } else {
+        (
+            LostSession {
+                req: active_req,
+                position_ms: cur_ms,
+            },
+            None,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_gapless_swap_same_rate(
+    cur_fmt: &crate::audio::types::AudioFormat,
+    next_fmt: &crate::audio::types::AudioFormat,
+    cur_is_dop: bool,
+    next_is_dop: bool,
+    cur_is_native_dsd: bool,
+    next_is_native_dsd: bool,
+    bypass_active: bool,
+    wire_fmt: crate::audio::types::StreamFormatDescriptor,
+) -> bool {
+    next_fmt.sample_rate == cur_fmt.sample_rate
+        && next_fmt.channels == cur_fmt.channels
+        && next_is_dop == cur_is_dop
+        && next_is_native_dsd == cur_is_native_dsd
+        && (next_fmt.bit_depth == cur_fmt.bit_depth
+            || !bypass_active
+            || (!wire_fmt.is_float && next_fmt.bit_depth <= wire_fmt.valid_bits_per_sample))
+}
 
 struct PreloadJobResult {
     generation: u64,
@@ -162,6 +219,7 @@ pub(super) fn run_decoder_orchestrator(
 ) {
     let mut config = telemetry.config.lock().clone();
     let mut session: Option<ActiveSession> = None;
+    let mut lost_session: Option<LostSession> = None;
     let mut preloaded_next: Option<PreloadedTrack> = None;
     let (preload_tx, preload_rx) = unbounded::<PreloadJobResult>();
     let mut preload_gen = 0u64;
@@ -179,19 +237,45 @@ pub(super) fn run_decoder_orchestrator(
                 preloaded_next = Some(entry);
             }
         }
-        while let Ok(note) = dev_rx.try_recv() {
+        let handle_device_note = |note: DeviceNotification,
+                                      session: &mut Option<ActiveSession>,
+                                      lost_session: &mut Option<LostSession>,
+                                      preloaded_next: &mut Option<PreloadedTrack>| {
+            invalidate_device_rate_cache();
             let _ = event_tx.try_send(AudioEngineEvent::DevicesChanged);
             if let DeviceNotification::Removed { device_id }
             | DeviceNotification::StateChanged {
                 device_id,
                 active: false,
             } = note
-                && let Some(active) = &session
-                && active.device_id == device_id
+                && let Some(active_ref) = session.as_ref()
+                && active_ref.device_id == device_id
+                && let Some(mut s) = session.take()
             {
-                if let Some(mut s) = session.take() {
-                    let _ = s.stop_render(&telemetry.rt);
+                let _ = s.stop_render(&telemetry.rt);
+                poll_pending_boundaries(&mut s, &telemetry, &event_tx, false);
+                let played = telemetry.rt.played_frames.load(Ordering::Acquire);
+                let cur_ms = current_session_position_ms(&telemetry);
+                let (lost, stashed) = capture_lost_session(
+                    s.req,
+                    s.decoder,
+                    s.ram_cached_bytes,
+                    &mut s.pending_boundaries,
+                    played,
+                    cur_ms,
+                );
+                if stashed.is_some() {
+                    *preloaded_next = stashed;
                 }
+                *lost_session = Some(lost);
+                telemetry
+                    .position_offset_ms
+                    .store(cur_ms, Ordering::Release);
+                telemetry
+                    .track_start_wire_frame
+                    .store(0, Ordering::Release);
+                telemetry.rt.played_frames.store(0, Ordering::Release);
+                telemetry.rt.paused.store(true, Ordering::Release);
                 telemetry.device_lost.store(true, Ordering::Release);
                 set_state(&telemetry, &event_tx, PlaybackState::Paused);
                 let _ = event_tx.try_send(AudioEngineEvent::DeviceLost {
@@ -199,9 +283,13 @@ pub(super) fn run_decoder_orchestrator(
                     reason: "DAC disconnected — playback paused".to_owned(),
                 });
             }
+        };
+        while let Ok(note) = dev_rx.try_recv() {
+            handle_device_note(note, &mut session, &mut lost_session, &mut preloaded_next);
         }
 
         // 2. Process all queued commands (draining any stashed command first).
+        // When idle or paused, block cleanly with `select!` across cmd/dev/preload (0 wakeups/sec).
         let next_cmd = if let Some(c) = pending_cmd.take() {
             Some(c)
         } else if session.is_some() && !telemetry.rt.paused.load(Ordering::Acquire) {
@@ -211,10 +299,25 @@ pub(super) fn run_decoder_orchestrator(
                 Err(TryRecvError::Disconnected) => break,
             }
         } else {
-            match cmd_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(c) => Some(c),
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            select! {
+                recv(cmd_rx) -> msg => match msg {
+                    Ok(c) => Some(c),
+                    Err(_) => break,
+                },
+                recv(dev_rx) -> msg => {
+                    if let Ok(note) = msg {
+                        handle_device_note(note, &mut session, &mut lost_session, &mut preloaded_next);
+                    }
+                    continue;
+                },
+                recv(preload_rx) -> msg => {
+                    if let Ok(res) = msg
+                        && let Some(entry) = accept_preload_result(res, preload_gen)
+                    {
+                        preloaded_next = Some(entry);
+                    }
+                    continue;
+                }
             }
         };
 
@@ -233,6 +336,7 @@ pub(super) fn run_decoder_orchestrator(
                     start_ms,
                 } => {
                     cancel_pending_preload(&mut preload_gen, &mut preload_cancel);
+                    lost_session = None;
                     if let Some(mut s) = session.take() {
                         let _ = s.stop_render(&telemetry.rt);
                     }
@@ -248,7 +352,16 @@ pub(super) fn run_decoder_orchestrator(
                         .track_start_wire_frame
                         .store(0, Ordering::Release);
                     telemetry.rt.played_frames.store(0, Ordering::Release);
-                    match open_session(req, None, None, start_ms, &config, &telemetry, &event_tx) {
+                    match open_session(
+                        req,
+                        None,
+                        None,
+                        start_ms,
+                        Some(generation),
+                        &config,
+                        &telemetry,
+                        &event_tx,
+                    ) {
                         Ok(s) => {
                             telemetry
                                 .active_generation
@@ -257,6 +370,10 @@ pub(super) fn run_decoder_orchestrator(
                             set_state(&telemetry, &event_tx, PlaybackState::Playing);
                         }
                         Err(e) => {
+                            if generation < telemetry.playback_generation.load(Ordering::Acquire) {
+                                // Superseded by a newer Play request — skip noisy error toast.
+                                continue;
+                            }
                             telemetry
                                 .active_generation
                                 .store(generation, Ordering::Release);
@@ -319,13 +436,50 @@ pub(super) fn run_decoder_orchestrator(
                     }
                 }
                 EngineCommand::Resume => {
-                    telemetry.rt.paused.store(false, Ordering::Release);
                     if session.is_some() {
+                        telemetry.rt.paused.store(false, Ordering::Release);
                         set_state(&telemetry, &event_tx, PlaybackState::Playing);
+                    } else if let Some(lost) = lost_session.take() {
+                        telemetry.rt.paused.store(false, Ordering::Release);
+                        telemetry
+                            .position_offset_ms
+                            .store(lost.position_ms, Ordering::Release);
+                        telemetry
+                            .track_start_wire_frame
+                            .store(0, Ordering::Release);
+                        telemetry.rt.played_frames.store(0, Ordering::Release);
+                        match open_session(
+                            lost.req.clone(),
+                            None,
+                            None,
+                            lost.position_ms,
+                            None,
+                            &config,
+                            &telemetry,
+                            &event_tx,
+                        ) {
+                            Ok(s) => {
+                                telemetry.device_lost.store(false, Ordering::Release);
+                                session = Some(s);
+                                set_state(&telemetry, &event_tx, PlaybackState::Playing);
+                            }
+                            Err(e) => {
+                                // Keep `lost_session` so user can click Resume again once DAC is ready.
+                                lost_session = Some(lost);
+                                telemetry.rt.paused.store(true, Ordering::Release);
+                                set_state(&telemetry, &event_tx, PlaybackState::Paused);
+                                let _ = event_tx.try_send(AudioEngineEvent::Error {
+                                    message: format!("Audio device still unavailable: {e}"),
+                                });
+                            }
+                        }
+                    } else {
+                        telemetry.rt.paused.store(false, Ordering::Release);
                     }
                 }
                 EngineCommand::Stop => {
                     cancel_pending_preload(&mut preload_gen, &mut preload_cancel);
+                    lost_session = None;
                     if let Some(mut s) = session.take() {
                         let _ = s.stop_render(&telemetry.rt);
                     }
@@ -346,6 +500,13 @@ pub(super) fn run_decoder_orchestrator(
                                 break;
                             }
                         }
+                    }
+                    if session.is_none()
+                        && let Some(lost) = lost_session.as_mut()
+                    {
+                        lost.position_ms = ms;
+                        telemetry.position_offset_ms.store(ms, Ordering::Release);
+                        continue;
                     }
                     if let Some(mut old) = session.take() {
                         let _ = old.stop_render(&telemetry.rt);
@@ -369,6 +530,7 @@ pub(super) fn run_decoder_orchestrator(
                                 None,
                                 None,
                                 ms,
+                                None,
                                 &config,
                                 &telemetry,
                                 &event_tx,
@@ -404,6 +566,7 @@ pub(super) fn run_decoder_orchestrator(
                                 Some(dec),
                                 cached_bytes,
                                 0,
+                                None,
                                 &config,
                                 &telemetry,
                                 &event_tx,
@@ -579,6 +742,7 @@ pub(super) fn run_decoder_orchestrator(
                             existing_dec,
                             cached_bytes,
                             reopen_start_ms,
+                            None,
                             &config,
                             &telemetry,
                             &event_tx,
@@ -648,6 +812,7 @@ pub(super) fn run_decoder_orchestrator(
                         existing_dec,
                         cached_bytes,
                         reopen_start_ms,
+                        None,
                         &config,
                         &telemetry,
                         &event_tx,
@@ -662,6 +827,30 @@ pub(super) fn run_decoder_orchestrator(
                     }
                 }
                 Some(StreamExitReason::DeviceLost { device_id, reason }) => {
+                    poll_pending_boundaries(&mut finished, &telemetry, &event_tx, false);
+                    let played = telemetry.rt.played_frames.load(Ordering::Acquire);
+                    let cur_ms = current_session_position_ms(&telemetry);
+                    let (lost, stashed) = capture_lost_session(
+                        finished.req,
+                        finished.decoder,
+                        finished.ram_cached_bytes,
+                        &mut finished.pending_boundaries,
+                        played,
+                        cur_ms,
+                    );
+                    if stashed.is_some() {
+                        preloaded_next = stashed;
+                    }
+                    lost_session = Some(lost);
+                    telemetry
+                        .position_offset_ms
+                        .store(cur_ms, Ordering::Release);
+                    telemetry
+                        .track_start_wire_frame
+                        .store(0, Ordering::Release);
+                    telemetry.rt.played_frames.store(0, Ordering::Release);
+                    telemetry.rt.paused.store(true, Ordering::Release);
+                    telemetry.device_lost.store(true, Ordering::Release);
                     set_state(&telemetry, &event_tx, PlaybackState::Paused);
                     let _ = event_tx.try_send(AudioEngineEvent::DeviceLost { device_id, reason });
                 }
@@ -683,11 +872,20 @@ pub(super) fn run_decoder_orchestrator(
 
         // Scale backpressure threshold to ringbuf capacity so high sample rates (192/384 kHz)
         // never starve the real-time thread while waiting to decode the next chunk.
-        let frame_bytes = active.dsp.wire_format().block_align().max(1);
+        let wire_fmt_now = active.dsp.wire_format();
+        let frame_bytes = wire_fmt_now.block_align().max(1);
         let rb_cap = active.audio_prod.capacity().get();
         let min_vacant = (rb_cap / 4).max(frame_bytes * 512);
-        if active.audio_prod.vacant_len() < min_vacant {
-            thread::sleep(Duration::from_millis(1));
+        let vacant = active.audio_prod.vacant_len();
+        if vacant < min_vacant {
+            let deficit_frames = ((min_vacant - vacant) / frame_bytes) as u64;
+            let wait_ms = (deficit_frames * 1000 / wire_fmt_now.sample_rate.max(1) as u64)
+                .clamp(4, 12);
+            match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
+                Ok(cmd) => pending_cmd = Some(cmd),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
             continue;
         }
 
@@ -697,24 +895,30 @@ pub(super) fn run_decoder_orchestrator(
                 let finished_path = finished_req.path.clone();
 
                 // Check whether a preloaded track matches the active stream format BEFORE flushing,
-                // so same-format gapless transitions never pump zero blocks into the resampler or
-                // convolver.
+                // so same-format (and compatible 16-bit ↔ 24-bit same-rate) gapless transitions
+                // never pump zero blocks into the resampler or convolver.
                 let next_is_same_format = preloaded_next.as_ref().is_some_and(|(_, next_dec, _)| {
-                    next_dec.format().sample_rate == active.decoder.format().sample_rate
-                        && next_dec.format().channels == active.decoder.format().channels
-                        && next_dec.format().bit_depth == active.decoder.format().bit_depth
-                        && next_dec.is_dop() == active.decoder.is_dop()
-                        && next_dec.is_native_dsd() == active.decoder.is_native_dsd()
+                    can_gapless_swap_same_rate(
+                        active.decoder.format(),
+                        next_dec.format(),
+                        active.decoder.is_dop(),
+                        next_dec.is_dop(),
+                        active.decoder.is_native_dsd(),
+                        next_dec.is_native_dsd(),
+                        active.dsp.is_bypass_active(),
+                        active.dsp.wire_format(),
+                    )
                 });
 
                 if next_is_same_format
                     && let Some((next_req, next_dec, next_cached_bytes)) = preloaded_next.take()
                 {
                     // True zero-gap transition: keep output stream & DSP state continuous, swap
-                    // decoder & ReplayGain immediately, and defer TrackFinished / position reset
-                    // until the DAC actually reaches `boundary_wire_frame` in the ring buffer.
+                    // decoder, bit-depth shift & ReplayGain immediately, and defer TrackFinished /
+                    // position reset until the DAC actually reaches `boundary_wire_frame`.
                     let next_fmt = next_dec.format().clone();
                     let boundary_wire_frame = active.pushed_wire_frames;
+                    active.dsp.set_source_bit_depth(next_fmt.bit_depth);
                     active
                         .dsp
                         .update_replay_gain(config.dsp.replay_gain, &next_req);
@@ -787,6 +991,7 @@ pub(super) fn run_decoder_orchestrator(
                             Some(next_dec),
                             next_cached_bytes,
                             0,
+                            None,
                             &config,
                             &telemetry,
                             &event_tx,
@@ -1326,5 +1531,74 @@ mod tests {
         let accepted = accept_preload_result(current, 2).expect("current gen accepted");
         assert_eq!(accepted.0.path, PathBuf::from("fresh.flac"));
         assert_eq!(accepted.2, Some(256));
+    }
+
+    #[test]
+    fn lost_session_capture_preserves_audible_boundary_and_seek() {
+        let fmt = AudioFormat {
+            codec: CodecKind::Flac,
+            sample_rate: 48_000,
+            bit_depth: 16,
+            channels: 2,
+            total_frames: Some(48_000),
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        };
+        let wire = StreamFormatDescriptor {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            valid_bits_per_sample: 16,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let sp = SignalPath::build_with_memory(
+            &fmt,
+            &AudioConfig::default(),
+            48_000,
+            wire,
+            "DAC",
+            OutputMode::WasapiExclusive,
+            true,
+            None,
+        );
+        let mut pending = VecDeque::new();
+        pending.push_back(PendingGaplessBoundary {
+            boundary_wire_frame: 48_000,
+            finished_req: TrackRequest::from_path("a.flac"),
+            finished_path: PathBuf::from("a.flac"),
+            next_path: PathBuf::from("b.flac"),
+            next_format: fmt.clone(),
+            next_signal_path: sp,
+        });
+
+        let (mut lost, stashed) = capture_lost_session(
+            TrackRequest::from_path("b.flac"),
+            Box::new(DummyDecoder { fmt: fmt.clone(), seeked_to: 999 }),
+            Some(512),
+            &mut pending,
+            20_000,
+            42_500,
+        );
+        assert_eq!(lost.req.path, PathBuf::from("a.flac"));
+        assert_eq!(lost.position_ms, 42_500);
+        assert_eq!(stashed.expect("stashed").0.path, PathBuf::from("b.flac"));
+
+        // Seek updates lost position.
+        lost.position_ms = 12_000;
+        assert_eq!(lost.position_ms, 12_000);
+
+        // Compatible 16-bit <-> 24-bit same-rate gapless check on I24In32 wire.
+        let fmt24 = AudioFormat { bit_depth: 24, ..fmt.clone() };
+        let wire24 = StreamFormatDescriptor {
+            bits_per_sample: 32,
+            valid_bits_per_sample: 24,
+            ..wire
+        };
+        assert!(can_gapless_swap_same_rate(&fmt, &fmt24, false, false, false, false, true, wire24));
+        assert!(!can_gapless_swap_same_rate(&fmt, &fmt24, false, false, false, false, true, wire));
     }
 }

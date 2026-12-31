@@ -89,6 +89,8 @@ pub struct TrackRecord {
     pub iso_start_lsn: Option<u32>,
     #[serde(default)]
     pub iso_end_lsn: Option<u32>,
+    #[serde(default)]
+    pub exclude_from_auto_dj: bool,
 }
 
 /// Aggregated album summary card (with multi-version edition & DR metadata).
@@ -114,6 +116,10 @@ pub struct AlbumSummary {
     pub booklet_path: Option<String>,
     #[serde(default)]
     pub edition_count: u32,
+    #[serde(default)]
+    pub all_excluded_from_auto_dj: bool,
+    #[serde(default)]
+    pub excluded_track_count: u32,
 }
 
 /// Aggregated artist summary row.

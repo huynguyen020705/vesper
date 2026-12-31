@@ -348,6 +348,7 @@ mod tests {
             iso_track_index: None,
             iso_start_lsn: None,
             iso_end_lsn: None,
+            exclude_from_auto_dj: false,
         };
         let covers = std::env::temp_dir().join(format!("vesper_tag_covers_{}", std::process::id()));
 

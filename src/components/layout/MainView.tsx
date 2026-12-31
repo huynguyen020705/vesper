@@ -27,6 +27,8 @@ import { TrackListVirtual } from "@/components/library/TrackListVirtual";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
+const BASE_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
+
 export function MainView() {
   const activeNav = useUiStore((s) => s.activeNav);
   const selectedAlbum = useUiStore((s) => s.selectedAlbum);
@@ -185,7 +187,7 @@ export function MainView() {
         )
       : source;
     return [...list].sort((a, b) =>
-      a[trackSort].localeCompare(b[trackSort], undefined, { sensitivity: "base" }),
+      BASE_COLLATOR.compare(a[trackSort], b[trackSort]),
     );
   }, [activeNav, favorites, focusedTracks, tracks, searchQuery, trackSort]);
 

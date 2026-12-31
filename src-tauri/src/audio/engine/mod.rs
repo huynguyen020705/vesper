@@ -332,6 +332,11 @@ impl AudioEngine {
         self.telemetry.state_atomic.load(Ordering::Acquire) == 1
     }
 
+    /// Lock-free check indicating whether the audio engine is shutting down.
+    pub fn is_shutdown(&self) -> bool {
+        self.telemetry.shutdown.load(Ordering::Acquire)
+    }
+
     /// Lock-free read of the currently active output sample rate in Hz.
     pub fn active_sample_rate(&self) -> u32 {
         self.telemetry.active_sample_rate.load(Ordering::Relaxed)

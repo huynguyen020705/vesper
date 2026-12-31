@@ -208,7 +208,24 @@ pub fn try_preload_track_cancellable(
     max_budget_bytes: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<MemoryPreloadResult>, AudioError> {
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    try_preload_track_abortable(decoder, max_budget_bytes, || {
+        cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    })
+}
+
+/// Predicate-abortable variant of [`try_preload_track`] used by both background preload
+/// workers (`AtomicBool`) and foreground `Play` calls (`playback_generation` superseding).
+///
+/// Returns `Ok(None)` when `should_abort()` returns `true`.
+pub fn try_preload_track_abortable<F>(
+    decoder: &mut dyn AudioSourceDecoder,
+    max_budget_bytes: usize,
+    should_abort: F,
+) -> Result<Option<MemoryPreloadResult>, AudioError>
+where
+    F: Fn() -> bool,
+{
+    if should_abort() {
         return Ok(None);
     }
 
@@ -241,7 +258,7 @@ pub fn try_preload_track_cancellable(
     let samples = if is_native_dsd {
         let mut buf = Vec::<u8>::with_capacity(initial_cap);
         loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if should_abort() {
                 return Ok(None);
             }
             let frames = decoder.decode_next(&mut tmp_f64, &mut tmp_i32)?;
@@ -264,7 +281,7 @@ pub fn try_preload_track_cancellable(
     } else if uses_float_storage(&format) {
         let mut buf = Vec::<f32>::with_capacity(initial_cap);
         loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if should_abort() {
                 return Ok(None);
             }
             let frames = decoder.decode_next(&mut tmp_f64, &mut tmp_i32)?;
@@ -291,7 +308,7 @@ pub fn try_preload_track_cancellable(
         let mut buf = Vec::<i16>::with_capacity(initial_cap);
         let mut promoted: Option<Vec<f32>> = None;
         loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if should_abort() {
                 return Ok(None);
             }
             let frames = decoder.decode_next(&mut tmp_f64, &mut tmp_i32)?;
@@ -354,7 +371,7 @@ pub fn try_preload_track_cancellable(
         let mut buf = Vec::<i32>::with_capacity(initial_cap);
         let mut promoted: Option<Vec<f32>> = None;
         loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if should_abort() {
                 return Ok(None);
             }
             let frames = decoder.decode_next(&mut tmp_f64, &mut tmp_i32)?;

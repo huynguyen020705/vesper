@@ -112,6 +112,129 @@ fn read_ascii_trimmed(slice: &[u8]) -> String {
     String::from_utf8_lossy(&slice[..end]).trim().to_owned()
 }
 
+/// Strictly validates and extracts audio (`data_type == 2`) payload bytes from a
+/// 2048-byte Scarlet Book SACD audio sector.
+///
+/// Returns `true` and appends audio packet bytes to `out` only when the sector header
+/// strictly conforms to the Scarlet Book layout (prevents false positives on raw/synthetic
+/// sectors filled with `0x69`).
+fn extract_scarlet_book_sector_audio(sector: &[u8], is_dst: bool, out: &mut Vec<u8>) -> bool {
+    if sector.len() != SECTOR_DATA_2048 {
+        return false;
+    }
+    let b0 = sector[0];
+    // Bit 6 is reserved (must be 0).
+    if (b0 & 0x40) != 0 {
+        return false;
+    }
+    let packet_info_count = ((b0 >> 3) & 0x07) as usize;
+    let frame_info_count = (b0 & 0x07) as usize;
+    if packet_info_count == 0 {
+        return false;
+    }
+    let frame_info_len = if is_dst { 4 } else { 3 };
+    let header_len = 1 + packet_info_count * 2 + frame_info_count * frame_info_len;
+    if header_len >= sector.len() {
+        return false;
+    }
+
+    let mut total_pkt_len = 0usize;
+    let mut audio_pkt_count = 0usize;
+    let mut packets = [(0u8, 0usize); 7];
+    for (i, slot) in packets.iter_mut().enumerate().take(packet_info_count) {
+        let p = 1 + i * 2;
+        let word = u16::from_be_bytes([sector[p], sector[p + 1]]);
+        let reserved = (word >> 14) & 0x01;
+        if reserved != 0 {
+            return false;
+        }
+        let data_type = ((word >> 11) & 0x07) as u8;
+        let pkt_len = (word & 0x07FF) as usize;
+        if !matches!(data_type, 2 | 3 | 7) {
+            return false;
+        }
+        if data_type == 2 {
+            if pkt_len == 0 {
+                return false;
+            }
+            audio_pkt_count += 1;
+        }
+        total_pkt_len = total_pkt_len.saturating_add(pkt_len);
+        *slot = (data_type, pkt_len);
+    }
+
+    if audio_pkt_count == 0 || header_len + total_pkt_len > sector.len() {
+        return false;
+    }
+
+    let mut cursor = header_len;
+    for &(data_type, pkt_len) in packets.iter().take(packet_info_count) {
+        let end = cursor + pkt_len;
+        if end > sector.len() {
+            return false;
+        }
+        if data_type == 2 {
+            out.extend_from_slice(&sector[cursor..end]);
+        }
+        cursor = end;
+    }
+    true
+}
+
+/// Parses a `SACDTTxt` block using either the standard Scarlet Book `u16` BE offset table
+/// or the simplified 32-byte fixed-slot layout.
+fn parse_sacdttxt_titles(block: &[u8], track_count: usize) -> Option<Vec<String>> {
+    if track_count == 0 || block.len() < 8 {
+        return None;
+    }
+    let table_end = 8 + track_count * 2;
+    if block.len() >= table_end {
+        let mut ptrs = Vec::with_capacity(track_count);
+        let mut valid_ptrs = true;
+        let mut any_nonzero = false;
+        for i in 0..track_count {
+            let p = 8 + i * 2;
+            let ptr = u16::from_be_bytes([block[p], block[p + 1]]) as usize;
+            if ptr == 0 {
+                ptrs.push(0);
+            } else if ptr >= table_end && ptr < block.len() {
+                any_nonzero = true;
+                ptrs.push(ptr);
+            } else {
+                valid_ptrs = false;
+                break;
+            }
+        }
+        if valid_ptrs && any_nonzero {
+            let mut titles = Vec::with_capacity(track_count);
+            let mut all_printable = true;
+            for ptr in ptrs {
+                if ptr == 0 {
+                    titles.push(String::new());
+                    continue;
+                }
+                let mut start = ptr;
+                // Optional Scarlet Book item header: [type=0x01, 0x00, text..., 0x00]
+                if start + 2 < block.len() && block[start] == 0x01 && block[start + 1] == 0x00 {
+                    start += 2;
+                }
+                let slice = &block[start..];
+                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                let bytes = &slice[..end];
+                if bytes.is_empty() || bytes.iter().any(|&b| b < 0x20 && b != b'\t') {
+                    all_printable = false;
+                    break;
+                }
+                titles.push(String::from_utf8_lossy(bytes).trim().to_owned());
+            }
+            if all_printable && titles.iter().any(|t| !t.is_empty()) {
+                return Some(titles);
+            }
+        }
+    }
+    None
+}
+
 /// Parses virtual tracks from a SACD `.iso` file (prefers Stereo area, falls back to Multichannel).
 pub fn parse_sacd_iso_tracks(path: &Path) -> Result<Vec<SacdTrackInfo>, AudioError> {
     let mut file = File::open(path)?;
@@ -219,13 +342,18 @@ fn parse_area_toc(
             }
             off += 8 + track_count * 4;
         } else if sig == b"SACDTTxt" {
-            for (i, title_slot) in track_titles.iter_mut().enumerate().take(track_count) {
-                let p = off + 8 + i * 32;
-                if p + 32 <= header.len() {
-                    *title_slot = read_ascii_trimmed(&header[p..p + 32]);
+            if let Some(parsed_titles) = parse_sacdttxt_titles(&header[off..], track_count) {
+                track_titles = parsed_titles;
+                off += 8 + track_count * 2;
+            } else {
+                for (i, title_slot) in track_titles.iter_mut().enumerate().take(track_count) {
+                    let p = off + 8 + i * 32;
+                    if p + 32 <= header.len() {
+                        *title_slot = read_ascii_trimmed(&header[p..p + 32]);
+                    }
                 }
+                off += 8 + track_count * 32;
             }
-            off += 8 + track_count * 32;
         } else {
             off += 8;
         }
@@ -276,6 +404,7 @@ pub struct SacdIsoDecoder {
     pending_dsd: Vec<Vec<u8>>,
     pending_pos: usize,
     ch_samples: Vec<f64>,
+    sector_audio_buf: Vec<u8>,
 }
 
 impl SacdIsoDecoder {
@@ -363,6 +492,7 @@ impl SacdIsoDecoder {
             pending_dsd: Vec::new(),
             pending_pos: 0,
             ch_samples: vec![0.0; source_channels],
+            sector_audio_buf: Vec::new(),
         })
     }
 
@@ -402,8 +532,24 @@ impl SacdIsoDecoder {
         self.compact_pending();
         let raw = read_sectors(&mut self.file, self.sector_fmt, self.cur_lsn, take)?;
         self.cur_lsn += take;
-        let frame_bytes = (raw.len() / self.source_channels).max(1);
-        let decoded = decode_sacd_frame(&raw, self.source_channels, frame_bytes, self.is_dst)?;
+
+        self.sector_audio_buf.clear();
+        let mut framed_ok = false;
+        for sector in raw.as_chunks::<SECTOR_DATA_2048>().0 {
+            if extract_scarlet_book_sector_audio(sector, self.is_dst, &mut self.sector_audio_buf) {
+                framed_ok = true;
+            } else {
+                // Keep raw sector bytes when not a Scarlet Book framed sector (e.g. synthetic test images).
+                self.sector_audio_buf.extend_from_slice(sector);
+            }
+        }
+        let payload: &[u8] = if framed_ok {
+            &self.sector_audio_buf
+        } else {
+            &raw
+        };
+        let frame_bytes = (payload.len() / self.source_channels).max(1);
+        let decoded = decode_sacd_frame(payload, self.source_channels, frame_bytes, self.is_dst)?;
         if decoded.is_empty() || decoded[0].is_empty() {
             return Ok(false);
         }
@@ -613,5 +759,45 @@ mod tests {
         // Two chunks of 14 sectors (4778 bytes/ch) + final chunk of 2 sectors (682 bytes/ch)
         // = 10_238 bytes/ch -> 2_559 PCM frames at bppf=4 (not truncated at first chunk ~1194).
         assert_eq!(total_pcm_frames, 2_559, "expected full track decode without premature EOF");
+    }
+
+    #[test]
+    fn scarlet_book_sector_header_extraction_and_sacdttxt_offset_table() {
+        // Build a valid 2048-byte Scarlet Book sector with 1 audio packet (data_type = 2) of 2040 bytes.
+        let mut sector = vec![0xAAu8; SECTOR_DATA_2048];
+        // b0: frame_start=0, packet_info_count=1 (<<3), frame_info_count=1 (3 bytes non-DST)
+        sector[0] = (1 << 3) | 1;
+        // packet_info: reserved=0, data_type=2 (audio), pkt_len=2040
+        let pkt_info: u16 = (2 << 11) | 2040;
+        sector[1..3].copy_from_slice(&pkt_info.to_be_bytes());
+        // frame_info (3 bytes) at [3..6]
+        sector[3..6].copy_from_slice(&[0xFF, 0xEE, 0xDD]);
+        // payload starts at offset 6..2046
+        sector[6..2046].fill(0x5A);
+
+        let mut extracted = Vec::new();
+        assert!(extract_scarlet_book_sector_audio(&sector, false, &mut extracted));
+        assert_eq!(extracted.len(), 2040);
+        assert!(extracted.iter().all(|&b| b == 0x5A));
+
+        // Synthetic 0x69 sector must NOT be misclassified as Scarlet Book framing.
+        let raw_69 = vec![0x69u8; SECTOR_DATA_2048];
+        extracted.clear();
+        assert!(!extract_scarlet_book_sector_audio(&raw_69, false, &mut extracted));
+
+        // Build SACDTTxt block with u16 BE offset table for 2 tracks.
+        let mut txt = Vec::new();
+        txt.extend_from_slice(b"SACDTTxt");
+        // Table length = 8 + 2*2 = 12 bytes
+        let ptr1 = 12u16;
+        let title1 = b"\x01\x00Opening Movement\0";
+        let ptr2 = ptr1 + title1.len() as u16;
+        let title2 = b"\x01\x00Finale\0";
+        txt.extend_from_slice(&ptr1.to_be_bytes());
+        txt.extend_from_slice(&ptr2.to_be_bytes());
+        txt.extend_from_slice(title1);
+        txt.extend_from_slice(title2);
+        let parsed = parse_sacdttxt_titles(&txt, 2).expect("offset table parsed");
+        assert_eq!(parsed, vec!["Opening Movement", "Finale"]);
     }
 }

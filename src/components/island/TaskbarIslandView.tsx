@@ -256,7 +256,7 @@ export function TaskbarIslandView() {
   const [shuffle, setShuffle] = useState(false);
   const [autoDjEnabled, setAutoDjEnabled] = useState(false);
   const [config, setConfig] = useState<TaskbarIslandConfig>(DEFAULT_ISLAND_CONFIG);
-  const [islandVisible, setIslandVisible] = useState(true);
+  const [islandVisible, setIslandVisible] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [draggingSeekMs, setDraggingSeekMs] = useState<number | null>(null);
   const [lyricsState, setLyricsState] = useState<{
@@ -290,23 +290,8 @@ export function TaskbarIslandView() {
   configRef.current = config;
 
   // Hydrate initial state and subscribe to live backend events.
+  // Bind listeners BEFORE invoking `getTaskbarIslandConfig` so initial visibility is never missed.
   useEffect(() => {
-    void Promise.all([
-      api.getPlayerSnapshot().then((snap) => {
-        setPlaybackState(snap.state);
-        setCurrentTrack(snap.currentTrack);
-        setPositionMs(snap.positionMs);
-        setDurationMs(snap.currentTrack?.durationMs ?? 0);
-        setShuffle(snap.shuffle);
-        setAutoDjEnabled(snap.autoDjEnabled ?? false);
-      }),
-      api.getSignalPath().then(setSignalPath).catch(() => undefined),
-      api
-        .getTaskbarIslandConfig()
-        .then((cfg) => setConfig(cfg))
-        .catch(() => undefined),
-    ]);
-
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
     const register = (unsub: () => void) => {
@@ -375,7 +360,29 @@ export function TaskbarIslandView() {
       );
     };
 
-    void bind();
+    void bind().then(() => {
+      if (cancelled) return;
+      void Promise.all([
+        api.getPlayerSnapshot().then((snap) => {
+          if (cancelled) return;
+          setPlaybackState(snap.state);
+          setCurrentTrack(snap.currentTrack);
+          setPositionMs(snap.positionMs);
+          setDurationMs(snap.currentTrack?.durationMs ?? 0);
+          setShuffle(snap.shuffle);
+          setAutoDjEnabled(snap.autoDjEnabled ?? false);
+        }),
+        api.getSignalPath().then((sp) => {
+          if (!cancelled) setSignalPath(sp);
+        }).catch(() => undefined),
+        api
+          .getTaskbarIslandConfig()
+          .then((cfg) => {
+            if (!cancelled) setConfig(cfg);
+          })
+          .catch(() => undefined),
+      ]);
+    });
     return () => {
       cancelled = true;
       for (const unsub of unlisteners) unsub();

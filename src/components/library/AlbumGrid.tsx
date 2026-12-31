@@ -1,14 +1,26 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Disc3, Play } from "lucide-react";
+import { Ban, Disc3, Pencil, Play } from "lucide-react";
+import { toast } from "sonner";
 import { getSavedScroll, saveScroll } from "@/lib/scrollMemory";
 import { api, coverUrl } from "@/lib/tauri";
 import { formatKhzShort, isHiRes } from "@/lib/format";
 import type { AlbumSummary } from "@/lib/types";
+import { useLibraryStore } from "@/stores/useLibraryStore";
 import { usePlayerStore } from "@/stores/usePlayerStore";
+import { useUiStore } from "@/stores/useUiStore";
 import { AlphabetRail, getIndexLetter } from "@/components/library/AlphabetRail";
 import { useScrollRailVisibility } from "@/lib/useScrollRailVisibility";
 import { Badge } from "@/components/ui/badge";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+
+const BASE_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
 const GRID_PADDING_X = 48; // p-6 left + right
 const GRID_GAP = 20; // gap-5
@@ -23,6 +35,8 @@ interface AlbumGridProps {
 
 export function AlbumGrid({ albums, scrollKey, onSelect }: AlbumGridProps) {
   const playTracks = usePlayerStore((s) => s.playTracks);
+  const openAlbumTagEditor = useUiStore((s) => s.openAlbumTagEditor);
+  const refreshAll = useLibraryStore((s) => s.refreshAll);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(1024);
   const [activeLetter, setActiveLetter] = useState<string | null>(null);
@@ -43,7 +57,7 @@ export function AlbumGrid({ albums, scrollKey, onSelect }: AlbumGridProps) {
 
   const { sortedAlbums, availableLetters, firstIndexByLetter } = useMemo(() => {
     const sorted = [...albums].sort((a, b) =>
-      a.album.localeCompare(b.album, undefined, { sensitivity: "base" }),
+      BASE_COLLATOR.compare(a.album, b.album),
     );
     const letters = new Set<string>();
     const firstMap = new Map<string, number>();
@@ -195,64 +209,134 @@ export function AlbumGrid({ albums, scrollKey, onSelect }: AlbumGridProps) {
                 {rowAlbums.map((album) => {
                   const art = coverUrl(album.coverPath);
                   const hiRes = isHiRes(album.maxBitDepth, album.maxSampleRate);
+                  const allExcluded = Boolean(album.allExcludedFromAutoDj);
                   return (
-                    <div
-                      key={`${album.albumArtist}::${album.album}`}
-                      onClick={() => {
-                        if (scrollKey && scrollRef.current) {
-                          saveScroll(scrollKey, scrollRef.current.scrollTop);
-                        }
-                        onSelect(album);
-                      }}
-                      className="group cursor-pointer select-none"
-                    >
-                      <div
-                        className="relative w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#111317] transition-colors group-hover:border-white/[0.16]"
-                        style={{ height: `${Math.floor(cardWidth)}px` }}
-                      >
-                        {art ? (
-                          <img
-                            src={art}
-                            alt={album.album}
-                            loading="lazy"
-                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                          />
-                        ) : (
-                          <div className="flex h-full w-full items-center justify-center text-[#3A3E47]">
-                            <Disc3 className="h-12 w-12" strokeWidth={1.25} />
-                          </div>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={(e) => void handleQuickPlay(e, album)}
-                          className="absolute bottom-2.5 right-2.5 flex h-9 w-9 translate-y-1 items-center justify-center rounded-full bg-[#F3F4F6] text-[#0A0B0D] opacity-0 shadow-lg transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 hover:scale-105"
-                          title="Play Album"
+                    <ContextMenu key={`${album.albumArtist}::${album.album}`}>
+                      <ContextMenuTrigger asChild>
+                        <div
+                          onClick={() => {
+                            if (scrollKey && scrollRef.current) {
+                              saveScroll(scrollKey, scrollRef.current.scrollTop);
+                            }
+                            onSelect(album);
+                          }}
+                          className="group cursor-pointer select-none"
                         >
-                          <Play
-                            className="h-4 w-4 fill-current ml-0.5"
-                            strokeWidth={1.5}
-                          />
-                        </button>
-                      </div>
+                          <div
+                            className="relative w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#111317] transition-colors group-hover:border-white/[0.16]"
+                            style={{ height: `${Math.floor(cardWidth)}px` }}
+                          >
+                            {art ? (
+                              <img
+                                src={art}
+                                alt={album.album}
+                                loading="lazy"
+                                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                              />
+                            ) : (
+                              <div className="flex h-full w-full items-center justify-center text-[#3A3E47]">
+                                <Disc3 className="h-12 w-12" strokeWidth={1.25} />
+                              </div>
+                            )}
 
-                      <div className="mt-2.5 space-y-0.5">
-                        <div className="truncate text-[13px] font-medium text-[#F3F4F6]">
-                          {album.album}
+                            {allExcluded && (
+                              <div
+                                title="Excluded from Auto-DJ"
+                                className="absolute top-2.5 left-2.5 flex h-6 w-6 items-center justify-center rounded-full border border-white/[0.12] bg-[#0A0B0D]/80 text-[#8A8F98] backdrop-blur-sm"
+                              >
+                                <Ban className="h-3.5 w-3.5" strokeWidth={1.5} />
+                              </div>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={(e) => void handleQuickPlay(e, album)}
+                              className="absolute bottom-2.5 right-2.5 flex h-9 w-9 translate-y-1 items-center justify-center rounded-full bg-[#F3F4F6] text-[#0A0B0D] opacity-0 shadow-lg transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 hover:scale-105"
+                              title="Play Album"
+                            >
+                              <Play
+                                className="h-4 w-4 fill-current ml-0.5"
+                                strokeWidth={1.5}
+                              />
+                            </button>
+                          </div>
+
+                          <div className="mt-2.5 space-y-0.5">
+                            <div className="truncate text-[13px] font-medium text-[#F3F4F6]">
+                              {album.album}
+                            </div>
+                            <div className="truncate text-[12px] text-[#8A8F98]">
+                              {album.albumArtist}
+                              {album.year ? ` · ${album.year}` : ""}
+                            </div>
+                            <div className="pt-1">
+                              <Badge variant={hiRes ? "hires" : "default"}>
+                                {album.primaryCodec} ·{" "}
+                                {album.maxBitDepth > 1 ? `${album.maxBitDepth}/` : ""}
+                                {formatKhzShort(album.maxSampleRate)}
+                              </Badge>
+                            </div>
+                          </div>
                         </div>
-                        <div className="truncate text-[12px] text-[#8A8F98]">
-                          {album.albumArtist}
-                          {album.year ? ` · ${album.year}` : ""}
-                        </div>
-                        <div className="pt-1">
-                          <Badge variant={hiRes ? "hires" : "default"}>
-                            {album.primaryCodec} ·{" "}
-                            {album.maxBitDepth > 1 ? `${album.maxBitDepth}/` : ""}
-                            {formatKhzShort(album.maxSampleRate)}
-                          </Badge>
-                        </div>
-                      </div>
-                    </div>
+                      </ContextMenuTrigger>
+                      <ContextMenuContent>
+                        <ContextMenuItem
+                          onSelect={() => {
+                            void api.getAlbumTracks(album.album, album.albumArtist).then((tr) => {
+                              if (tr.length > 0) void playTracks(tr, 0);
+                            });
+                          }}
+                        >
+                          <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          <span>Play Album</span>
+                        </ContextMenuItem>
+                        <ContextMenuItem
+                          onSelect={() => {
+                            void api.getAlbumTracks(album.album, album.albumArtist).then((tr) => {
+                              if (tr.length > 0) {
+                                openAlbumTagEditor({
+                                  album: album.album,
+                                  albumArtist: album.albumArtist,
+                                  coverPath: album.coverPath,
+                                  tracks: tr,
+                                });
+                              }
+                            });
+                          }}
+                        >
+                          <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          <span>Edit Album Tags</span>
+                        </ContextMenuItem>
+                        <ContextMenuSeparator />
+                        <ContextMenuItem
+                          onSelect={() => {
+                            const nextExcluded = !allExcluded;
+                            void api
+                              .setAlbumExcludeFromAutoDj(
+                                album.album,
+                                album.albumArtist,
+                                nextExcluded,
+                              )
+                              .then(async () => {
+                                await refreshAll();
+                                toast.success(
+                                  nextExcluded
+                                    ? `Excluded "${album.album}" from Auto-DJ`
+                                    : `Included "${album.album}" in Auto-DJ`,
+                                );
+                              })
+                              .catch((err) => toast.error(String(err)));
+                          }}
+                        >
+                          <Ban className="h-3.5 w-3.5 text-[#8A8F98]" strokeWidth={1.5} />
+                          <span>
+                            {allExcluded
+                              ? "Include Album in Auto-DJ"
+                              : "Exclude Album from Auto-DJ"}
+                          </span>
+                        </ContextMenuItem>
+                      </ContextMenuContent>
+                    </ContextMenu>
                   );
                 })}
               </div>

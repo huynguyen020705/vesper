@@ -232,6 +232,12 @@ export const api = {
     invoke<ArrayBuffer>("read_booklet_page", { bookletPath, pageIndex }),
   openBookletExternal: (bookletPath: string) =>
     invoke<void>("open_booklet_external", { bookletPath }),
+  setTrackExcludeFromAutoDj: (trackId: number, excluded: boolean) =>
+    invoke<TrackRecord>("set_track_exclude_from_auto_dj", { trackId, excluded }),
+  setAlbumExcludeFromAutoDj: (album: string, albumArtist: string, excluded: boolean) =>
+    invoke<number>("set_album_exclude_from_auto_dj", { album, albumArtist, excluded }),
+  getExcludedAutoDjTracks: () =>
+    invoke<TrackRecord[]>("get_excluded_auto_dj_tracks"),
 
   // Analysis
   subscribeFft: (generation: number, onFrame: (bins: Uint8Array) => void) => {

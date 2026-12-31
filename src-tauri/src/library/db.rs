@@ -17,8 +17,8 @@ use crate::library::{
     TrackRecord,
 };
 
-/// Current SQLite library schema version (`v4` adds indexed Unicode `album_norm`).
-pub const LIBRARY_SCHEMA_VERSION: i64 = 4;
+/// Current SQLite library schema version (`v5` adds `exclude_from_auto_dj`).
+pub const LIBRARY_SCHEMA_VERSION: i64 = 5;
 
 /// Thread-safe SQLite database wrapper for Vesper's library index.
 pub struct LibraryDb {
@@ -53,7 +53,7 @@ impl LibraryDb {
         )?;
 
         if !has_tracks_table {
-            conn.execute_batch(FRESH_V4_SCHEMA_SQL)?;
+            conn.execute_batch(FRESH_V5_SCHEMA_SQL)?;
         } else if current_ver < LIBRARY_SCHEMA_VERSION {
             if is_file && path.exists() {
                 let bak = path.with_extension(format!("sqlite.bak-v{current_ver}"));
@@ -95,6 +95,16 @@ impl LibraryDb {
                 tx.execute_batch(
                     "CREATE INDEX IF NOT EXISTS idx_tracks_album_norm ON tracks(album_norm);
                      PRAGMA user_version = 4;",
+                )?;
+                tx.commit()?;
+            }
+
+            if current_ver < 5 {
+                let tx = conn.transaction()?;
+                tx.execute_batch(
+                    "ALTER TABLE tracks ADD COLUMN exclude_from_auto_dj INTEGER NOT NULL DEFAULT 0;
+                     CREATE INDEX IF NOT EXISTS idx_tracks_exclude_auto_dj ON tracks(exclude_from_auto_dj);
+                     PRAGMA user_version = 5;",
                 )?;
                 tx.commit()?;
             }
@@ -321,6 +331,42 @@ impl LibraryDb {
         Ok(changed)
     }
 
+    /// Returns a `path -> cover_path` map for all indexed tracks so incremental scans can
+    /// sync newly added or updated folder cover art without Force Rescan.
+    pub fn get_cover_map(&self) -> Result<HashMap<String, Option<String>>, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT DISTINCT path, cover_path FROM tracks")?;
+        let rows =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (p, c) = r?;
+            map.insert(p, c);
+        }
+        Ok(map)
+    }
+
+    /// Updates `cover_path` for a batch of file paths in a single SQLite transaction.
+    pub fn batch_update_cover_paths(
+        &self,
+        updates: &[(String, Option<String>)],
+    ) -> Result<usize, LibraryError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare("UPDATE tracks SET cover_path = ?2 WHERE path = ?1")?;
+            for (path, cover) in updates {
+                changed += stmt.execute(params![path, cover])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Returns all distinct non-empty `booklet_path` values referenced by the library.
     pub fn get_distinct_booklet_paths(&self) -> Result<Vec<String>, LibraryError> {
         let conn = self.conn.lock();
@@ -341,22 +387,91 @@ impl LibraryDb {
         )?)
     }
 
+    /// Removes indexed tracks whose backing files no longer exist on **online** watched folders.
+    ///
+    /// Performs all filesystem checks outside the DB mutex and refuses to delete tracks living
+    /// under temporarily offline watched roots (e.g. unplugged USB HDD or disconnected NAS),
+    /// preserving favorites, playlists, play history, and DR/R128 metrics.
     pub fn prune_missing_files(&self) -> Result<usize, LibraryError> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT DISTINCT path FROM tracks")?;
-        let paths: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .filter_map(Result::ok)
-            .collect();
-        drop(stmt);
+        let (watched_folders, paths): (Vec<String>, Vec<String>) = {
+            let conn = self.conn.lock();
+            let mut wf_stmt = conn.prepare("SELECT path FROM watched_folders")?;
+            let folders: Vec<String> = wf_stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect();
+            drop(wf_stmt);
+            let mut stmt = conn.prepare("SELECT DISTINCT path FROM tracks")?;
+            let list: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect();
+            (folders, list)
+        };
 
-        let mut removed = 0usize;
-        for p in paths {
-            let path = Path::new(&p);
-            if !path.exists() || !crate::library::scanner::is_indexable_audio_path(path) {
-                removed += conn.execute("DELETE FROM tracks WHERE path = ?1", params![p])?;
+        // Check filesystem completely outside the SQLite mutex.
+        let mut online_roots = Vec::<String>::new();
+        let mut offline_roots = Vec::<String>::new();
+        for folder in &watched_folders {
+            let norm = normalize_dir_key(folder);
+            if norm.is_empty() {
+                continue;
+            }
+            if Path::new(folder).exists() {
+                online_roots.push(norm);
+            } else {
+                offline_roots.push(norm);
             }
         }
+
+        let is_under_root = |path_norm: &str, root_norm: &str| -> bool {
+            path_norm == root_norm
+                || path_norm
+                    .strip_prefix(root_norm)
+                    .is_some_and(|rest| rest.starts_with('\\'))
+        };
+
+        let mut to_delete = Vec::<String>::new();
+        for p in paths {
+            let p_norm = normalize_dir_key(&p);
+            // If the track resides under an offline watched folder (and no more-specific online
+            // folder matches it), protect it from cascading deletion.
+            let longest_offline = offline_roots
+                .iter()
+                .filter(|r| is_under_root(&p_norm, r))
+                .map(|r| r.len())
+                .max();
+            let longest_online = online_roots
+                .iter()
+                .filter(|r| is_under_root(&p_norm, r))
+                .map(|r| r.len())
+                .max();
+            if let Some(off_len) = longest_offline
+                && longest_online.is_none_or(|on_len| off_len >= on_len)
+            {
+                continue;
+            }
+
+            let path = Path::new(&p);
+            if !path.exists() || !crate::library::scanner::is_indexable_audio_path(path) {
+                to_delete.push(p);
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut del = tx.prepare("DELETE FROM tracks WHERE path = ?1")?;
+            for p in &to_delete {
+                removed += del.execute(params![p])?;
+            }
+        }
+        tx.commit()?;
         Ok(removed)
     }
 
@@ -591,6 +706,7 @@ impl LibraryDb {
                 edition_label: t.edition_label.clone(),
                 album_dr_score: t.album_dr_score,
                 booklet_path: t.booklet_path.clone(),
+                exclude_from_auto_dj: t.exclude_from_auto_dj,
             })
             .collect();
 
@@ -639,7 +755,7 @@ impl LibraryDb {
                 "SELECT
                     path, album, album_artist, year, cover_path, duration_ms,
                     sample_rate, bit_depth, codec, canonical_album_key,
-                    edition_label, album_dr_score, booklet_path
+                    edition_label, album_dr_score, booklet_path, exclude_from_auto_dj
                  FROM tracks",
             )?;
             let mapped = stmt.query_map([], |r| {
@@ -657,6 +773,7 @@ impl LibraryDb {
                     edition_label: r.get(10)?,
                     album_dr_score: r.get::<_, Option<i64>>(11)?.map(|v| v as u8),
                     booklet_path: r.get(12)?,
+                    exclude_from_auto_dj: r.get::<_, i64>(13).unwrap_or(0) == 1,
                 })
             })?;
             collect_rows(mapped)?
@@ -981,6 +1098,59 @@ impl LibraryDb {
             |r| r.get(0),
         )?;
         Ok(fav == 1)
+    }
+
+    /// Marks a single track as excluded from (or included back into) Local Auto-DJ.
+    pub fn set_track_exclude_from_auto_dj(
+        &self,
+        track_id: i64,
+        excluded: bool,
+    ) -> Result<TrackRecord, LibraryError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE tracks SET exclude_from_auto_dj = ?2 WHERE id = ?1",
+            params![track_id, if excluded { 1_i64 } else { 0_i64 }],
+        )?;
+        let mut stmt = conn.prepare(&format!("{TRACK_SELECT} WHERE id = ?1"))?;
+        stmt.query_row(params![track_id], map_track_row)
+            .map_err(LibraryError::from)
+    }
+
+    /// Marks every track in the unified album component (`album_norm` + Union-Find grouping)
+    /// as excluded from (or included back into) Local Auto-DJ.
+    pub fn set_album_exclude_from_auto_dj(
+        &self,
+        album: &str,
+        album_artist: &str,
+        excluded: bool,
+    ) -> Result<Vec<i64>, LibraryError> {
+        let tracks = self.get_album_tracks(album, album_artist)?;
+        if tracks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = tracks.iter().map(|t| t.id).collect();
+        let val = if excluded { 1_i64 } else { 0_i64 };
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE tracks SET exclude_from_auto_dj = ?2 WHERE id = ?1")?;
+            for &id in &ids {
+                stmt.execute(params![id, val])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Returns all tracks currently excluded from Local Auto-DJ.
+    pub fn get_excluded_auto_dj_tracks(&self) -> Result<Vec<TrackRecord>, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&format!(
+            "{TRACK_SELECT} WHERE exclude_from_auto_dj = 1 ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE"
+        ))?;
+        let rows = stmt.query_map([], map_track_row)?;
+        collect_rows(rows)
     }
 
     /// Returns tracks lacking EBU R128 / DR analysis (or all tracks when `force` is true).
@@ -1523,7 +1693,7 @@ const TRACK_SELECT: &str = "SELECT
     replay_gain_track_db, replay_gain_album_db, replay_gain_peak,
     true_peak_dbtp, dr_score, album_dr_score,
     canonical_album_key, edition_label, play_count, last_played_at, booklet_path,
-    iso_area, iso_track_index, iso_start_lsn, iso_end_lsn
+    iso_area, iso_track_index, iso_start_lsn, iso_end_lsn, exclude_from_auto_dj
  FROM tracks";
 
 const TRACK_SELECT_T: &str = "SELECT
@@ -1535,7 +1705,7 @@ const TRACK_SELECT_T: &str = "SELECT
     t.replay_gain_track_db, t.replay_gain_album_db, t.replay_gain_peak,
     t.true_peak_dbtp, t.dr_score, t.album_dr_score,
     t.canonical_album_key, t.edition_label, t.play_count, t.last_played_at, t.booklet_path,
-    t.iso_area, t.iso_track_index, t.iso_start_lsn, t.iso_end_lsn";
+    t.iso_area, t.iso_track_index, t.iso_start_lsn, t.iso_end_lsn, t.exclude_from_auto_dj";
 
 fn map_track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
     Ok(TrackRecord {
@@ -1575,6 +1745,7 @@ fn map_track_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
         iso_track_index: r.get::<_, Option<i64>>(33)?.map(|v| v as u32),
         iso_start_lsn: r.get::<_, Option<i64>>(34)?.map(|v| v as u32),
         iso_end_lsn: r.get::<_, Option<i64>>(35)?.map(|v| v as u32),
+        exclude_from_auto_dj: r.get::<_, i64>(36).unwrap_or(0) == 1,
     })
 }
 
@@ -1595,7 +1766,7 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-const FRESH_V4_SCHEMA_SQL: &str = "
+const FRESH_V5_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS watched_folders (
         path TEXT PRIMARY KEY
     );
@@ -1639,6 +1810,7 @@ const FRESH_V4_SCHEMA_SQL: &str = "
         play_count INTEGER NOT NULL DEFAULT 0,
         last_played_at INTEGER,
         booklet_path TEXT,
+        exclude_from_auto_dj INTEGER NOT NULL DEFAULT 0,
         modified_secs INTEGER NOT NULL DEFAULT 0
     );
 
@@ -1651,6 +1823,7 @@ const FRESH_V4_SCHEMA_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_tracks_canonical_album ON tracks(canonical_album_key);
     CREATE INDEX IF NOT EXISTS idx_tracks_dr ON tracks(dr_score);
     CREATE INDEX IF NOT EXISTS idx_tracks_play_count ON tracks(play_count);
+    CREATE INDEX IF NOT EXISTS idx_tracks_exclude_auto_dj ON tracks(exclude_from_auto_dj);
 
     CREATE TABLE IF NOT EXISTS playlists (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1683,7 +1856,7 @@ const FRESH_V4_SCHEMA_SQL: &str = "
         updated_at INTEGER NOT NULL
     );
 
-    PRAGMA user_version = 4;
+    PRAGMA user_version = 5;
 ";
 
 const MIGRATE_TO_V2_SQL: &str = "
@@ -1799,6 +1972,7 @@ struct AlbumGroupRow {
     edition_label: Option<String>,
     album_dr_score: Option<u8>,
     booklet_path: Option<String>,
+    exclude_from_auto_dj: bool,
 }
 
 struct DisjointSet {
@@ -2123,6 +2297,12 @@ fn summarize_album_component(rows: &[AlbumGroupRow], comp: &[usize]) -> AlbumSum
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| crate::library::scanner::canonical_album_key(&album_artist, &album));
 
+    let excluded_track_count = comp
+        .iter()
+        .filter(|&&i| rows[i].exclude_from_auto_dj)
+        .count() as u32;
+    let all_excluded_from_auto_dj = !comp.is_empty() && excluded_track_count == comp.len() as u32;
+
     AlbumSummary {
         album,
         album_artist,
@@ -2138,6 +2318,8 @@ fn summarize_album_component(rows: &[AlbumGroupRow], comp: &[usize]) -> AlbumSum
         album_dr_score,
         booklet_path,
         edition_count: 1,
+        all_excluded_from_auto_dj,
+        excluded_track_count,
     }
 }
 
@@ -2474,7 +2656,7 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("read user_version");
-        assert_eq!(ver, 4);
+        assert_eq!(ver, LIBRARY_SCHEMA_VERSION);
 
         let norm: String = db
             .conn
@@ -2736,5 +2918,125 @@ mod tests {
         assert_eq!(node.track_count, 1);
         assert_eq!(node.children.len(), 1);
         assert_eq!(node.children[0].name, "Canlı");
+    }
+
+    #[test]
+    fn prune_missing_files_protects_offline_watched_folders() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_prune_offline_{}",
+            std::process::id()
+        ));
+        let online_dir = dir.join("online");
+        let offline_dir = dir.join("unplugged_usb_nonexistent");
+        fs::create_dir_all(&online_dir).expect("mkdir online");
+        let kept_file = online_dir.join("kept.flac");
+        let deleted_file = online_dir.join("deleted.flac");
+        fs::write(&kept_file, b"ok").expect("write kept");
+
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        db.add_watched_folder(&online_dir.to_string_lossy()).expect("add online");
+        db.add_watched_folder(&offline_dir.to_string_lossy()).expect("add offline");
+
+        let offline_file = offline_dir.join("album").join("usb_song.flac");
+        let rows = vec![
+            make_track(&kept_file.to_string_lossy(), "Kept", "A", "A", "Alb", 1, None),
+            make_track(&deleted_file.to_string_lossy(), "Deleted", "A", "A", "Alb", 2, None),
+            make_track(&offline_file.to_string_lossy(), "UsbSong", "B", "B", "UsbAlb", 1, None),
+        ];
+        db.upsert_tracks(&rows).expect("upsert");
+
+        let usb_id = db
+            .get_all_tracks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title == "UsbSong")
+            .unwrap()
+            .id;
+        db.toggle_favorite(usb_id).expect("fav usb");
+        let pl = db.create_playlist("Roadtrip").expect("pl");
+        db.add_track_to_playlist(pl.id, usb_id).expect("add to pl");
+
+        let removed = db.prune_missing_files().expect("prune");
+        assert_eq!(removed, 1);
+
+        let remaining = db.get_all_tracks().expect("remaining");
+        let titles: Vec<&str> = remaining.iter().map(|t| t.title.as_str()).collect();
+        assert!(titles.contains(&"Kept"));
+        assert!(!titles.contains(&"Deleted"));
+        assert!(titles.contains(&"UsbSong"));
+        assert_eq!(db.get_favorite_tracks().unwrap().len(), 1);
+        assert_eq!(db.get_playlist_tracks(pl.id).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_v4_to_v5_migration_creates_backup_and_preserves_exclude_flag_on_rescan() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_v4_to_v5_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("library.sqlite");
+        let bak_path = dir.join("library.sqlite.bak-v4");
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(&bak_path);
+
+        // Seed a genuine v4 schema DB without `exclude_from_auto_dj`.
+        {
+            let conn = Connection::open(&db_path).expect("open raw v4");
+            conn.execute_batch(
+                "CREATE TABLE watched_folders (path TEXT PRIMARY KEY);
+                 CREATE TABLE tracks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL, cue_start_frame INTEGER, cue_end_frame INTEGER,
+                    iso_area TEXT, iso_track_index INTEGER, iso_start_lsn INTEGER, iso_end_lsn INTEGER,
+                    title TEXT NOT NULL, artist TEXT NOT NULL, album_artist TEXT NOT NULL,
+                    album TEXT NOT NULL, album_norm TEXT NOT NULL DEFAULT '', composer TEXT,
+                    track_number INTEGER, disc_number INTEGER, year INTEGER, genre TEXT,
+                    codec TEXT NOT NULL, sample_rate INTEGER NOT NULL, bit_depth INTEGER NOT NULL,
+                    channels INTEGER NOT NULL, bitrate_kbps INTEGER, duration_ms INTEGER NOT NULL,
+                    cover_path TEXT, is_favorite INTEGER NOT NULL DEFAULT 0,
+                    replay_gain_track_db REAL, replay_gain_album_db REAL, replay_gain_peak REAL,
+                    true_peak_dbtp REAL, dr_score INTEGER, album_dr_score INTEGER,
+                    analyzed_at INTEGER, canonical_album_key TEXT, edition_label TEXT,
+                    play_count INTEGER NOT NULL DEFAULT 0, last_played_at INTEGER,
+                    booklet_path TEXT, modified_secs INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE UNIQUE INDEX idx_tracks_unique_key
+                    ON tracks(path, COALESCE(cue_start_frame, -1), COALESCE(iso_area, ''), COALESCE(iso_track_index, -1));
+                 INSERT INTO tracks (path, title, artist, album_artist, album, album_norm, codec, sample_rate, bit_depth, channels, duration_ms, is_favorite)
+                 VALUES ('D:\\M\\01.flac', 'Old Song', 'Art', 'Art', 'Alb', 'alb', 'FLAC', 44100, 16, 2, 180000, 1);
+                 PRAGMA user_version = 4;",
+            )
+            .expect("seed v4");
+        }
+
+        let db = LibraryDb::open(&db_path).expect("migrate v4 -> v5");
+        assert!(bak_path.exists(), "expected .bak-v4 backup");
+
+        let ver: i64 = db
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("ver");
+        assert_eq!(ver, LIBRARY_SCHEMA_VERSION);
+
+        let t0 = &db.get_all_tracks().expect("all")[0];
+        assert!(t0.is_favorite);
+        assert!(!t0.exclude_from_auto_dj);
+
+        // Exclude track and confirm upsert_tracks rescan preserves exclude_from_auto_dj = true.
+        let excluded = db
+            .set_track_exclude_from_auto_dj(t0.id, true)
+            .expect("exclude");
+        assert!(excluded.exclude_from_auto_dj);
+        let refreshed = make_track(r"D:\M\01.flac", "Old Song", "Art", "Art", "Alb", 1, None);
+        db.upsert_tracks(&[refreshed]).expect("rescan upsert");
+        assert!(db.get_track_by_id(t0.id).unwrap().unwrap().exclude_from_auto_dj);
+        assert_eq!(db.get_excluded_auto_dj_tracks().unwrap().len(), 1);
+        assert!(db.get_albums().unwrap()[0].all_excluded_from_auto_dj);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

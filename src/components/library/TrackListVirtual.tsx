@@ -3,6 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   Activity,
+  Ban,
   BarChart3,
   Disc3,
   FolderOpen,
@@ -347,11 +348,19 @@ export const TrackListVirtual = memo(function TrackListVirtual({
 
                     <span
                       className={cn(
-                        "truncate font-medium",
+                        "flex min-w-0 items-center gap-1.5 font-medium",
                         isActive ? "text-[#C7D2FE]" : "text-[#F3F4F6]",
                       )}
                     >
-                      {track.title}
+                      <span className="truncate">{track.title}</span>
+                      {track.excludeFromAutoDj && (
+                        <span
+                          title="Excluded from Auto-DJ"
+                          className="shrink-0 text-[#8A8F98]/80"
+                        >
+                          <Ban className="h-3 w-3" strokeWidth={1.5} />
+                        </span>
+                      )}
                     </span>
 
                     <span className="truncate text-[12.5px] text-[#8A8F98]">
@@ -438,6 +447,31 @@ export const TrackListVirtual = memo(function TrackListVirtual({
                     <Sparkles className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
                     <span>Start Auto-DJ from this track</span>
                   </ContextMenuItem>
+                  {track.id > 0 && (
+                    <ContextMenuItem
+                      onSelect={() => {
+                        const nextExcluded = !Boolean(track.excludeFromAutoDj);
+                        void api
+                          .setTrackExcludeFromAutoDj(track.id, nextExcluded)
+                          .then((updated) => {
+                            useLibraryStore.getState().patchTrack(updated);
+                            toast.success(
+                              nextExcluded
+                                ? "Excluded from Auto-DJ"
+                                : "Included back in Auto-DJ",
+                            );
+                          })
+                          .catch((err) => toast.error(String(err)));
+                      }}
+                    >
+                      <Ban className="h-3.5 w-3.5 text-[#8A8F98]" strokeWidth={1.5} />
+                      <span>
+                        {track.excludeFromAutoDj
+                          ? "Include in Auto-DJ"
+                          : "Exclude from Auto-DJ"}
+                      </span>
+                    </ContextMenuItem>
+                  )}
                   <ContextMenuItem onSelect={() => void toggleFavorite(track.id)}>
                     <Heart className="h-3.5 w-3.5" strokeWidth={1.5} />
                     <span>{isFav ? "Remove Favorite" : "Add to Favorites"}</span>

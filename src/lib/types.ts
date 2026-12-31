@@ -169,6 +169,7 @@ export interface TrackRecord {
   isoTrackIndex?: number | null;
   isoStartLsn?: number | null;
   isoEndLsn?: number | null;
+  excludeFromAutoDj?: boolean;
 }
 
 export interface AlbumSummary {
@@ -186,6 +187,8 @@ export interface AlbumSummary {
   albumDrScore?: number | null;
   bookletPath?: string | null;
   editionCount?: number;
+  allExcludedFromAutoDj?: boolean;
+  excludedTrackCount?: number;
 }
 
 export interface ArtistSummary {

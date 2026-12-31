@@ -6,8 +6,11 @@
 //! - Windows MMCSS `"Pro Audio"` thread priority with RAII cleanup.
 //! - Clean detection of `AUDCLNT_E_DEVICE_INVALIDATED` for USB DAC hot-unplug recovery.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
 
 use ringbuf::traits::{Consumer, Observer};
 use ringbuf::HeapCons;
@@ -94,6 +97,33 @@ impl Default for RtControl {
     }
 }
 
+/// Process-wide cache of probed exclusive sample rates keyed by WASAPI endpoint ID.
+fn device_rate_cache() -> &'static Mutex<HashMap<String, Vec<u32>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<u32>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clears cached WASAPI exclusive sample-rate probes after any hot-plug or state change.
+pub fn invalidate_device_rate_cache() {
+    device_rate_cache().lock().clear();
+}
+
+/// Returns cached exclusive sample rates for `device_id`, probing hardware once on cache miss.
+pub fn probe_device_exclusive_rates_cached(device: &Device, device_id: &str) -> Vec<u32> {
+    if !device_id.is_empty()
+        && let Some(hit) = device_rate_cache().lock().get(device_id)
+    {
+        return hit.clone();
+    }
+    let rates = probe_device_exclusive_rates(device);
+    if !device_id.is_empty() {
+        device_rate_cache()
+            .lock()
+            .insert(device_id.to_owned(), rates.clone());
+    }
+    rates
+}
+
 /// Enumerates active Windows render devices and probes supported exclusive sample rates.
 pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>, AudioError> {
     let _ = initialize_mta();
@@ -123,7 +153,8 @@ pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>, AudioError> {
         let description = device.get_description().unwrap_or_default();
         let is_default = default_id.as_deref() == Some(id.as_str());
 
-        let (mix_rate, mix_channels, supported_exclusive_rates) = probe_device_capabilities(&device);
+        let (mix_rate, mix_channels, supported_exclusive_rates) =
+            probe_device_capabilities(&device, &id);
         let supports_hardware_volume = endpoint_volume::probe_hardware_volume_support(Some(&id));
 
         devices.push(AudioDeviceInfo {
@@ -169,8 +200,8 @@ pub fn probe_device_exclusive_rates(device: &Device) -> Vec<u32> {
     rates
 }
 
-/// Probes the device mix format and standard exclusive sample rates safely.
-fn probe_device_capabilities(device: &Device) -> (u32, u16, Vec<u32>) {
+/// Probes the device mix format and standard exclusive sample rates safely (cached by ID).
+fn probe_device_capabilities(device: &Device, device_id: &str) -> (u32, u16, Vec<u32>) {
     let Ok(client) = device.get_iaudioclient() else {
         return (48_000, 2, Vec::new());
     };
@@ -178,7 +209,11 @@ fn probe_device_capabilities(device: &Device) -> (u32, u16, Vec<u32>) {
         Ok(mf) => (mf.get_samplespersec(), mf.get_nchannels()),
         Err(_) => (48_000, 2),
     };
-    (mix_rate, mix_channels, probe_device_exclusive_rates(device))
+    (
+        mix_rate,
+        mix_channels,
+        probe_device_exclusive_rates_cached(device, device_id),
+    )
 }
 
 /// Opens a device by explicit endpoint ID or falls back to the system default render device.

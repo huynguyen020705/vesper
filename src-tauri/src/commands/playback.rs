@@ -384,3 +384,76 @@ pub fn seed_auto_dj_from_track(
     state.save_config();
     Ok(snap)
 }
+
+#[tauri::command]
+pub fn set_track_exclude_from_auto_dj(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    track_id: i64,
+    excluded: bool,
+) -> Result<TrackRecord, String> {
+    let updated = state
+        .db
+        .set_track_exclude_from_auto_dj(track_id, excluded)
+        .map_err(|e| e.to_string())?;
+    let mut queue_changed = false;
+    if excluded {
+        let mut ids = std::collections::HashSet::with_capacity(1);
+        ids.insert(track_id);
+        let removed = state.queue.lock().remove_upcoming_auto_dj_by_ids(&ids);
+        if removed > 0 {
+            queue_changed = true;
+            let _ = state.maintain_auto_dj_queue(None);
+        }
+        state.sync_gapless_preload();
+    }
+    state.refresh_queue_tracks_from_db(&app, &[track_id]);
+    let _ = app.emit("library://track-updated", &updated);
+    if queue_changed {
+        state.emit_queue_updated(&app);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn set_album_exclude_from_auto_dj(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    album: String,
+    album_artist: String,
+    excluded: bool,
+) -> Result<usize, String> {
+    let affected_ids = state
+        .db
+        .set_album_exclude_from_auto_dj(&album, &album_artist, excluded)
+        .map_err(|e| e.to_string())?;
+    if affected_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut queue_changed = false;
+    if excluded {
+        let id_set: std::collections::HashSet<i64> = affected_ids.iter().copied().collect();
+        let removed = state.queue.lock().remove_upcoming_auto_dj_by_ids(&id_set);
+        if removed > 0 {
+            queue_changed = true;
+            let _ = state.maintain_auto_dj_queue(None);
+        }
+        state.sync_gapless_preload();
+    }
+    state.refresh_queue_tracks_from_db(&app, &affected_ids);
+    let _ = app.emit("library://updated", 0usize);
+    if queue_changed {
+        state.emit_queue_updated(&app);
+    }
+    Ok(affected_ids.len())
+}
+
+#[tauri::command]
+pub fn get_excluded_auto_dj_tracks(
+    state: State<'_, AppState>,
+) -> Result<Vec<TrackRecord>, String> {
+    state
+        .db
+        .get_excluded_auto_dj_tracks()
+        .map_err(|e| e.to_string())
+}

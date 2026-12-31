@@ -15,10 +15,10 @@ use crate::audio::decoder::{open_decoder_with_config, AudioSourceDecoder};
 use crate::audio::dsp::dsd_modulator::SigmaDeltaModulator;
 use crate::audio::dsp::resampler::resolve_target_sample_rate;
 use crate::audio::dsp::DspPipeline;
-use crate::audio::memory_play::{try_preload_track, MemoryPreloadResult};
+use crate::audio::memory_play::{try_preload_track_abortable, MemoryPreloadResult};
 use crate::audio::output::asio_out::{list_asio_devices, run_asio_render_loop};
 use crate::audio::output::wasapi_out::{
-    negotiate_exclusive_dop, negotiate_format, open_device, probe_device_exclusive_rates,
+    negotiate_exclusive_dop, negotiate_format, open_device, probe_device_exclusive_rates_cached,
     run_wasapi_render_loop,
 };
 use crate::audio::output::StreamExitReason;
@@ -30,11 +30,13 @@ use crate::audio::types::{
 
 use super::{ActiveSession, SharedTelemetry};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_session(
     req: TrackRequest,
     existing_decoder: Option<Box<dyn AudioSourceDecoder>>,
     mut ram_cached_bytes: Option<usize>,
     start_ms: u64,
+    play_generation: Option<u64>,
     config: &AudioConfig,
     telemetry: &Arc<SharedTelemetry>,
     event_tx: &Sender<AudioEngineEvent>,
@@ -46,17 +48,21 @@ pub(super) fn open_session(
     };
 
     // Memory Play: pre-decode full track into RAM when enabled and not already cached.
+    // Aborts immediately if a newer `Play` command supersedes `play_generation`.
     if config.memory_play.enabled && ram_cached_bytes.is_none() && !decoder.is_memory_cached() {
         let budget_bytes = (config.memory_play.max_budget_mb as usize).saturating_mul(1024 * 1024);
-        match try_preload_track(decoder.as_mut(), budget_bytes) {
-            Ok(MemoryPreloadResult::Cached {
+        match try_preload_track_abortable(decoder.as_mut(), budget_bytes, || {
+            play_generation
+                .is_some_and(|g| telemetry.playback_generation.load(Ordering::Acquire) > g)
+        }) {
+            Ok(Some(MemoryPreloadResult::Cached {
                 decoder: mem_dec,
                 bytes_used,
-            }) => {
+            })) => {
                 decoder = mem_dec;
                 ram_cached_bytes = Some(bytes_used);
             }
-            Ok(MemoryPreloadResult::SkippedOverBudget { estimated_bytes }) => {
+            Ok(Some(MemoryPreloadResult::SkippedOverBudget { estimated_bytes })) => {
                 let _ = event_tx.try_send(AudioEngineEvent::Notice {
                     level: NoticeLevel::Info,
                     message: format!(
@@ -65,6 +71,11 @@ pub(super) fn open_session(
                         config.memory_play.max_budget_mb
                     ),
                 });
+            }
+            Ok(None) => {
+                return Err(AudioError::InvalidState(
+                    "play session superseded during Memory Play preload".to_owned(),
+                ));
             }
             Err(e) => {
                 let _ = event_tx.try_send(AudioEngineEvent::Notice {
@@ -236,7 +247,7 @@ pub(super) fn open_session(
                 if is_dop || is_native_dsd || config.dsp.upsampling == UpsamplingMode::Off {
                     (source_fmt.sample_rate, None)
                 } else {
-                    let device_rates = probe_device_exclusive_rates(&device);
+                    let device_rates = probe_device_exclusive_rates_cached(&device, &dev_id);
                     resolve_target_sample_rate(
                         source_fmt.sample_rate,
                         config.dsp.upsampling,

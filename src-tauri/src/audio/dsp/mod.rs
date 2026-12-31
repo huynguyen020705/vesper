@@ -252,6 +252,12 @@ impl DspPipeline {
         }
     }
 
+    /// Updates the source bit depth during a gapless same-rate transition (e.g. 16-bit ↔ 24-bit
+    /// on an `I24In32` wire) so `pack_bit_exact` applies the exact shift for the incoming decoder.
+    pub fn set_source_bit_depth(&mut self, bit_depth: u16) {
+        self.source_bit_depth = bit_depth;
+    }
+
     /// Updates the ReplayGain multiplier during a gapless same-format track transition.
     pub fn update_replay_gain(
         &mut self,
@@ -1002,5 +1008,55 @@ mod tests {
             DspPipeline::new(&fmt44, &req, &cfg, 176_400, wire_dop, OutputMode::WasapiExclusive)
                 .unwrap();
         assert_eq!(dsp_dop.fft_sample_rate(), 44_100);
+    }
+
+    #[test]
+    fn gapless_16bit_to_24bit_on_i24in32_wire_is_bit_exact() {
+        let fmt16 = AudioFormat {
+            codec: CodecKind::Flac,
+            sample_rate: 44_100,
+            bit_depth: 16,
+            channels: 2,
+            total_frames: None,
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        };
+        let wire_i24_in_32 = StreamFormatDescriptor {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: false,
+            is_native_dsd: false,
+        };
+        let mut cfg = AudioConfig::default();
+        cfg.dsp.hard_bypass = true;
+        let req = TrackRequest::from_path("a.flac");
+        let mut dsp = DspPipeline::new(
+            &fmt16,
+            &req,
+            &cfg,
+            44_100,
+            wire_i24_in_32,
+            OutputMode::WasapiExclusive,
+        )
+        .unwrap();
+        assert!(dsp.is_bypass_active());
+
+        let mut wire_out = Vec::new();
+        let mut fft_out = Vec::new();
+        // 16-bit sample 0x1234 -> shifted left 16 bits into 32-bit container => 0x1234_0000
+        dsp.process(&[0.0, 0.0], &[0x1234, -0x1234], &mut wire_out, &mut fft_out)
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(wire_out[0..4].try_into().unwrap()), 0x1234_0000);
+
+        // Swap gaplessly to 24-bit source: sample 0x123456 -> shifted left 8 bits => 0x1234_5600
+        dsp.set_source_bit_depth(24);
+        dsp.process(&[0.0, 0.0], &[0x123456, -0x123456], &mut wire_out, &mut fft_out)
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(wire_out[0..4].try_into().unwrap()), 0x1234_5600);
     }
 }

@@ -302,6 +302,45 @@ impl PlayQueue {
         before - self.entries.len()
     }
 
+    /// Removes upcoming (non-locked) `QueueOrigin::AutoDj` entries whose track ID is in `excluded_ids`,
+    /// preserving the currently audible track, ringbuf-committed tracks, and all `User` entries.
+    pub fn remove_upcoming_auto_dj_by_ids(&mut self, excluded_ids: &HashSet<i64>) -> usize {
+        if excluded_ids.is_empty() {
+            return 0;
+        }
+        let before = self.entries.len();
+        let cur = self.current_index;
+        let old_entries = std::mem::take(&mut self.entries);
+        let mut new_entries = Vec::with_capacity(old_entries.len());
+        let mut index_map = vec![None::<usize>; old_entries.len()];
+        for (idx, entry) in old_entries.into_iter().enumerate() {
+            let locked = self.committed_next_indices.contains(&idx);
+            let is_upcoming = match cur {
+                Some(c) => idx > c,
+                None => true,
+            };
+            let drop_it = !locked
+                && is_upcoming
+                && entry.origin == QueueOrigin::AutoDj
+                && excluded_ids.contains(&entry.track.id);
+            if !drop_it {
+                index_map[idx] = Some(new_entries.len());
+                new_entries.push(entry);
+            }
+        }
+        self.entries = new_entries;
+        self.current_index = cur.and_then(|c| index_map.get(c).copied().flatten());
+        let mut next_committed = VecDeque::with_capacity(self.committed_next_indices.len());
+        for old_idx in self.committed_next_indices.drain(..) {
+            if let Some(Some(mapped)) = index_map.get(old_idx) {
+                next_committed.push_back(*mapped);
+            }
+        }
+        self.committed_next_indices = next_committed;
+        self.shuffle_next = None;
+        before - self.entries.len()
+    }
+
     /// Returns the number of entries strictly after `current_index`.
     pub fn upcoming_count(&self) -> usize {
         match self.current_index {
@@ -1066,6 +1105,7 @@ mod tests {
             iso_track_index: None,
             iso_start_lsn: None,
             iso_end_lsn: None,
+            exclude_from_auto_dj: false,
         }
     }
 
