@@ -477,7 +477,7 @@ pub fn analyze_single_track(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "track not found".to_owned())?;
     state.refresh_queue_tracks_from_db(&app, &[track_id]);
-    let _ = app.emit("library://updated", 0usize);
+    let _ = app.emit("library://track-updated", &updated);
     Ok(updated)
 }
 
@@ -512,7 +512,16 @@ pub fn edit_track_tags(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "track not found".to_owned())?;
     state.refresh_queue_tracks_from_db(&app, &[track_id]);
-    let _ = app.emit("library://updated", 0usize);
+    let identity_changed = updated.album != track.album
+        || updated.album_artist != track.album_artist
+        || updated.artist != track.artist
+        || updated.cover_path != track.cover_path
+        || updated.year != track.year;
+    if identity_changed {
+        let _ = app.emit("library://updated", 0usize);
+    } else {
+        let _ = app.emit("library://track-updated", &updated);
+    }
     Ok(updated)
 }
 
@@ -782,7 +791,18 @@ fn validate_booklet_path(
     let canon = std::fs::canonicalize(candidate)
         .map_err(|e| format!("Booklet path unavailable: {e}"))?;
 
-    // Allow exact match against indexed SQLite `tracks.booklet_path`.
+    // Check registered watched folders first (fast O(watched_count) prefix match).
+    if let Ok(folders) = db.get_watched_folders()
+        && folders.iter().any(|f| {
+            std::fs::canonicalize(Path::new(f))
+                .ok()
+                .is_some_and(|fc| path_is_within_dir(&canon, &fc))
+        })
+    {
+        return Ok(canon);
+    }
+
+    // Fall back to exact match against indexed SQLite `tracks.booklet_path`.
     let canon_key = canon.to_string_lossy().to_lowercase();
     if let Ok(booklets) = db.get_distinct_booklet_paths()
         && booklets.iter().any(|b| {
@@ -794,18 +814,30 @@ fn validate_booklet_path(
         return Ok(canon);
     }
 
-    // Or allow paths contained within a registered watched folder.
-    if let Ok(folders) = db.get_watched_folders()
-        && folders.iter().any(|f| {
-            std::fs::canonicalize(Path::new(f))
-                .ok()
-                .is_some_and(|fc| path_is_within_dir(&canon, &fc))
-        })
-    {
-        return Ok(canon);
-    }
-
     Err("Access denied: booklet path is outside the Vesper library".to_owned())
+}
+
+fn dir_modified_secs(dir: &Path) -> i64 {
+    std::fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn list_booklet_images_cached(
+    cache: &parking_lot::Mutex<crate::state::BookletDirCache>,
+    dir: &Path,
+) -> Result<Arc<Vec<std::path::PathBuf>>, String> {
+    let mtime = dir_modified_secs(dir);
+    let key = dir.to_path_buf();
+    if let Some(hit) = cache.lock().get(&key, mtime) {
+        return Ok(hit);
+    }
+    let list = Arc::new(list_booklet_images(dir)?);
+    cache.lock().insert(key, mtime, Arc::clone(&list));
+    Ok(list)
 }
 
 fn list_booklet_images(dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
@@ -846,7 +878,7 @@ pub fn get_booklet_info(
         });
     }
     if canon.is_dir() {
-        let images = list_booklet_images(&canon)?;
+        let images = list_booklet_images_cached(&state.booklet_cache, &canon)?;
         if images.is_empty() {
             return Err("Booklet folder contains no supported images (JPG/PNG/WebP)".to_owned());
         }
@@ -871,12 +903,13 @@ pub async fn read_booklet_page(
     page_index: usize,
 ) -> Result<tauri::ipc::Response, String> {
     let db = Arc::clone(&state.db);
+    let cache = Arc::clone(&state.booklet_cache);
     let bytes = tokio::task::spawn_blocking(move || {
         let canon = validate_booklet_path(&db, &booklet_path)?;
         if !canon.is_dir() {
             return Err("Booklet path is not an image folder".to_owned());
         }
-        let images = list_booklet_images(&canon)?;
+        let images = list_booklet_images_cached(&cache, &canon)?;
         let target = images
             .get(page_index)
             .ok_or_else(|| format!("Booklet page index {page_index} out of range"))?;

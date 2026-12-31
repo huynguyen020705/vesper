@@ -282,6 +282,7 @@ pub fn handle_external_paths(app: &AppHandle, raw_paths: &[String]) -> Result<us
             state.clear_restored_session();
             let count = tracks.len();
             state.queue.lock().set_user_queue(tracks, 0);
+            state.begin_play_session(&first, true);
             let _ = state.engine.play_track(track_to_request(&first));
             state.engine.resume();
             let _ = state.maintain_auto_dj_queue(None);

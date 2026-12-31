@@ -612,7 +612,7 @@ function AutoDjSettingsPanel() {
   const filter = autoDjConfig.customFilter ?? DEFAULT_FOCUS_FILTER;
 
   return (
-    <div className="max-h-[54vh] space-y-5 overflow-y-auto pr-1 pt-2 pb-2 text-[12.5px]">
+    <div className="max-h-[54vh] space-y-5 overflow-y-auto px-1 -mx-1 pt-2 pb-2 text-[12.5px]">
       {/* Master Enable + Regenerate */}
       <div className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-[#0A0B0D]/60 px-4 py-3">
         <div className="space-y-0.5">
@@ -1140,7 +1140,7 @@ export function LyricsQueueDrawer() {
               </TabsContent>
 
               <TabsContent value="queue">
-                <div className="max-h-[54vh] space-y-4 overflow-y-auto pt-2 pr-1">
+                <div className="max-h-[54vh] space-y-4 overflow-y-auto pt-2 px-1 -mx-1">
                   {queueEntries.length === 0 ? (
                     <div className="py-12 text-center text-[13px] text-[#5B6069]">
                       Queue is empty

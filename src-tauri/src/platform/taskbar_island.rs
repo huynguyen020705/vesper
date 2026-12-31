@@ -438,14 +438,14 @@ pub fn create_island_window(app: &AppHandle) -> Result<(), Box<dyn std::error::E
 }
 
 /// Spawns the lightweight background watcher that sleeps completely while hidden,
-/// polls cursor hit-test at ~16 ms while hover-expand is enabled (avoiding HWND resize
-/// flicker), and maintains Z-order + fullscreen/auto-hide suppression at ~240–250 ms.
+/// uses adaptive hover polling (100 ms idle away from taskbar, 16 ms near taskbar/expanded/dragging),
+/// and maintains Z-order + fullscreen/auto-hide suppression every ~240 ms.
 pub fn spawn_watcher(app: AppHandle) {
     let controller = Arc::clone(&app.state::<AppState>().island_controller);
     let _ = thread::Builder::new()
         .name("vesper-island-watcher".to_owned())
         .spawn(move || {
-            let mut tick_count: u32 = 0;
+            let mut last_zorder_tick = Instant::now();
             let mut was_sleeping = true;
             loop {
                 let hover_enabled = {
@@ -462,10 +462,12 @@ pub fn spawn_watcher(app: AppHandle) {
                         .taskbar_island_config
                         .lock()
                         .hover_expand_enabled;
-                    let wait_dur = if enabled {
+                    let wait_dur = if !enabled {
+                        Duration::from_millis(250)
+                    } else if rt.expanded || rt.menu_open || is_cursor_near_rect(rt.compact_rect) {
                         Duration::from_millis(16)
                     } else {
-                        Duration::from_millis(250)
+                        Duration::from_millis(100)
                     };
                     let _ = controller.wake.wait_for(&mut rt, wait_dur);
                     if rt.stop_watcher {
@@ -477,16 +479,36 @@ pub fn spawn_watcher(app: AppHandle) {
                     enabled
                 };
 
-                if was_sleeping || !hover_enabled || tick_count.is_multiple_of(15) {
+                if was_sleeping
+                    || !hover_enabled
+                    || last_zorder_tick.elapsed() >= Duration::from_millis(240)
+                {
                     was_sleeping = false;
+                    last_zorder_tick = Instant::now();
                     tick_island_visibility_and_zorder(&app);
                 }
                 if hover_enabled {
                     poll_cursor_hover_and_hit_test(&app);
                 }
-                tick_count = tick_count.wrapping_add(1);
             }
         });
+}
+
+fn is_cursor_near_rect(rect: Option<PhysicalRect>) -> bool {
+    let Some(r) = rect else {
+        return false;
+    };
+    let mut pt = POINT::default();
+    // SAFETY: Standard Win32 cursor query into an initialized `POINT` struct.
+    if unsafe { GetCursorPos(&mut pt).is_err() } {
+        return false;
+    }
+    // SAFETY: Queries hardware left mouse button state without mutating window state.
+    if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 } {
+        return true;
+    }
+    let margin = 120;
+    pt.y >= r.y.saturating_sub(margin) && pt.y <= r.y.saturating_add(r.height + margin)
 }
 
 fn tick_island_visibility_and_zorder(app: &AppHandle) {
@@ -806,6 +828,7 @@ pub fn restore_main_window(app: &AppHandle, open_island_settings: bool) {
 /// Cleanly exits both `main` and `taskbar-island` windows and stops the watcher thread.
 pub fn exit_app(app: &AppHandle) {
     let state = app.state::<AppState>();
+    state.flush_play_history();
     state.save_config();
     state.app_exiting.store(true, Ordering::Relaxed);
     state.engine.stop();

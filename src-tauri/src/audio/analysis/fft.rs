@@ -174,36 +174,7 @@ pub fn compute_offline_spectrogram_for_request(
     let mut decoder = open_decoder(req, DsdMode::Pcm)?;
     let fmt = decoder.format().clone();
     let ch = fmt.channels.max(1) as usize;
-
-    // Decode into mono f32 buffer capped at a safe budget (~2 minutes of 96kHz) for instant UI response.
-    let max_frames = (fmt.sample_rate as usize * 180).min(16_000_000);
-    let mut mono = Vec::<f32>::new();
-    let mut f64_buf = Vec::new();
-    let mut i32_buf = Vec::new();
-
-    while mono.len() < max_frames {
-        let n = decoder.decode_next(&mut f64_buf, &mut i32_buf)?;
-        if n == 0 {
-            break;
-        }
-        let inv_ch = 1.0 / ch as f64;
-        for frame in f64_buf.chunks_exact(ch) {
-            let sum: f64 = frame.iter().copied().sum();
-            mono.push((sum * inv_ch) as f32);
-            if mono.len() >= max_frames {
-                break;
-            }
-        }
-    }
-
-    if mono.is_empty() {
-        return Err(AudioError::Decode("no audio samples to analyze".to_owned()));
-    }
-
-    let duration_ms = fmt
-        .total_frames
-        .map(|f| (f * 1000) / fmt.sample_rate.max(1) as u64)
-        .unwrap_or_else(|| (mono.len() as u64 * 1000) / fmt.sample_rate.max(1) as u64);
+    let inv_ch = 1.0 / ch as f64;
 
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(FFT_SIZE);
@@ -212,25 +183,26 @@ pub fn compute_offline_spectrogram_for_request(
         .collect();
     let mut spectrum = vec![Complex::new(0.0, 0.0); FFT_SIZE];
     let mut bins = vec![0u8; width * height];
-    let mut row_energy = vec![0.0f64; height];
+    let mut col_energy = vec![0.0f64; width];
 
     // Factor 2 for single-sided spectrum × factor 2 for Hann window coherent gain (0.5).
     let norm = 4.0 / FFT_SIZE as f32;
     let nyquist_bins = FFT_SIZE / 2;
-    let step = (mono.len() as f64 / width as f64).max(1.0);
 
-    for col in 0..width {
-        let start = ((col as f64 * step) as usize).min(mono.len().saturating_sub(1));
+    let mut process_col = |col: usize, slice: &[f32]| {
         for (i, slot) in spectrum.iter_mut().enumerate() {
-            let s = mono.get(start + i).copied().unwrap_or(0.0);
+            let s = slice.get(i).copied().unwrap_or(0.0);
             slot.re = s * window[i];
             slot.im = 0.0;
         }
         fft.process(&mut spectrum);
 
+        let mut broadband = 0.0f64;
         for row in 0..height {
             let b0 = (row * nyquist_bins) / height;
-            let b1 = (((row + 1) * nyquist_bins) / height).max(b0 + 1).min(nyquist_bins);
+            let b1 = (((row + 1) * nyquist_bins) / height)
+                .max(b0 + 1)
+                .min(nyquist_bins);
             let mut max_mag = 0.0f32;
             for c in &spectrum[b0..b1] {
                 let m = c.norm() * norm;
@@ -241,19 +213,145 @@ pub fn compute_offline_spectrogram_for_request(
             let db = 20.0 * max_mag.max(1e-5).log10();
             let norm_u8 = (((db + 96.0) / 96.0).clamp(0.0, 1.0) * 255.0).round() as u8;
             bins[col * height + row] = norm_u8;
-            row_energy[row] += norm_u8 as f64;
+            broadband += max_mag as f64;
+        }
+        col_energy[col] = broadband;
+    };
+
+    let mut f64_buf = Vec::new();
+    let mut i32_buf = Vec::new();
+    let mut total_decoded_frames = 0u64;
+
+    if let Some(expected_frames) = fmt.total_frames
+        && expected_frames > 0
+    {
+        // Streaming sliding-window pass (~1-2 MB RAM max, covers 100% of long/384 kHz tracks).
+        let step = (expected_frames as f64 / width as f64).max(1.0);
+        let mut slide = Vec::<f32>::with_capacity(FFT_SIZE * 4);
+        let mut slide_base = 0usize;
+        let mut next_col = 0usize;
+
+        loop {
+            let n = decoder.decode_next(&mut f64_buf, &mut i32_buf)?;
+            if n == 0 {
+                break;
+            }
+            total_decoded_frames += n as u64;
+            for frame in f64_buf.chunks_exact(ch) {
+                let sum: f64 = frame.iter().copied().sum();
+                slide.push((sum * inv_ch) as f32);
+            }
+
+            while next_col < width {
+                let target = (next_col as f64 * step) as usize;
+                if target < slide_base {
+                    process_col(next_col, &slide);
+                    next_col += 1;
+                    continue;
+                }
+                let rel = target - slide_base;
+                if rel + FFT_SIZE <= slide.len() {
+                    process_col(next_col, &slide[rel..rel + FFT_SIZE]);
+                    next_col += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if next_col < width {
+                let next_target = (next_col as f64 * step) as usize;
+                if next_target > slide_base {
+                    let drop_n = (next_target - slide_base).min(slide.len());
+                    slide.drain(..drop_n);
+                    slide_base += drop_n;
+                }
+            } else {
+                // All requested columns have already been computed.
+                break;
+            }
+        }
+
+        if total_decoded_frames == 0 {
+            return Err(AudioError::Decode("no audio samples to analyze".to_owned()));
+        }
+
+        while next_col < width {
+            let target = ((next_col as f64 * step) as usize)
+                .min(total_decoded_frames.saturating_sub(1) as usize);
+            let rel = target.saturating_sub(slide_base);
+            if rel < slide.len() {
+                process_col(next_col, &slide[rel..]);
+            } else {
+                process_col(next_col, &[]);
+            }
+            next_col += 1;
+        }
+    } else {
+        // Unknown duration fallback: bounded buffer returning actual analyzed duration.
+        let max_frames = (fmt.sample_rate as usize * 600).min(16_000_000);
+        let mut mono = Vec::<f32>::new();
+        while mono.len() < max_frames {
+            let n = decoder.decode_next(&mut f64_buf, &mut i32_buf)?;
+            if n == 0 {
+                break;
+            }
+            total_decoded_frames += n as u64;
+            for frame in f64_buf.chunks_exact(ch) {
+                let sum: f64 = frame.iter().copied().sum();
+                mono.push((sum * inv_ch) as f32);
+                if mono.len() >= max_frames {
+                    break;
+                }
+            }
+        }
+        if mono.is_empty() {
+            return Err(AudioError::Decode("no audio samples to analyze".to_owned()));
+        }
+        let step = (mono.len() as f64 / width as f64).max(1.0);
+        for col in 0..width {
+            let start = ((col as f64 * step) as usize).min(mono.len().saturating_sub(1));
+            process_col(col, &mono[start..]);
         }
     }
 
-    // Estimate effective cutoff as the highest frequency row averaging above ~-80 dBFS.
-    let avg_threshold = 42.0 * width as f64;
-    let highest_row = row_energy
+    let duration_ms = match fmt.total_frames {
+        Some(f) if f > 0 => (f * 1000) / fmt.sample_rate.max(1) as u64,
+        _ => (total_decoded_frames * 1000) / fmt.sample_rate.max(1) as u64,
+    };
+
+    // Estimate effective cutoff from the top 20% highest-energy columns so quiet
+    // classical/acoustic passages do not pull the estimated cutoff artificially low.
+    let mut ranked_cols: Vec<usize> = (0..width).collect();
+    ranked_cols.sort_by(|&a, &b| {
+        col_energy[b]
+            .partial_cmp(&col_energy[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let top_k = (width / 5).max(1).min(width);
+    let active_cols = &ranked_cols[..top_k];
+
+    let mut row_active_mean = vec![0.0f64; height];
+    let mut peak_mean = 0.0f64;
+    for (row, slot) in row_active_mean.iter_mut().enumerate() {
+        let sum: f64 = active_cols
+            .iter()
+            .map(|&col| bins[col * height + row] as f64)
+            .sum();
+        let mean = sum / top_k as f64;
+        *slot = mean;
+        if mean > peak_mean {
+            peak_mean = mean;
+        }
+    }
+
+    let threshold = (peak_mean - (55.0 / 96.0 * 255.0)).max(24.0);
+    let highest_row = row_active_mean
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, e)| **e >= avg_threshold)
+        .find(|(_, e)| **e >= threshold)
         .map(|(r, _)| r + 1)
-        .unwrap_or(height);
+        .unwrap_or(0);
     let nyquist_hz = fmt.sample_rate / 2;
     let cutoff_hz = ((highest_row as u64 * nyquist_hz as u64) / height as u64) as u32;
 
@@ -346,5 +444,42 @@ mod tests {
             (peak_hz - 10_000.0).abs() < 1_000.0,
             "expected Track 2 dominant frequency near 10 kHz, got {peak_hz:.0} Hz (row {peak_row})"
         );
+    }
+
+    #[test]
+    fn offline_spectrogram_cutoff_handles_quiet_intro_and_outro() {
+        let path = std::env::temp_dir().join(format!(
+            "vesper_spec_cutoff_{}.wav",
+            std::process::id()
+        ));
+        let sr = 44_100u32;
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: HoundFormat::Int,
+        };
+        let mut w = WavWriter::create(&path, spec).expect("create wav");
+        // 4s silent intro, 1s 10 kHz tone, 4s silent outro (89% silence!).
+        for _ in 0..(sr * 4) {
+            w.write_sample(0i16).expect("write silence");
+        }
+        for i in 0..sr {
+            let s = (2.0 * std::f64::consts::PI * 10_000.0 * i as f64 / sr as f64).sin() * 20_000.0;
+            w.write_sample(s as i16).expect("write tone");
+        }
+        for _ in 0..(sr * 4) {
+            w.write_sample(0i16).expect("write silence");
+        }
+        w.finalize().expect("finalize");
+
+        let data = compute_offline_spectrogram(&path, 64, 64).expect("spectrogram");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            data.cutoff_hz >= 9_000 && data.cutoff_hz <= 12_000,
+            "expected cutoff near 10 kHz despite quiet passages, got {} Hz",
+            data.cutoff_hz
+        );
+        assert!(data.duration_ms >= 8_900);
     }
 }

@@ -47,7 +47,6 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -191,6 +190,8 @@ pub fn run() {
                 rescan_force_pending: Arc::new(AtomicBool::new(false)),
                 is_analyzing,
                 cancel_analysis,
+                play_session: Mutex::new(state::PlaySessionTracker::default()),
+                booklet_cache: Arc::new(Mutex::new(state::BookletDirCache::default())),
                 config_path,
                 covers_dir,
                 smtc: smtc.clone(),
@@ -397,7 +398,12 @@ fn spawn_event_bridge(
             while let Ok(evt) = rx.recv() {
                 match &evt {
                     AudioEngineEvent::StateChanged { state } => {
+                        let app_state = app.state::<AppState>();
+                        app_state.on_playback_state_changed(*state);
                         smtc.set_state(*state);
+                        if let Some(dur) = app_state.queue.lock().current().map(|t| t.duration_ms) {
+                            smtc.set_timeline(engine.position_ms(), dur);
+                        }
                         fft_wake.notify_all();
                         let _ = app.emit("player://state-changed", state);
                     }

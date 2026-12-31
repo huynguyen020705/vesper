@@ -1,6 +1,6 @@
 # Vesper — Project Context
 
-> AI-optimized architectural reference for **Vesper `v0.4.20`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
+> AI-optimized architectural reference for **Vesper `v0.4.21`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
 
 ---
 
@@ -21,7 +21,7 @@ Pulled verbatim from `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.co
 | :--- | :--- | :--- | :--- |
 | **Desktop Shell** | `tauri` / `@tauri-apps/api` / `@tauri-apps/cli` | `2.13` (`tray-icon`, `image-png`, `protocol-asset`) / `^2.13.0` / `^2.13.1` | Native Windows WebView2 shell, IPC, tray, asset protocol |
 | **Build Tooling** | `tauri-build` / `vite` / `typescript` | `2.8` / `^7.0.0` (port `1420`, `strictPort`) / `^5.8.3` | Compilation, bundling (`tsc --noEmit && vite build`) |
-| **Tauri Plugins** | `tauri-plugin-dialog`, `opener`, `window-state`, `global-shortcut`, `single-instance` | `2.9`, `2.7`, `2.5`, `2.4`, `2.5` (Rust) | Native file dialogs, external opener, window persistence, shortcuts, single-instance Open With |
+| **Tauri Plugins** | `tauri-plugin-dialog`, `opener`, `window-state`, `single-instance` | `2.9`, `2.7`, `2.5`, `2.5` (Rust) | Native file dialogs, external opener, window persistence, single-instance Open With |
 | **Rust Toolchain** | `vesper_lib` (`src-tauri/Cargo.toml`) | Edition `2024`, MSRV `rust-version = "1.89"`, `crate-type = ["rlib"]` | MinGW `x86_64-pc-windows-gnu` compatible; `dev.opt-level = 1`, `dev.package."*".opt-level = 3` |
 | **Audio Decoding** | `symphonia` (`all`, `opt-simd`), `symphonia-core`, `symphonia-opus`, `wavicle` | `0.6`, `0.6`, `0.1`, `0.2` | FLAC/WAV/ALAC/AIFF/MP3/AAC/Vorbis/Opus + WavPack PCM; custom pure-Rust DSD, WV DSD & SACD ISO |
 | **DSP & Analysis** | `rubato`, `audioadapter-buffers`, `rustfft`, `ebur128` (`precision-true-peak`), `hound` | `5.1`, `5.1`, `6.4`, `0.1.11`, `3.5` | FFT sinc resampling, polyphase min-phase FIR, overlap-save convolution, FFT/spectrogram, R128/dBTP, IR WAV |
@@ -45,7 +45,7 @@ d:\Vesper\
 ├── .github/workflows/ci.yml              # Windows CI: npm build, clippy, cargo test, release ignored resampler suite
 ├── components.json                       # shadcn/ui (new-york, zinc base, CSS vars, @/ aliases)
 ├── index.html                            # SPA HTML shell mounting #root
-├── package.json                          # Frontend deps & scripts (v0.4.20)
+├── package.json                          # Frontend deps & scripts (v0.4.21)
 ├── tsconfig.json                         # TS strict config (noUnusedLocals, noUnusedParameters, @/* -> ./src/*)
 ├── vite.config.ts                        # Vite 7 + React + Tailwind v4, port 1420, optional TAURI_DEV_HOST
 ├── docs/
@@ -112,7 +112,7 @@ d:\Vesper\
 │       └── ui/                           # 10 shadcn/ui primitives (badge, button, context-menu, scroll-area, select, separator, slider, switch, tabs, tooltip)
 └── src-tauri/
     ├── build.rs                          # `tauri_build::build()`
-    ├── Cargo.toml                        # Rust manifest (v0.4.20, edition 2024, MSRV 1.89)
+    ├── Cargo.toml                        # Rust manifest (v0.4.21, edition 2024, MSRV 1.89)
     ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 15 file associations, icons
     ├── capabilities/
     │   ├── default.json                  # Tauri v2 ACL capabilities (`main`)
@@ -244,8 +244,8 @@ Tauri Commands (src-tauri/src/commands/*)
 | `vesper-event-bridge` | `src-tauri/src/lib.rs` | Maps `AudioEngineEvent` → Tauri events, updates `SmtcController`, advances queue & records `play_history` on `TrackFinished` |
 | `vesper-progress-tick` | `src-tauri/src/lib.rs` | Parks on `AudioEngine::wait_while_not_playing()` (`Condvar`) while idle; emits `player://progress` (100 ms) & `audio://clip-telemetry` (300 ms) while playing |
 | `vesper-fft-stream` | `src-tauri/src/lib.rs` | Parks on `AppState::fft_wake` (`Condvar`) when idle or unsubscribed; drains FFT ringbuf (~45 fps) and fans out `Vec<u8>` to subscribed windows (`main` / `taskbar-island`) |
-| `vesper-island-watcher` | `platform/taskbar_island.rs` | Parks completely while hidden; wakes every `250 ms` when visible to enforce `HWND_TOPMOST` above `Shell_TrayWnd` and auto-hide on fullscreen or auto-hidden taskbar |
-| `vesper-fs-watcher` | `library/watcher.rs` | `notify 9.0` recursive folder watch debounced at `1200 ms` (`300 ms` poll timeout) |
+| `vesper-island-watcher` | `platform/taskbar_island.rs` | Parks completely while hidden; adaptive hover polling (`100 ms` idle away from taskbar, `16 ms` near taskbar/expanded/dragging); enforces `HWND_TOPMOST` above `Shell_TrayWnd` and auto-hide on fullscreen or auto-hidden taskbar every `~240 ms` |
+| `vesper-fs-watcher` | `library/watcher.rs` | `notify 9.0` recursive folder watch blocking via `rx.recv()` when idle (`0` wakeups/sec), filtering out noise/access/metadata events, debounced at `1200 ms` |
 | `vesper-preload` | `audio/engine/orchestrator.rs` | Non-blocking cancellable background `PreloadNext` worker sharing remaining `memory_play.max_budget_mb` budget |
 | `vesper-scanner` | `commands/library.rs` | Background incremental scan (drains `rescan_pending` follow-ups, resets spinner on error) emitting `library://scan-progress` & `library://updated` |
 | `vesper-r128-dr` / `vesper-r128-w0..3` | `library/analysis_worker.rs` | Bounded parallel (`2–4` workers) cancellable EBU R128 + TT DR scanner updating SQLite & emitting `library://analysis-progress` |
@@ -282,15 +282,15 @@ Tauri Commands (src-tauri/src/commands/*)
 - `src-tauri/src/audio/engine/session.rs`: `open_session()` — opens decoder (seeks to `start_ms` before pre-fill when resuming a restored session or reopening for `dsd_mode`/`dsd_pcm` change), skips `try_preload_track` when already `is_memory_cached()`, negotiates ASIO (w/ fallback to WASAPI Shared if no driver detected) or WASAPI (including Exclusive DoP v1.1 probe for PCM→DSD with safe PCM fallback warning), constructs `DspPipeline`, records `fft_sample_rate`, builds `SignalPath`, allocates `HeapRb<u8>` (min `600 ms`), pre-fills `150 ms` before spawning RT render thread, and records `pushed_wire_frames`.
 - `src-tauri/src/audio/engine/orchestrator.rs`: `run_decoder_orchestrator()` — drains `DeviceNotification` & generation-guarded `vesper-preload` results, processes `EngineCommand` (coalesces consecutive `SeekMs`; `RefreshSignalPath` updates exclusive volume Signal Path live without stream stop; zero-glitch in-place `apply_live_config` for EQ/Headroom/RG/BS2B/IR gain & live software volume when topology, `hard_bypass`, & bypass state are unchanged; live-reopens decoder when `dsd_mode` or `dsd_pcm` changes; recovers audible previous track & stashes next decoder via `plan_reconfigure_recovery` during unreached `PendingGaplessBoundary` on seek, non-live `UpdateConfig`, and `StreamExitReason::Reconfigure`), feeds DSP → ringbuf with bounded `1→2→4 ms` backoff (`push_all_blocking` returning pushed bytes), preserves `ram_cached_bytes` across `PreloadNext` & format-change reopens, skips `dsp.flush()` on `same_format` gapless swaps (updating `DspPipeline::update_replay_gain` in place & emitting `GaplessCommitted` so short tracks immediately preload the track after), and defers `TrackFinished`/`TrackStarted`/`SignalPathUpdated` via `PendingGaplessBoundary` (flushing convolver/resampler/modulator tails & draining hardware buffer on format change/EOF).
 - `src-tauri/src/audio/memory_play.rs`: `CompactSamples` (`PcmI16`/`PcmI32`/`PcmF32`/`DsdU8`), `MemoryTrackDecoder`, `MemoryPreloadResult`, `try_preload_track()`, `try_preload_track_cancellable()`, `uses_float_storage()`, `estimate_decoded_bytes()`, `bytes_per_sample()`. Converts to normalized `f64` per `1024`-frame chunk (`MEMORY_CHUNK_FRAMES`) inside `decode_next` using `inv_scale_i32` (preserving 8-bit PCM levels), promotes float WAVs with ISP > 0 dBFS to `PcmF32`, and keeps bit-exact integer/DSD samples.
-- `src-tauri/src/audio/signal_path.rs`: `SignalPath::build_with_memory()`, `SignalQuality` (`BitPerfect`, `Enhanced`, `Shared`), `NodeStatus`, `SignalNode`. Transparently annotates `classification_detail` (`"DAC Hardware Vol"` or `"64-bit Volume"`), `ram_cached`, DSD `48k` vs `44.1k` family labels (`DSD64 (48k)`), and codec-accurate decoder labels (`WavPack`, `SACD ISO`, `Symphonia`).
+- `src-tauri/src/audio/signal_path.rs`: `SignalPath::build_with_memory()`, `SignalQuality` (`BitPerfect`, `Enhanced`, `Shared`), `NodeStatus`, `SignalNode`. Transparently annotates `classification_detail` (`"DAC Hardware Vol"` or `"64-bit Volume"`), `ram_cached`, `volume_controllable` (derived from actual `is_dop`/`is_native_dsd` + output/volume mode), DSD `48k` vs `44.1k` family labels (`DSD64 (48k)`), and codec-accurate decoder labels (`WavPack`, `SACD ISO`, `Symphonia`).
 
 ### 4.2 Decoders (`AudioSourceDecoder` trait in `src-tauri/src/audio/decoder/mod.rs`)
 - Factory: `open_decoder()`, `open_decoder_with_config(req, dsd_mode, dsd_pcm)`.
 - `symphonia_dec.rs -> SymphoniaDecoder`: Uses cached `OnceLock` `Probe` (8 MiB depth) & `CodecRegistry` (default codecs + `symphonia_opus::OpusDecoder`) with empty-hint magic-byte retry for misnamed containers, `normalize_opus_extra_data()` BE→LE fixup for ISO/MP4 `dOps` v0 (`symphonia-format-isomp4 0.6.1`), exact `well_known` `AudioCodecId`/`FormatId` mapping in `detect_codec()`, `media_info()` duration fallback for MKV/WebM, `TimeBase`-aware seeking, `ResetRequired` decoder rebuilds, consecutive decode-error cap (32), and `probe_symphonia_metadata()` fallback for containers `lofty` cannot read. Enforces CUE `[start_frame, end_frame)` window. Right-shifts MSB-aligned `i32` by `32 - bit_depth` to recover exact original integer sample values for Bit-Perfect bypass.
-- `dsd/mod.rs -> DsdDecoder`: Pure-Rust `.dsf` (LSB-first planar blocks, reversed to MSB-first) and `.dff` (DSDIFF MSB-first interleaved). Supports `DsdMode::{DoP, NativeDsd, Pcm}`.
+- `dsd/mod.rs -> DsdDecoder`: Pure-Rust `.dsf` (LSB-first planar blocks, reversed to MSB-first) and `.dff` (DSDIFF MSB-first interleaved) with `BufReader<File>` (64 KiB), reusable `planar_scratch`, and `.cue` `[start_frame, end_frame)` windowing. Supports `DsdMode::{DoP, NativeDsd, Pcm}`.
 - `dsd/decimator.rs -> MultiStageDsdDecimator`: 3-stage cascaded `f64` decimator — Stage 1: 8× Byte-LUT polyphase FIR (64-tap Kaiser β=10.5); Stage 2: cascaded 31-tap Blackman-Harris half-band 2× decimators; Stage 3: 127-tap Kaiser final LPF (`24 / 30 / 50 kHz`) + `+0 / +6 dB` SACD gain.
-- `wavpack_dec.rs -> WavPackDecoder`: Lossless PCM via `wavicle::decode_stream` + pure-Rust `wvpk` / `ID_DSD_BLOCK` parser supporting **mode 0 (uncompressed)** WavPack 5 DSD.
-- `sacd/mod.rs -> parse_sacd_iso_tracks()`, `SacdIsoDecoder`: Supports 2048-byte ISO and 2064-byte raw sectors, `SACDMTOC` at LSN 510, Stereo & Multichannel Area TOCs.
+- `wavpack_dec.rs -> WavPackDecoder`: Lossless PCM via `wavicle::decode_stream` stored in compact `CompactWvPcm` (`Int`/`Float`, overriding `is_memory_cached() -> true`) + pure-Rust `wvpk` / `ID_DSD_BLOCK` parser supporting **mode 0 (uncompressed)** WavPack 5 DSD (`rate_shift`, multi-channel non-final block assembly, and `.cue` windowing).
+- `sacd/mod.rs -> parse_sacd_iso_tracks()`, `SacdIsoDecoder`: Supports 2048-byte ISO and 2064-byte raw sectors, `SACDMTOC` at LSN 510, Stereo & Multichannel Area TOCs, carry-over `pending_dsd` across chunk boundaries, and reusable `ch_samples` buffer.
   - `sacd/dst.rs -> decode_sacd_frame()`: Validates 1-byte uncompressed DST header (`DSTCoded == 0`, 6 zero stuffing bits per ISO/IEC 14496-3 Subpart 10). Returns `AudioError::UnsupportedDst` for compressed frames.
   - `sacd/downmix.rs -> downmix_frame_to_stereo()`: Peak-safe ITU-R BS.775 downmix matrix (1–6 ch, LFE omitted).
 - `cue.rs -> parse_cue_file()`, `parse_cue_str()`: Parses `.cue` virtual tracks into frame ranges.
@@ -304,11 +304,11 @@ Tauri Commands (src-tauri/src/commands/*)
   - `PolyphaseMinPhaseBackend`: `POLY_PHASES = 128` reversed-tap branches, 4-point Lagrange cubic interpolation (single-branch fast path for exact integer ratios), Kaiser window (`β = 13.5`, `144` base taps Steep / `β = 9.0`, `96` base taps Gentle), real-cepstrum Hilbert phase reconstruction (`fft_len = max(4096, (proto_len * 8).next_power_of_two())`, floor `1e-9`).
 
 ### 4.4 Windows Output Backends & Analysis
-- `audio/output/wasapi_out.rs`: `STANDARD_PROBE_RATES` (`44.1 kHz` through `705_600` & `768_000 Hz`), `list_output_devices()`, `probe_device_exclusive_rates()`, `negotiate_exclusive_dop()`, `negotiate_format()` (tries Exclusive int32/24 → int24 → int16 → float32; falls back to Shared if busy/unsupported), `run_wasapi_render_loop()` (zero-alloc hardware padding drain on `drain_before_exit`, capped at `250 ms`), `MmcssGuard`, `RtControl` (atomics: `stop`, `reconfigure`, `paused`, `drain_before_exit`, `shared_volume_bits`, `played_frames`, `underrun_count`, `underrun_frames`), `apply_shared_volume_in_place()` (handles float32 + int16/24/32), `classify_wasapi_error()` (prefers direct `HRESULT` matching).
+- `audio/output/wasapi_out.rs`: `STANDARD_PROBE_RATES` (`44.1 kHz` through `705_600` & `768_000 Hz`), `list_output_devices()`, `probe_device_exclusive_rates()`, `negotiate_exclusive_dop()`, `negotiate_format()` (tries Exclusive int32/24 → int24 → int16 → float32; falls back to Shared if busy/unsupported), `run_wasapi_render_loop()` (zero-alloc DoP v1.1 silence via `fill_silence_or_dop`, frame-aligned initial prime, hardware padding drain on `drain_before_exit` capped at `250 ms`), `MmcssGuard`, `RtControl` (atomics: `stop`, `reconfigure`, `paused`, `drain_before_exit`, `shared_volume_bits`, `played_frames`, `underrun_count`, `underrun_frames`), `apply_shared_volume_in_place()` (handles float32 + int16/24/32), `classify_wasapi_error()` (prefers direct `HRESULT` matching).
 - `audio/output/asio_out.rs`: Pure-Rust Windows x64 COM `IAsioVtbl` (no `asio-sys`/`bindgen`/Steinberg SDK). `list_asio_devices()`, `open_asio_control_panel()`, `run_asio_render_loop()`, `write_asio_channels()` (Int16/24/32 LSB, Float32/64, DSD `0x69` silence vs `0x00` PCM silence). All `extern "C"` callbacks wrapped in `catch_unwind(AssertUnwindSafe(...))`. Handles `kAsioResetRequest`/`kAsioResyncRequest`/`kAsioLatenciesChanged` & `sample_rate_did_change` via atomic flags; waits up to `200 ms` on `callback_in_flight` before releasing context.
 - `audio/output/endpoint_volume.rs`: `probe_hardware_volume_support()`, `get_endpoint_volume()`, `set_endpoint_volume()` via Core Audio `IAudioEndpointVolume`.
 - `audio/output/device_monitor.rs`: `DeviceMonitor` wrapping `wasapi::DeviceEventCallbacks`.
-- `audio/analysis/fft.rs`: `RealtimeFftAnalyzer` (2048-pt Hann FFT → `FFT_BANDS = 64` log-spaced `u8` bins), `compute_offline_spectrogram(path, 256, 128)`, and `compute_offline_spectrogram_for_request(&TrackRequest, 256, 128)` (respecting `.cue` / SACD `.iso` virtual bounds) → `SpectrogramData` including cutoff frequency heuristic.
+- `audio/analysis/fft.rs`: `RealtimeFftAnalyzer` (2048-pt Hann FFT → `FFT_BANDS = 64` log-spaced `u8` bins), `compute_offline_spectrogram(path, 256, 128)`, and streaming sliding-window `compute_offline_spectrogram_for_request(&TrackRequest, 256, 128)` (respecting `.cue` / SACD `.iso` virtual bounds; ~1–2 MB RAM) → `SpectrogramData` with top-20% active-column cutoff estimator.
 
 ### 4.5 Library, Metadata & Platform
 - `library/db.rs -> LibraryDb`: SQLite WAL database (`PRAGMA user_version = 4`).
@@ -468,7 +468,8 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | `audio://error` | `string` | `vesper-event-bridge` |
 | `library://scan-progress` | `ScanProgress` | `vesper-scanner` |
 | `library://analysis-progress` | `AnalysisProgress` | `vesper-r128-dr` |
-| `library://updated` | `number` (total or `0`) | `vesper-scanner`, `remove_music_folder`, `edit_track_tags`, DR worker |
+| `library://track-updated` | `TrackRecord` | `analyze_single_track`, `edit_track_tags` (when album/artist/cover/year identity unchanged; handled by `useLibraryStore::patchTrack`) |
+| `library://updated` | `number` (total or `0`) | `vesper-scanner`, `remove_music_folder`, `edit_track_tags` (identity changed), DR worker |
 | `ui://taskbar-island-config` | `TaskbarIslandConfig` | `update_taskbar_island_config`, `set_taskbar_island_offset_x`, Island menu |
 | `ui://main-visibility` | `boolean` | `hide_main_to_tray`, `restore_main_window` (pauses main FFT when hidden) |
 | `ui://island-visibility` | `boolean` | `taskbar_island::tick_island_visibility_and_zorder` / `hide_island_hwnd` |

@@ -275,6 +275,7 @@ pub struct SacdIsoDecoder {
     decimator: MultiStageDsdDecimator,
     pending_dsd: Vec<Vec<u8>>,
     pending_pos: usize,
+    ch_samples: Vec<f64>,
 }
 
 impl SacdIsoDecoder {
@@ -361,7 +362,31 @@ impl SacdIsoDecoder {
             decimator,
             pending_dsd: Vec::new(),
             pending_pos: 0,
+            ch_samples: vec![0.0; source_channels],
         })
+    }
+
+    fn compact_pending(&mut self) {
+        if self.pending_pos == 0 {
+            return;
+        }
+        let pos = self.pending_pos;
+        for plane in &mut self.pending_dsd {
+            if pos >= plane.len() {
+                plane.clear();
+            } else {
+                plane.copy_within(pos.., 0);
+                plane.truncate(plane.len() - pos);
+            }
+        }
+        self.pending_pos = 0;
+    }
+
+    fn avail_pending_bytes(&self) -> usize {
+        self.pending_dsd
+            .first()
+            .map(|v| v.len().saturating_sub(self.pending_pos))
+            .unwrap_or(0)
     }
 
     fn refill_pending(&mut self) -> Result<bool, AudioError> {
@@ -374,13 +399,22 @@ impl SacdIsoDecoder {
         if take == 0 {
             return Ok(false);
         }
+        self.compact_pending();
         let raw = read_sectors(&mut self.file, self.sector_fmt, self.cur_lsn, take)?;
         self.cur_lsn += take;
         let frame_bytes = (raw.len() / self.source_channels).max(1);
-        self.pending_dsd =
-            decode_sacd_frame(&raw, self.source_channels, frame_bytes, self.is_dst)?;
-        self.pending_pos = 0;
-        Ok(!self.pending_dsd.is_empty() && !self.pending_dsd[0].is_empty())
+        let decoded = decode_sacd_frame(&raw, self.source_channels, frame_bytes, self.is_dst)?;
+        if decoded.is_empty() || decoded[0].is_empty() {
+            return Ok(false);
+        }
+        if self.pending_dsd.len() != decoded.len() {
+            self.pending_dsd = decoded;
+        } else {
+            for (dst, src) in self.pending_dsd.iter_mut().zip(decoded) {
+                dst.extend_from_slice(&src);
+            }
+        }
+        Ok(self.avail_pending_bytes() > 0)
     }
 }
 
@@ -397,15 +431,17 @@ impl AudioSourceDecoder for SacdIsoDecoder {
         out_f64.clear();
         out_i32.clear();
 
-        let avail = self
-            .pending_dsd
-            .first()
-            .map(|v| v.len().saturating_sub(self.pending_pos))
-            .unwrap_or(0);
-        if avail == 0 && !self.refill_pending()? {
-            return Ok(0);
+        let needed_bytes = match self.mode {
+            DsdMode::NativeDsd => 1,
+            DsdMode::DoP => 2,
+            DsdMode::Pcm => self.decimator.bytes_per_pcm_frame().max(1),
+        };
+        while self.avail_pending_bytes() < needed_bytes {
+            if !self.refill_pending()? {
+                return Ok(0);
+            }
         }
-        let avail = self.pending_dsd[0].len().saturating_sub(self.pending_pos);
+        let avail = self.avail_pending_bytes();
         let src_ch = self.source_channels;
 
         match self.mode {
@@ -446,22 +482,22 @@ impl AudioSourceDecoder for SacdIsoDecoder {
                 Ok(frames)
             }
             DsdMode::Pcm => {
-                let bppf = self.decimator.bytes_per_pcm_frame().max(1);
+                let bppf = needed_bytes;
                 let frames = (avail / bppf).min(256);
                 if frames == 0 {
                     return Ok(0);
                 }
-                let mut ch_samples = vec![0.0f64; src_ch];
+                self.ch_samples.resize(src_ch, 0.0);
                 for f in 0..frames {
                     let start = self.pending_pos + f * bppf;
                     let end = start + bppf;
-                    for (c, sample_slot) in ch_samples.iter_mut().enumerate().take(src_ch) {
-                        *sample_slot = self
+                    for c in 0..src_ch {
+                        self.ch_samples[c] = self
                             .decimator
                             .process_frame_channel(c, &self.pending_dsd[c][start..end]);
                     }
                     if src_ch > 2 && self.output_channels == 2 {
-                        let st = downmix_frame_to_stereo(&ch_samples);
+                        let st = downmix_frame_to_stereo(&self.ch_samples);
                         for y in st {
                             out_f64.push(y);
                             let s24 = (y * 8_388_607.0)
@@ -470,7 +506,7 @@ impl AudioSourceDecoder for SacdIsoDecoder {
                             out_i32.push(s24);
                         }
                     } else {
-                        for &y in &ch_samples {
+                        for &y in &self.ch_samples {
                             out_f64.push(y);
                             let s24 = (y * 8_388_607.0)
                                 .round()
@@ -508,5 +544,74 @@ impl AudioSourceDecoder for SacdIsoDecoder {
 
     fn is_native_dsd(&self) -> bool {
         self.format.is_native_dsd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sacd_multichannel_carryover_decodes_full_track_without_premature_eof() {
+        let iso_path =
+            std::env::temp_dir().join(format!("vesper_sacd_6ch_carry_{}.iso", std::process::id()));
+        // 30 audio sectors -> 30 * 2048 = 61_440 bytes total across 6 ch -> 10_240 bytes/ch.
+        // Chunk size = ceil(4704*6 / 2048) = 14 sectors -> 28_672 / 6 = 4778 bytes/ch
+        // At 88.2 kHz PCM (bppf = 4), 4778 % 4 == 2 carry-over bytes per chunk!
+        let audio_sectors = 30usize;
+        let total_sectors = 515 + audio_sectors;
+        let mut img = vec![0u8; total_sectors * 2048];
+
+        let mtoc = &mut img[510 * 2048..511 * 2048];
+        mtoc[0..8].copy_from_slice(b"SACDMTOC");
+        mtoc[16..26].copy_from_slice(b"CarryTest ");
+        mtoc[80..90].copy_from_slice(b"Vesper Art");
+        mtoc[204..208].copy_from_slice(&512u32.to_be_bytes()); // mul_ch_lsn
+
+        let area = &mut img[512 * 2048..514 * 2048];
+        area[0..8].copy_from_slice(b"SACDMulC");
+        area[68] = 6; // 6 channels
+        area[69] = 2; // uncompressed DSD
+        area[71] = 1;
+        let mut off = 128;
+        area[off..off + 8].copy_from_slice(b"SACDTRL1");
+        off += 8;
+        area[off..off + 4].copy_from_slice(&515u32.to_be_bytes());
+        off += 4;
+        area[off..off + 8].copy_from_slice(b"SACDTRL2");
+        off += 8;
+        area[off..off + 4].copy_from_slice(&(audio_sectors as u32).to_be_bytes());
+        img[515 * 2048..total_sectors * 2048].fill(0x69);
+        std::fs::write(&iso_path, img).unwrap();
+
+        let mut req = TrackRequest::from_path(&iso_path);
+        req.iso_area = Some("multichannel".to_owned());
+        req.iso_track_index = Some(1);
+        let mut dec = SacdIsoDecoder::open_with_config(
+            &req,
+            DsdMode::Pcm,
+            DsdPcmConfig {
+                target_rate_hz: 88_200,
+                lowpass_hz: 30_000,
+                gain_db: 0.0,
+            },
+        )
+        .expect("open 6ch SACD");
+
+        let mut total_pcm_frames = 0usize;
+        let mut f64_buf = Vec::new();
+        let mut i32_buf = Vec::new();
+        loop {
+            let n = dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            total_pcm_frames += n;
+        }
+        let _ = std::fs::remove_file(&iso_path);
+
+        // Two chunks of 14 sectors (4778 bytes/ch) + final chunk of 2 sectors (682 bytes/ch)
+        // = 10_238 bytes/ch -> 2_559 PCM frames at bppf=4 (not truncated at first chunk ~1194).
+        assert_eq!(total_pcm_frames, 2_559, "expected full track decode without premature EOF");
     }
 }

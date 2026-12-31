@@ -229,9 +229,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.20_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.20_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.20_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.21_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.21_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.21_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v4 with a `.bak-v<N>` backup saved alongside the database.
@@ -261,6 +261,11 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.21 — DSP/Decoder Accuracy, Performance, Security & UI Polish
+- **Audio, DSP & Decoders:** Added IR sample-rate gain compensation (`info.sample_rate / target_rate`) in `PartitionedConvolver::from_config()` preserving unity DC gain across resampled IRs; added zero-alloc DoP v1.1 silence (`fill_silence_or_dop` / `sync_dop_phase`) across all 4 WASAPI silence sites with frame-aligned initial priming; fixed 4 WavPack issues (`rate_shift` & multi-channel non-final DSD block assembly, compact `CompactWvPcm` eliminating dual buffers and the 32-bit float `-48 dB` mismatch, `.cue` windowing, `is_memory_cached() -> true`); fixed SACD ISO premature EOF via `pending_dsd` carry-over; upgraded `DsdDecoder` with 64 KiB `BufReader`, reusable `planar_scratch`, and `.cue` bounds; aligned `TpdfDither` quantization scale to `2^(N-1)`.
+- **Logic, Metadata & UX:** Added WebP cover magic-byte detection (`image/webp`), numeric tag clearing on disk when `None`, and strict integer validation in `TagEditorDrawer`; synced DSD/SACD volume locking directly from backend `SignalPath.volumeControllable`; switched Album ReplayGain to duration-weighted linear power averaging; added instant mid-track cancellation to EBU R128/DR analysis; fixed Auto-DJ Tier 3 fall-through on 2-track pools; made `get_folder_tree()` Unicode-safe via `Path::components()`; synced SMTC timeline on `StateChanged`; added `PlaySessionTracker` requiring `≥ 30s` or `≥ 50%` real listen time for play history; fixed clipped left focus highlight edge on `SelectTrigger` and drawer scroll containers.
+- **Performance, CPU & Security:** Added watched-folders-first booklet validation and 8-directory LRU `BookletDirCache`; switched `vesper-island-watcher` to adaptive `100 ms / 16 ms` hover polling; made `LibraryWatcher` block cleanly via `rx.recv()` when idle with extension/event filtering; added `patchTrack` + `library://track-updated` to avoid full 8-query refreshes on single-track edits; precomputed Auto-DJ `RecentContext` sets; rewrote offline spectrogram inspection as a streaming sliding-window pass (~1–2 MB RAM) with top-20% active-column cutoff estimation; removed unused `global-shortcut` plugin/permissions and `opener:allow-open-path`; hardened updater with stale cleanup, atomic `.part` download/rename, and SemVer 2.0 prerelease precedence.
 
 ### v0.4.20 — Album Digital Booklet Viewer (PDF & Image Scans)
 - **Smart Detection & Incremental Sync:** Extended `find_album_booklet()` to detect both `.pdf` booklets (prioritized) and image-scan folders (`Booklet/`, `Digital Booklet/`, `Scans/`, `Artwork/`, case-insensitive) containing `.jpg`/`.jpeg`/`.png`/`.webp` scans, inheriting parent album booklets for multi-disc subfolders (`CD 1/`, `Disc 02/`). Added per-directory caching and lightweight incremental SQLite syncing (`get_booklet_map`, `batch_update_booklet_paths`) so adding or removing booklets updates immediately without Force Rescan.

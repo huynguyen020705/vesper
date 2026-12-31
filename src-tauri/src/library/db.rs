@@ -918,11 +918,10 @@ impl LibraryDb {
 
         let mut tree = Vec::new();
         for root in roots {
-            let root_norm = root
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_lowercase();
-            let root_prefix = format!("{root_norm}\\");
+            let root_parts: Vec<String> = Path::new(&root)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect();
             let root_name = Path::new(&root)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -931,21 +930,28 @@ impl LibraryDb {
             let mut total = 0u32;
 
             for (dir, &count) in &folder_counts {
-                let dir_norm = dir
-                    .replace('/', "\\")
-                    .trim_end_matches('\\')
-                    .to_lowercase();
-                if dir_norm == root_norm {
-                    total += count;
-                } else if dir_norm.starts_with(&root_prefix) {
-                    total += count;
-                    let rel = dir
-                        .get(root_norm.len()..)
-                        .unwrap_or(dir)
-                        .trim_start_matches(['\\', '/']);
+                let dir_components: Vec<std::path::Component<'_>> = Path::new(dir).components().collect();
+                if dir_components.len() < root_parts.len() {
+                    continue;
+                }
+                let matches_prefix = dir_components
+                    .iter()
+                    .take(root_parts.len())
+                    .zip(root_parts.iter())
+                    .all(|(dc, rp)| dc.as_os_str().to_string_lossy().to_lowercase() == *rp);
+                if !matches_prefix {
+                    continue;
+                }
+                total += count;
+                if dir_components.len() > root_parts.len() {
+                    let rel = dir_components[root_parts.len()..]
+                        .iter()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\\");
                     children.push(FolderNode {
                         path: dir.clone(),
-                        name: rel.to_owned(),
+                        name: rel,
                         track_count: count,
                         children: Vec::new(),
                     });
@@ -1034,14 +1040,21 @@ impl LibraryDb {
             .sum::<f64>()
             / analyzed.len() as f64;
         let dr_int = avg_dr.round().clamp(1.0, 30.0) as i64;
-        let rg_vals: Vec<f64> = analyzed
-            .iter()
-            .filter_map(|t| t.replay_gain_track_db)
-            .collect();
-        let avg_rg = if rg_vals.is_empty() {
-            None
+        let mut weighted_power = 0.0_f64;
+        let mut total_weight = 0.0_f64;
+        for t in &analyzed {
+            if let Some(rg_db) = t.replay_gain_track_db
+                && rg_db.is_finite()
+            {
+                let w = t.duration_ms.max(1) as f64;
+                weighted_power += w * 10.0_f64.powf(-rg_db / 10.0);
+                total_weight += w;
+            }
+        }
+        let avg_rg = if total_weight > 0.0 && weighted_power > 0.0 {
+            Some(-10.0 * (weighted_power / total_weight).log10())
         } else {
-            Some(rg_vals.iter().sum::<f64>() / rg_vals.len() as f64)
+            None
         };
 
         let conn = self.conn.lock();
@@ -2671,5 +2684,57 @@ mod tests {
         assert!(!titles2.contains(&"D"));
         assert!(titles2.contains(&"C"));
         assert!(titles2.contains(&"E"), "wildcard folder delete must not touch MusicX1000");
+    }
+
+    #[test]
+    fn update_album_analysis_uses_duration_weighted_power_domain() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        let mut long_loud = make_track(r"D:\M\01.flac", "LongLoud", "Art", "Art", "Alb", 1, None);
+        long_loud.duration_ms = 300_000;
+        let mut short_quiet = make_track(r"D:\M\02.flac", "ShortQuiet", "Art", "Art", "Alb", 2, None);
+        short_quiet.duration_ms = 10_000;
+        db.upsert_tracks(&[long_loud, short_quiet]).expect("upsert");
+
+        let all = db.get_all_tracks().expect("all");
+        let id_long = all.iter().find(|t| t.title == "LongLoud").unwrap().id;
+        let id_short = all.iter().find(|t| t.title == "ShortQuiet").unwrap().id;
+
+        db.update_track_analysis(id_long, -10.0, -0.5, 8).expect("loud");
+        db.update_track_analysis(id_short, 10.0, -3.0, 14).expect("quiet");
+        db.update_album_analysis("Alb", "Art").expect("album rg");
+
+        let after = db.get_all_tracks().expect("all after");
+        let album_rg = after[0].replay_gain_album_db.expect("album rg set");
+        // Expected: -10*log10((300*10 + 10*0.1)/310) = -9.858 dB (NOT 0.0 dB arithmetic mean).
+        assert!(
+            (album_rg - (-9.858)).abs() < 0.1,
+            "expected power-domain weighted album RG ~ -9.86 dB, got {album_rg}"
+        );
+    }
+
+    #[test]
+    fn get_folder_tree_handles_unicode_case_folding_safely() {
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        // U+0130 (`İ`) is 2 bytes UTF-8 uppercase, 3 bytes lowercase (`i\u{307}`).
+        db.add_watched_folder(r"D:\Müzik\İSTANBUL").expect("add unicode root");
+        let t = make_track(
+            r"D:\Müzik\İSTANBUL\Canlı\01.flac",
+            "Track",
+            "Art",
+            "Art",
+            "Alb",
+            1,
+            None,
+        );
+        db.upsert_tracks(&[t]).expect("upsert");
+
+        let tree = db.get_folder_tree().expect("folder tree");
+        let node = tree
+            .iter()
+            .find(|n| n.path == r"D:\Müzik\İSTANBUL")
+            .expect("unicode root node");
+        assert_eq!(node.track_count, 1);
+        assert_eq!(node.children.len(), 1);
+        assert_eq!(node.children[0].name, "Canlı");
     }
 }

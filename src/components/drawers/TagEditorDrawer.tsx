@@ -99,23 +99,60 @@ export function TagEditorDrawer() {
 
   const handleSave = async () => {
     if (!track || isVirtual) return;
+    const parsePositiveInt = (
+      raw: string,
+      label: string,
+      min: number,
+      max: number,
+    ): { ok: true; value: number | null } | { ok: false } => {
+      const trimmed = raw.trim();
+      if (!trimmed) return { ok: true, value: null };
+      if (!/^\d+$/.test(trimmed)) {
+        toast.error(`${label} must be a whole number`);
+        return { ok: false };
+      }
+      const n = Number(trimmed);
+      if (!Number.isInteger(n) || n < min || n > max) {
+        toast.error(`${label} must be between ${min} and ${max}`);
+        return { ok: false };
+      }
+      return { ok: true, value: n };
+    };
+
+    const parsedYear = parsePositiveInt(year, "Year", 1000, 2999);
+    if (!parsedYear.ok) return;
+    const parsedTrackNo = parsePositiveInt(trackNo, "Track #", 1, 9999);
+    if (!parsedTrackNo.ok) return;
+    const parsedDiscNo = parsePositiveInt(discNo, "Disc #", 1, 9999);
+    if (!parsedDiscNo.ok) return;
+
     setSaving(true);
     try {
-      await api.editTrackTags(track.id, {
+      const updated = await api.editTrackTags(track.id, {
         title: title.trim() || track.title,
         artist: artist.trim() || track.artist,
         albumArtist: albumArtist.trim() || track.albumArtist,
         album: album.trim() || track.album,
         composer: composer.trim() || null,
-        year: year.trim() ? Number(year) : null,
+        year: parsedYear.value,
         genre: genre.trim() || null,
-        trackNumber: trackNo.trim() ? Number(trackNo) : null,
-        discNumber: discNo.trim() ? Number(discNo) : null,
+        trackNumber: parsedTrackNo.value,
+        discNumber: parsedDiscNo.value,
         embeddedLyrics: lyricsDirty ? lyrics : null,
         coverImagePath: newCoverPath,
         removeCover,
       });
-      await refreshAll();
+      const identityChanged =
+        updated.album !== track.album ||
+        updated.albumArtist !== track.albumArtist ||
+        updated.artist !== track.artist ||
+        updated.coverPath !== track.coverPath ||
+        updated.year !== track.year;
+      if (identityChanged) {
+        await refreshAll();
+      } else {
+        useLibraryStore.getState().patchTrack(updated);
+      }
       toast.success("Tags saved to file & library");
       openTagEditor(null);
     } catch (e) {
@@ -372,10 +409,18 @@ export function AlbumTagEditorDrawer() {
     if (!target || allVirtual) return;
     const nextAlbum = album.trim();
     const nextAA = albumArtist.trim();
-    const parsedYear = year.trim() ? Number(year) : null;
-    if (parsedYear !== null && (!Number.isInteger(parsedYear) || parsedYear < 1000 || parsedYear > 2100)) {
-      toast.error("Please enter a valid 4-digit year");
-      return;
+    const trimmedYear = year.trim();
+    let parsedYear: number | null = null;
+    if (trimmedYear) {
+      if (!/^\d+$/.test(trimmedYear)) {
+        toast.error("Please enter a valid 4-digit year");
+        return;
+      }
+      parsedYear = Number(trimmedYear);
+      if (!Number.isInteger(parsedYear) || parsedYear < 1000 || parsedYear > 2999) {
+        toast.error("Please enter a valid 4-digit year");
+        return;
+      }
     }
 
     setSaving(true);

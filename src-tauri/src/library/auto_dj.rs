@@ -443,6 +443,48 @@ fn pool_id_range(pool: &[TrackRecord]) -> (i64, i64) {
     (min_id, max_id)
 }
 
+struct RecentContext {
+    immediate_prev_id: Option<i64>,
+    recent_ids: HashSet<i64>,
+    recent_artists: HashSet<String>,
+    recent_albums: HashSet<(String, String)>,
+}
+
+impl RecentContext {
+    fn from_slice(recent: &[TrackRecord], config: &AutoDjConfig) -> Self {
+        let immediate_prev_id = recent.last().map(|t| t.id);
+        let recent_ids = recent.iter().map(|r| r.id).collect();
+        let recent_artists = if config.min_artist_gap > 0 {
+            recent
+                .iter()
+                .rev()
+                .take(config.min_artist_gap)
+                .map(norm_artist_key)
+                .filter(|k| !k.is_empty())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let recent_albums = if config.min_album_gap > 0 {
+            recent
+                .iter()
+                .rev()
+                .take(config.min_album_gap)
+                .map(norm_album_key)
+                .filter(|k| !k.1.is_empty())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        Self {
+            immediate_prev_id,
+            recent_ids,
+            recent_artists,
+            recent_albums,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pick_next_track<'a>(
     pool: &'a [TrackRecord],
@@ -454,23 +496,14 @@ fn pick_next_track<'a>(
     id_range: (i64, i64),
     rng: &mut SplitMix64,
 ) -> Option<&'a TrackRecord> {
-    let immediate_prev_id = recent.last().map(|t| t.id);
+    let ctx = RecentContext::from_slice(recent, config);
 
     // 4-tier Graceful Relaxation: strict -> relax album/hours -> relax artist/family -> any
     for tier in 0..=3 {
         let candidates: Vec<&'a TrackRecord> = pool
             .iter()
             .filter(|t| {
-                track_passes_tier(
-                    t,
-                    recent,
-                    queued,
-                    seed,
-                    immediate_prev_id,
-                    config,
-                    now_secs,
-                    tier,
-                )
+                track_passes_tier(t, &ctx, queued, seed, config, now_secs, tier)
             })
             .collect();
         if !candidates.is_empty() {
@@ -490,10 +523,9 @@ fn pick_next_track<'a>(
 #[allow(clippy::too_many_arguments)]
 fn track_passes_tier(
     track: &TrackRecord,
-    recent: &[TrackRecord],
+    ctx: &RecentContext,
     queued: &HashSet<i64>,
     seed: Option<&TrackRecord>,
-    immediate_prev_id: Option<i64>,
     config: &AutoDjConfig,
     now_secs: i64,
     tier: u8,
@@ -502,13 +534,12 @@ fn track_passes_tier(
         if queued.contains(&track.id) {
             return false;
         }
-        if immediate_prev_id == Some(track.id) {
+        if ctx.immediate_prev_id == Some(track.id) {
             return false;
         }
-    } else if pool_has_other_than(immediate_prev_id, track.id) {
-        // Tier 3 still prefers not repeating the exact immediate previous track
-        // when checked separately; handled by letting caller fall back to pool.first().
-        return true;
+    } else {
+        // Tier 3 avoids repeating the exact immediate previous track whenever another exists.
+        return pool_has_other_than(ctx.immediate_prev_id, track.id);
     }
 
     if tier <= 1 {
@@ -518,17 +549,23 @@ fn track_passes_tier(
         {
             return false;
         }
-        if config.min_artist_gap > 0 && violates_artist_gap(track, recent, config.min_artist_gap) {
-            return false;
+        if !ctx.recent_artists.is_empty() {
+            let key = norm_artist_key(track);
+            if !key.is_empty() && ctx.recent_artists.contains(&key) {
+                return false;
+            }
         }
     }
 
     if tier == 0 {
-        if config.min_album_gap > 0 && violates_album_gap(track, recent, config.min_album_gap) {
-            return false;
+        if !ctx.recent_albums.is_empty() {
+            let key = norm_album_key(track);
+            if !key.1.is_empty() && ctx.recent_albums.contains(&key) {
+                return false;
+            }
         }
         if config.no_repeat_track_hours > 0
-            && violates_no_repeat_hours(track, recent, config.no_repeat_track_hours, now_secs)
+            && violates_no_repeat_hours(track, &ctx.recent_ids, config.no_repeat_track_hours, now_secs)
         {
             return false;
         }
@@ -559,37 +596,13 @@ fn norm_album_key(track: &TrackRecord) -> (String, String) {
     (artist, track.album.trim().to_lowercase())
 }
 
-fn violates_artist_gap(track: &TrackRecord, recent: &[TrackRecord], gap: usize) -> bool {
-    let target = norm_artist_key(track);
-    if target.is_empty() {
-        return false;
-    }
-    recent
-        .iter()
-        .rev()
-        .take(gap)
-        .any(|r| norm_artist_key(r) == target)
-}
-
-fn violates_album_gap(track: &TrackRecord, recent: &[TrackRecord], gap: usize) -> bool {
-    let target = norm_album_key(track);
-    if target.1.is_empty() {
-        return false;
-    }
-    recent
-        .iter()
-        .rev()
-        .take(gap)
-        .any(|r| norm_album_key(r) == target)
-}
-
 fn violates_no_repeat_hours(
     track: &TrackRecord,
-    recent: &[TrackRecord],
+    recent_ids: &HashSet<i64>,
     hours: u32,
     now_secs: i64,
 ) -> bool {
-    if recent.iter().any(|r| r.id == track.id) {
+    if recent_ids.contains(&track.id) {
         return true;
     }
     if let Some(last_played) = track.last_played_at {
@@ -635,6 +648,7 @@ fn pick_next_album<'a>(
     rng: &mut SplitMix64,
 ) -> Option<&'a [&'a TrackRecord]> {
     let prev_album_key = seed.map(norm_album_key);
+    let ctx = RecentContext::from_slice(recent, config);
 
     for tier in 0..=3 {
         let candidates: Vec<&'a Vec<&'a TrackRecord>> = albums
@@ -659,23 +673,25 @@ fn pick_next_album<'a>(
                     {
                         return false;
                     }
-                    if config.min_artist_gap > 0
-                        && violates_artist_gap(first, recent, config.min_artist_gap)
-                    {
-                        return false;
+                    if !ctx.recent_artists.is_empty() {
+                        let key = norm_artist_key(first);
+                        if !key.is_empty() && ctx.recent_artists.contains(&key) {
+                            return false;
+                        }
                     }
                 }
                 if tier == 0 {
-                    if config.min_album_gap > 0
-                        && violates_album_gap(first, recent, config.min_album_gap)
-                    {
-                        return false;
+                    if !ctx.recent_albums.is_empty() {
+                        let key = norm_album_key(first);
+                        if !key.1.is_empty() && ctx.recent_albums.contains(&key) {
+                            return false;
+                        }
                     }
                     if config.no_repeat_track_hours > 0
                         && alb.iter().any(|t| {
                             violates_no_repeat_hours(
                                 t,
-                                recent,
+                                &ctx.recent_ids,
                                 config.no_repeat_track_hours,
                                 now_secs,
                             )
@@ -1115,5 +1131,30 @@ mod tests {
         let mut dsd_only = f;
         dsd_only.only_dsd = true;
         assert!(!matches_focus_filter(&t, &dsd_only));
+    }
+
+    #[test]
+    fn tier3_never_repeats_immediate_prev_on_two_track_pool() {
+        let t1 = mk_track(1, "One", "A", "Alb", 44_100, Some(1), Some(1));
+        let t2 = mk_track(2, "Two", "A", "Alb", 44_100, Some(2), Some(1));
+        let pool = vec![t1.clone(), t2.clone()];
+        let queued: HashSet<i64> = [1, 2].into_iter().collect();
+        let cfg = AutoDjConfig::default();
+
+        for seed in 0..32 {
+            let mut rng = SplitMix64::new(seed);
+            let picked = pick_next_track(
+                &pool,
+                std::slice::from_ref(&t1),
+                &queued,
+                Some(&t1),
+                &cfg,
+                1_700_000_000,
+                (1, 2),
+                &mut rng,
+            )
+            .expect("must pick a track");
+            assert_eq!(picked.id, 2, "Tier 3 must not repeat immediate prev track 1");
+        }
     }
 }

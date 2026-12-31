@@ -131,7 +131,7 @@ export function AudioOutputDrawer() {
                 <TabsTrigger value="island">Tray & Island</TabsTrigger>
               </TabsList>
 
-              <TabsContent value="output" className="max-h-[60vh] overflow-y-auto space-y-4 pr-1">
+              <TabsContent value="output" className="max-h-[60vh] overflow-y-auto space-y-4 px-1 -mx-1">
                 {/* Output Mode Selector */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
@@ -377,7 +377,7 @@ export function AudioOutputDrawer() {
                 </div>
               </TabsContent>
 
-              <TabsContent value="upscaling" className="max-h-[60vh] overflow-y-auto space-y-4 pr-1">
+              <TabsContent value="upscaling" className="max-h-[60vh] overflow-y-auto space-y-4 px-1 -mx-1">
                 <div className="space-y-3">
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-[#8A8F98]">
@@ -639,7 +639,7 @@ export function AudioOutputDrawer() {
 
               <TabsContent
                 value="island"
-                className="max-h-[60vh] overflow-y-auto space-y-4 pr-1"
+                className="max-h-[60vh] overflow-y-auto space-y-4 px-1 -mx-1"
               >
                 {!taskbarIslandConfig ? (
                   <div className="py-12 text-center text-xs text-[#5B6069]">

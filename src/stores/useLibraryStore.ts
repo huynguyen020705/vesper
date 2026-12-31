@@ -29,6 +29,7 @@ interface LibraryState {
   analysisProgress: AnalysisProgress | null;
   hydrate: () => Promise<void>;
   refreshAll: () => Promise<void>;
+  patchTrack: (updated: TrackRecord) => void;
   addFolder: (path: string) => Promise<void>;
   removeFolder: (path: string) => Promise<void>;
   rescan: (force?: boolean) => Promise<void>;
@@ -98,6 +99,24 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       scanProgress: null,
     }));
   },
+
+  patchTrack: (updated) =>
+    set((s) => {
+      const tracks = s.tracks.map((t) => (t.id === updated.id ? updated : t));
+      const favorites = tracks.filter((t) => t.isFavorite);
+      const favoriteIds = new Set(s.favoriteIds);
+      if (updated.isFavorite) {
+        favoriteIds.add(updated.id);
+      } else {
+        favoriteIds.delete(updated.id);
+      }
+      return {
+        tracks,
+        favorites,
+        favoriteIds,
+        libraryVersion: s.libraryVersion + 1,
+      };
+    }),
 
   addFolder: async (path) => {
     set({ scanning: true });

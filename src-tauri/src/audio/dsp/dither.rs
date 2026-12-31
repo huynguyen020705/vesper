@@ -64,23 +64,26 @@ impl TpdfDither {
     }
 
     /// Quantizes normalized `[-1.0, 1.0]` `f64` to signed `i16` with optional TPDF dither.
+    /// Uses full-scale `2^(N-1)` (`32_768.0`) matching decoder normalization with asymmetric clamp.
     #[inline]
     pub fn quantize_i16(&mut self, sample: f64) -> i16 {
-        let scaled = sample * 32_767.0 + self.next_tpdf_lsb();
+        let scaled = sample * 32_768.0 + self.next_tpdf_lsb();
         scaled.round().clamp(-32_768.0, 32_767.0) as i16
     }
 
     /// Quantizes normalized `[-1.0, 1.0]` `f64` to signed 24-bit integer (`[-8388608, 8388607]`).
+    /// Uses full-scale `2^(N-1)` (`8_388_608.0`) matching decoder normalization with asymmetric clamp.
     #[inline]
     pub fn quantize_i24(&mut self, sample: f64) -> i32 {
-        let scaled = sample * 8_388_607.0 + self.next_tpdf_lsb();
+        let scaled = sample * 8_388_608.0 + self.next_tpdf_lsb();
         scaled.round().clamp(-8_388_608.0, 8_388_607.0) as i32
     }
 
     /// Quantizes normalized `[-1.0, 1.0]` `f64` to signed `i32` (no dither needed past 24-bit noise floor).
+    /// Uses full-scale `2^(N-1)` (`2_147_483_648.0`) matching decoder normalization with asymmetric clamp.
     #[inline]
     pub fn quantize_i32(&self, sample: f64) -> i32 {
-        let scaled = sample * 2_147_483_647.0;
+        let scaled = sample * 2_147_483_648.0;
         scaled.round().clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
     }
 }
@@ -140,5 +143,14 @@ mod tests {
         assert_eq!(d1.quantize_i32(2.0), i32::MAX);
         assert_eq!(d1.quantize_i32(-2.0), i32::MIN);
         assert_eq!(d1.quantize_i32(0.0), 0);
+
+        // Verify 2^(N-1) normalization alignment when dithering is Off.
+        let mut off = TpdfDither::new(DitherMode::Off);
+        assert_eq!(off.quantize_i16(-0.5), -16_384);
+        assert_eq!(off.quantize_i16(0.5), 16_384);
+        assert_eq!(off.quantize_i24(-0.5), -4_194_304);
+        assert_eq!(off.quantize_i24(0.5), 4_194_304);
+        assert_eq!(off.quantize_i32(-0.5), -1_073_741_824);
+        assert_eq!(off.quantize_i32(0.5), 1_073_741_824);
     }
 }

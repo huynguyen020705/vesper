@@ -1,6 +1,6 @@
 [package]
 name = "vesper"
-version = "0.4.20"
+version = "0.4.21"
 edition = "2024"
 rust-version = "1.89"
 description = "Vesper — Local Audiophile Music Player"
@@ -18,7 +18,6 @@ tauri-build = { version = "2.8", features = [] }
 tauri = { version = "2.13", features = ["tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-dialog = "2.9"
 tauri-plugin-window-state = "2.5"
-tauri-plugin-global-shortcut = "2.4"
 tauri-plugin-single-instance = "2.5"
 tauri-plugin-opener = "2.7"
 

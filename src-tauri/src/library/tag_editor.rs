@@ -30,18 +30,24 @@ pub fn read_embedded_lyrics(path: &Path) -> Result<Option<String>, LibraryError>
         .and_then(|tag| tag.get_string(ItemKey::Lyrics).map(ToOwned::to_owned)))
 }
 
+/// Detects PNG, JPEG, or WebP cover image format from leading magic bytes.
+fn detect_image_format(bytes: &[u8]) -> (MimeType, &'static str) {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        (MimeType::Png, "png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        (MimeType::Unknown("image/webp".to_owned()), "webp")
+    } else {
+        (MimeType::Jpeg, "jpg")
+    }
+}
+
 /// Reads and caches a cover image once for reuse across batch album-tag writes.
 pub fn prepare_cover_asset(
     img_path: &str,
     covers_dir: &Path,
 ) -> Result<(Vec<u8>, MimeType, String), LibraryError> {
     let img_bytes = fs::read(img_path)?;
-    let mime = if img_bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        MimeType::Png
-    } else {
-        MimeType::Jpeg
-    };
-    let ext = if mime == MimeType::Png { "png" } else { "jpg" };
+    let (mime, ext) = detect_image_format(&img_bytes);
     let _ = fs::create_dir_all(covers_dir);
     let hash = fnv1a_64(&img_bytes);
     let cached = covers_dir.join(format!("{hash:016x}.{ext}"));
@@ -199,14 +205,22 @@ pub fn write_track_tags(
             tag.set_genre(trimmed.to_owned());
         }
     }
-    if let Some(year) = payload.year {
-        tag.insert_text(ItemKey::Year, year.to_string());
+    match payload.year {
+        Some(year) => {
+            tag.insert_text(ItemKey::Year, year.to_string());
+        }
+        None => {
+            tag.remove_key(ItemKey::Year);
+            tag.remove_key(ItemKey::RecordingDate);
+        }
     }
-    if let Some(tn) = payload.track_number {
-        tag.set_track(tn);
+    match payload.track_number {
+        Some(tn) => tag.set_track(tn),
+        None => tag.remove_track(),
     }
-    if let Some(dn) = payload.disc_number {
-        tag.set_disk(dn);
+    match payload.disc_number {
+        Some(dn) => tag.set_disk(dn),
+        None => tag.remove_disk(),
     }
     if let Some(ref lyr) = payload.embedded_lyrics {
         if lyr.trim().is_empty() {
@@ -222,12 +236,7 @@ pub fn write_track_tags(
         cover_change = Some(None);
     } else if let Some(ref img_path) = payload.cover_image_path {
         let img_bytes = fs::read(img_path)?;
-        let mime = if img_bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-            MimeType::Png
-        } else {
-            MimeType::Jpeg
-        };
-        let ext = if mime == MimeType::Png { "png" } else { "jpg" };
+        let (mime, ext) = detect_image_format(&img_bytes);
         let pic = Picture::unchecked(img_bytes.clone())
             .pic_type(PictureType::CoverFront)
             .mime_type(mime)
@@ -267,4 +276,113 @@ fn fnv1a_64(data: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hound::{SampleFormat, WavSpec, WavWriter};
+
+    #[test]
+    fn detect_image_format_recognizes_png_webp_and_jpeg() {
+        assert_eq!(detect_image_format(b"\x89PNG\r\n\x1a\n1234"), (MimeType::Png, "png"));
+        assert_eq!(
+            detect_image_format(b"RIFF\x24\x00\x00\x00WEBP"),
+            (MimeType::Unknown("image/webp".to_owned()), "webp")
+        );
+        assert_eq!(detect_image_format(b"\xFF\xD8\xFF\xE0\x00\x10JFIF"), (MimeType::Jpeg, "jpg"));
+    }
+
+    #[test]
+    fn write_track_tags_removes_numeric_fields_when_none() {
+        let path = std::env::temp_dir().join(format!(
+            "vesper_tag_clear_{}.wav",
+            std::process::id()
+        ));
+        let spec = WavSpec {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut w = WavWriter::create(&path, spec).unwrap();
+        for _ in 0..256 {
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+
+        let track = TrackRecord {
+            id: 1,
+            path: path.to_string_lossy().into_owned(),
+            title: "Song".to_owned(),
+            artist: "Art".to_owned(),
+            album_artist: "Art".to_owned(),
+            album: "Alb".to_owned(),
+            composer: None,
+            track_number: Some(3),
+            disc_number: Some(2),
+            year: Some(2024),
+            genre: None,
+            codec: "WAV".to_owned(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            channels: 2,
+            bitrate_kbps: None,
+            duration_ms: 100,
+            cover_path: None,
+            is_favorite: false,
+            cue_start_frame: None,
+            cue_end_frame: None,
+            replay_gain_track_db: None,
+            replay_gain_album_db: None,
+            replay_gain_peak: None,
+            true_peak_dbtp: None,
+            dr_score: None,
+            album_dr_score: None,
+            canonical_album_key: None,
+            edition_label: None,
+            play_count: 0,
+            last_played_at: None,
+            booklet_path: None,
+            iso_area: None,
+            iso_track_index: None,
+            iso_start_lsn: None,
+            iso_end_lsn: None,
+        };
+        let covers = std::env::temp_dir().join(format!("vesper_tag_covers_{}", std::process::id()));
+
+        let set_payload = TagEditPayload {
+            title: "Song".to_owned(),
+            artist: "Art".to_owned(),
+            album_artist: "Art".to_owned(),
+            album: "Alb".to_owned(),
+            composer: None,
+            year: Some(2024),
+            genre: None,
+            track_number: Some(3),
+            disc_number: Some(2),
+            embedded_lyrics: None,
+            cover_image_path: None,
+            remove_cover: false,
+        };
+        write_track_tags(&track, &set_payload, &covers).expect("write initial tags");
+
+        let clear_payload = TagEditPayload {
+            year: None,
+            track_number: None,
+            disc_number: None,
+            ..set_payload
+        };
+        write_track_tags(&track, &clear_payload, &covers).expect("clear numeric tags");
+
+        let reread = read_from_path(&path).expect("re-read tags");
+        let tag = reread.primary_tag().or_else(|| reread.first_tag()).expect("tag present");
+        assert_eq!(tag.get_string(ItemKey::Year), None);
+        assert_eq!(tag.get_string(ItemKey::RecordingDate), None);
+        assert_eq!(tag.track(), None);
+        assert_eq!(tag.disk(), None);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&covers);
+    }
 }

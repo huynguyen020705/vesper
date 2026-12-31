@@ -485,11 +485,16 @@ pub fn run_wasapi_render_loop(
     // Single pre-allocated staging buffer — NO allocations allowed below this line!
     let mut staging = vec![0u8; hw_buffer_frames.max(1) * block_align.max(1)];
 
-    // Pre-prime the hardware buffer with silence or initial ringbuf audio to prevent startup glitch.
+    // Pre-prime the hardware buffer with silence (or DoP v1.1 silence) or initial ringbuf audio.
     let initial_bytes = hw_buffer_frames * block_align;
-    let popped = cons.pop_slice(&mut staging[..initial_bytes]);
+    let raw_popped = cons.pop_slice(&mut staging[..initial_bytes]);
+    let popped = (raw_popped / block_align.max(1)) * block_align.max(1);
+    let mut dop_phase = false;
+    if wire_desc.is_dop && popped > 0 {
+        sync_dop_phase(&staging[..popped], wire_desc, &mut dop_phase);
+    }
     if popped < initial_bytes {
-        staging[popped..initial_bytes].fill(0);
+        fill_silence_or_dop(&mut staging[popped..initial_bytes], wire_desc, &mut dop_phase);
     }
     if is_shared {
         let vol = f32::from_bits(rt.shared_volume_bits.load(Ordering::Relaxed));
@@ -560,7 +565,7 @@ pub fn run_wasapi_render_loop(
             if drain_remaining_frames == 0 || padding == 0 {
                 break StreamExitReason::Stopped;
             }
-            staging[..bytes_needed].fill(0);
+            fill_silence_or_dop(&mut staging[..bytes_needed], wire_desc, &mut dop_phase);
             if let Err(e) = render_client.write_to_device(&staging[..bytes_needed], None) {
                 break classify_wasapi_error(&negotiated.device_id, &e);
             }
@@ -568,7 +573,7 @@ pub fn run_wasapi_render_loop(
         }
 
         if rt.paused.load(Ordering::Acquire) {
-            staging[..bytes_needed].fill(0);
+            fill_silence_or_dop(&mut staging[..bytes_needed], wire_desc, &mut dop_phase);
             if let Err(e) = render_client.write_to_device(&staging[..bytes_needed], None) {
                 break classify_wasapi_error(&negotiated.device_id, &e);
             }
@@ -576,10 +581,13 @@ pub fn run_wasapi_render_loop(
         }
 
         let raw_read = cons.pop_slice(&mut staging[..bytes_needed]);
-        // Align down to whole audio frames before zero-filling to prevent channel swap.
+        // Align down to whole audio frames before zero/DoP-filling to prevent channel swap.
         let read_bytes = (raw_read / block_align.max(1)) * block_align.max(1);
+        if wire_desc.is_dop && read_bytes > 0 {
+            sync_dop_phase(&staging[..read_bytes], wire_desc, &mut dop_phase);
+        }
         if read_bytes < bytes_needed {
-            staging[read_bytes..bytes_needed].fill(0);
+            fill_silence_or_dop(&mut staging[read_bytes..bytes_needed], wire_desc, &mut dop_phase);
             if rt.drain_before_exit.load(Ordering::Acquire) && cons.is_empty() {
                 if is_shared {
                     let vol = f32::from_bits(rt.shared_volume_bits.load(Ordering::Relaxed));
@@ -625,6 +633,66 @@ pub fn run_wasapi_render_loop(
 
     let _ = client.stop_stream();
     exit_reason
+}
+
+/// Fills `buf` with PCM silence (`0x00`) or DoP v1.1 silence (alternating `0x05`/`0xFA`
+/// markers + `0x69 0x69` DSD silence payload) with zero heap allocations.
+#[inline]
+pub fn fill_silence_or_dop(
+    buf: &mut [u8],
+    wire: StreamFormatDescriptor,
+    dop_phase: &mut bool,
+) {
+    if !wire.is_dop {
+        buf.fill(0);
+        return;
+    }
+    let ch = wire.channels as usize;
+    let bps = (wire.bits_per_sample as usize) / 8;
+    let frame_bytes = ch.saturating_mul(bps);
+    if ch == 0 || frame_bytes == 0 || !matches!(bps, 3 | 4) {
+        buf.fill(0);
+        return;
+    }
+
+    let mut frames = buf.chunks_exact_mut(frame_bytes);
+    for frame in &mut frames {
+        let marker = if *dop_phase { 0xFA_u8 } else { 0x05_u8 };
+        *dop_phase = !*dop_phase;
+        for sample in frame.chunks_exact_mut(bps) {
+            if bps == 3 {
+                // I24Packed LE: [LSB, MSB, marker]
+                sample[0] = 0x69;
+                sample[1] = 0x69;
+                sample[2] = marker;
+            } else {
+                // I24In32 / I32 LE left-justified in top 24 bits: [pad, LSB, MSB, marker]
+                sample[0] = 0x00;
+                sample[1] = 0x69;
+                sample[2] = 0x69;
+                sample[3] = marker;
+            }
+        }
+    }
+    frames.into_remainder().fill(0);
+}
+
+/// Synchronizes `dop_phase` with the marker byte of the last complete DoP frame in `buf`
+/// so subsequent silence frames continue alternating `0x05` / `0xFA` without repeating.
+#[inline]
+fn sync_dop_phase(buf: &[u8], wire: StreamFormatDescriptor, dop_phase: &mut bool) {
+    let bps = (wire.bits_per_sample as usize) / 8;
+    let frame_bytes = (wire.channels as usize).saturating_mul(bps);
+    if frame_bytes == 0 || !matches!(bps, 3 | 4) || buf.len() < frame_bytes {
+        return;
+    }
+    let last_frame_start = (buf.len() / frame_bytes - 1) * frame_bytes;
+    let marker = buf[last_frame_start + bps - 1];
+    match marker {
+        0x05 => *dop_phase = true,  // next should be 0xFA
+        0xFA => *dop_phase = false, // next should be 0x05
+        _ => {}
+    }
 }
 
 /// Applies shared-mode software volume scaling in place across float and integer PCM formats.
@@ -729,5 +797,67 @@ pub fn classify_wasapi_error(device_id: &str, err: &wasapi::WasapiError) -> Stre
         }
     } else {
         StreamExitReason::Error(err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_silence_or_dop_alternates_markers_for_i24_and_i24in32() {
+        let mut dop_phase = false;
+        let i24_wire = StreamFormatDescriptor {
+            sample_rate: 176_400,
+            channels: 2,
+            bits_per_sample: 24,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: true,
+            is_native_dsd: false,
+        };
+        let mut buf24 = vec![0xAAu8; 3 * 2 * 4]; // 4 stereo frames
+        fill_silence_or_dop(&mut buf24, i24_wire, &mut dop_phase);
+        let expected_24 = [
+            0x69, 0x69, 0x05, 0x69, 0x69, 0x05,
+            0x69, 0x69, 0xFA, 0x69, 0x69, 0xFA,
+            0x69, 0x69, 0x05, 0x69, 0x69, 0x05,
+            0x69, 0x69, 0xFA, 0x69, 0x69, 0xFA,
+        ];
+        assert_eq!(buf24, expected_24);
+        assert!(!dop_phase);
+
+        let i24in32_wire = StreamFormatDescriptor {
+            sample_rate: 176_400,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: true,
+            is_native_dsd: false,
+        };
+        let mut buf32 = vec![0xAAu8; 4 * 2 * 2]; // 2 stereo frames
+        fill_silence_or_dop(&mut buf32, i24in32_wire, &mut dop_phase);
+        let expected_32 = [
+            0x00, 0x69, 0x69, 0x05, 0x00, 0x69, 0x69, 0x05,
+            0x00, 0x69, 0x69, 0xFA, 0x00, 0x69, 0x69, 0xFA,
+        ];
+        assert_eq!(buf32, expected_32);
+
+        // Non-DoP silence stays pure zeros.
+        let pcm_wire = StreamFormatDescriptor {
+            is_dop: false,
+            ..i24in32_wire
+        };
+        let mut pcm_buf = vec![0x55u8; 16];
+        fill_silence_or_dop(&mut pcm_buf, pcm_wire, &mut dop_phase);
+        assert!(pcm_buf.iter().all(|&b| b == 0));
+
+        // sync_dop_phase flips after seeing last frame's marker.
+        let mut phase = false;
+        sync_dop_phase(&expected_24[..6], i24_wire, &mut phase);
+        assert!(phase);
+        sync_dop_phase(&expected_24[..12], i24_wire, &mut phase);
+        assert!(!phase);
     }
 }

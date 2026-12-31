@@ -102,7 +102,7 @@ export function SignalPathSpectrogramDrawer() {
                 <TabsTrigger value="spectrogram">Inspect Spectrogram</TabsTrigger>
               </TabsList>
 
-              <TabsContent value="path" className="max-h-[58vh] overflow-y-auto pr-1">
+              <TabsContent value="path" className="max-h-[58vh] overflow-y-auto px-1 -mx-1">
                 {/* Real-time Peak & Clip Telemetry Strip */}
                 <div className="mb-2.5 flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#0A0B0D] px-4 py-2 text-xs">
                   <div className="flex items-center gap-4">

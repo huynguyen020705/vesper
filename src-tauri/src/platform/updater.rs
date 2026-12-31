@@ -131,7 +131,10 @@ pub fn download_and_verify_installer(
 
     let update_dir = std::env::temp_dir().join("VesperUpdate");
     fs::create_dir_all(&update_dir)?;
+    cleanup_stale_update_files(&update_dir);
+
     let dest_path = update_dir.join(installer_name);
+    let part_path = update_dir.join(format!("{installer_name}.part"));
 
     let dl_agent = build_https_agent(Duration::from_secs(300));
     let mut resp = dl_agent
@@ -146,7 +149,7 @@ pub fn download_and_verify_installer(
         .limit(MAX_INSTALLER_BYTES)
         .reader();
 
-    let mut file = File::create(&dest_path)?;
+    let mut file = File::create(&part_path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
 
@@ -167,19 +170,47 @@ pub fn download_and_verify_installer(
 
     drop(file);
     if let Err(err) = stream_res {
-        let _ = fs::remove_file(&dest_path);
+        let _ = fs::remove_file(&part_path);
         return Err(err);
     }
 
     let actual_sha = format_sha256_hex(&hasher.finalize());
     if actual_sha != expected_sha {
-        let _ = fs::remove_file(&dest_path);
+        let _ = fs::remove_file(&part_path);
         return Err(LibraryError::Network(format!(
             "SHA-256 verification failed for {installer_name}: expected {expected_sha}, got {actual_sha}"
         )));
     }
 
+    if dest_path.exists() {
+        let _ = fs::remove_file(&dest_path);
+    }
+    fs::rename(&part_path, &dest_path)?;
+
     Ok(dest_path)
+}
+
+fn cleanup_stale_update_files(dir: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let stale = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("part")
+                    || ext.eq_ignore_ascii_case("exe")
+                    || ext.eq_ignore_ascii_case("msi")
+            });
+        if stale {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 fn is_allowed_download_url(url: &str) -> bool {
@@ -248,22 +279,71 @@ fn format_sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Compares `candidate` vs `current` (`MAJOR.MINOR.PATCH`).
-pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u32, u32, u32) {
-        let mut parts = s
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("")
-            .split('.')
-            .map(|p| p.parse::<u32>().unwrap_or(0));
-        (
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-        )
+#[derive(Debug, PartialEq, Eq)]
+enum PreIdent<'a> {
+    Num(u64),
+    Alpha(&'a str),
+}
+
+impl std::cmp::Ord for PreIdent<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(_), Self::Alpha(_)) => Ordering::Less,
+            (Self::Alpha(_), Self::Num(_)) => Ordering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl std::cmp::PartialOrd for PreIdent<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(s: &str) -> ((u32, u32, u32), Option<Vec<PreIdent<'_>>>) {
+    let trimmed = s.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or("");
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
     };
-    parse(candidate) > parse(current)
+    let mut parts = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let triplet = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    let pre_vec = pre.filter(|p| !p.is_empty()).map(|p| {
+        p.split('.')
+            .map(|seg| match seg.parse::<u64>() {
+                Ok(n) if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) => {
+                    PreIdent::Num(n)
+                }
+                _ => PreIdent::Alpha(seg),
+            })
+            .collect::<Vec<_>>()
+    });
+    (triplet, pre_vec)
+}
+
+/// Compares `candidate` vs `current` following SemVer 2.0 core & prerelease precedence.
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    use std::cmp::Ordering;
+    let (c_core, c_pre) = parse_semver(candidate);
+    let (cur_core, cur_pre) = parse_semver(current);
+    match c_core.cmp(&cur_core) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match (c_pre, cur_pre) {
+            (None, Some(_)) => true,  // 0.5.0 > 0.5.0-rc.1
+            (Some(_), None) => false, // 0.5.0-rc.1 < 0.5.0
+            (None, None) => false,
+            (Some(a), Some(b)) => a.cmp(&b) == Ordering::Greater,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +448,17 @@ mod tests {
             hex,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn semver_handles_prerelease_precedence_and_build_metadata() {
+        assert!(is_newer_semver("0.5.0", "0.5.0-rc.1"));
+        assert!(!is_newer_semver("0.5.0-rc.1", "0.5.0"));
+        assert!(is_newer_semver("0.5.0-rc.2", "0.5.0-rc.1"));
+        assert!(is_newer_semver("0.5.0-rc.10", "0.5.0-rc.2"));
+        assert!(is_newer_semver("0.5.0-beta", "0.5.0-alpha.1"));
+        assert!(!is_newer_semver("0.5.0+build.1", "0.5.0+build.2"));
+        assert!(!is_newer_semver("v0.4.20", "0.4.20"));
     }
 
     #[test]

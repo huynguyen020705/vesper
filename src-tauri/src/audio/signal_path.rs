@@ -49,9 +49,16 @@ pub struct SignalPath {
     /// True when the active track is preloaded in RAM (Memory Play).
     #[serde(default)]
     pub ram_cached: bool,
+    /// True when the software/hardware volume slider can attenuate the active stream safely.
+    #[serde(default = "default_true")]
+    pub volume_controllable: bool,
     pub output_mode: OutputMode,
     pub device_name: String,
     pub nodes: Vec<SignalNode>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl SignalPath {
@@ -473,10 +480,22 @@ impl SignalPath {
             SignalQuality::Enhanced
         };
 
+        let is_dsd_wire =
+            source.is_dop || source.is_native_dsd || wire.is_dop || wire.is_native_dsd;
+        let volume_controllable = match actual_output_mode {
+            OutputMode::WasapiShared => true,
+            OutputMode::WasapiExclusive | OutputMode::Asio => match config.volume_mode {
+                VolumeMode::FixedFullScale => false,
+                VolumeMode::HardwareEndpoint => true,
+                VolumeMode::Software64BitDithered => !is_dsd_wire,
+            },
+        };
+
         Self {
             classification,
             classification_detail,
             ram_cached,
+            volume_controllable,
             output_mode: actual_output_mode,
             device_name: device_name.to_owned(),
             nodes,
@@ -594,5 +613,127 @@ mod tests {
             None,
         );
         assert_eq!(sp_wv.nodes[1].label, "WavPack");
+    }
+
+    #[test]
+    fn volume_controllable_reflects_actual_dsd_and_pcm_wire_state() {
+        let base_cfg = AudioConfig {
+            volume_mode: VolumeMode::Software64BitDithered,
+            ..AudioConfig::default()
+        };
+        let dsd_dop_src = AudioFormat {
+            codec: CodecKind::Dsf,
+            sample_rate: 176_400,
+            bit_depth: 1,
+            channels: 2,
+            total_frames: None,
+            bitrate_kbps: None,
+            is_dop: true,
+            is_native_dsd: false,
+            dsd_rate: Some(2_822_400),
+        };
+        let wire_dop = StreamFormatDescriptor {
+            sample_rate: 176_400,
+            channels: 2,
+            bits_per_sample: 24,
+            valid_bits_per_sample: 24,
+            is_float: false,
+            is_dop: true,
+            is_native_dsd: false,
+        };
+        let sp_dop = SignalPath::build_with_memory(
+            &dsd_dop_src,
+            &base_cfg,
+            176_400,
+            wire_dop,
+            "DAC",
+            OutputMode::WasapiExclusive,
+            true,
+            None,
+        );
+        assert!(!sp_dop.volume_controllable);
+
+        // DSD-to-PCM with Software 64-bit volume IS controllable.
+        let dsd_pcm_src = AudioFormat {
+            is_dop: false,
+            is_native_dsd: false,
+            ..dsd_dop_src.clone()
+        };
+        let wire_pcm = StreamFormatDescriptor {
+            is_dop: false,
+            is_native_dsd: false,
+            ..wire_dop
+        };
+        let sp_pcm = SignalPath::build_with_memory(
+            &dsd_pcm_src,
+            &base_cfg,
+            176_400,
+            wire_pcm,
+            "DAC",
+            OutputMode::WasapiExclusive,
+            false,
+            None,
+        );
+        assert!(sp_pcm.volume_controllable);
+
+        // PCM-to-DSD DoP locks software volume.
+        let pcm_src = AudioFormat {
+            codec: CodecKind::Flac,
+            sample_rate: 44_100,
+            bit_depth: 24,
+            channels: 2,
+            total_frames: None,
+            bitrate_kbps: None,
+            is_dop: false,
+            is_native_dsd: false,
+            dsd_rate: None,
+        };
+        let sp_mod = SignalPath::build_with_memory(
+            &pcm_src,
+            &base_cfg,
+            176_400,
+            wire_dop,
+            "DAC",
+            OutputMode::WasapiExclusive,
+            false,
+            None,
+        );
+        assert!(!sp_mod.volume_controllable);
+
+        // HardwareEndpoint on DSD remains controllable; FixedFullScale always locks.
+        let hw_cfg = AudioConfig {
+            volume_mode: VolumeMode::HardwareEndpoint,
+            ..AudioConfig::default()
+        };
+        assert!(
+            SignalPath::build_with_memory(
+                &dsd_dop_src,
+                &hw_cfg,
+                176_400,
+                wire_dop,
+                "DAC",
+                OutputMode::WasapiExclusive,
+                true,
+                None,
+            )
+            .volume_controllable
+        );
+        let fixed_cfg = AudioConfig {
+            volume_mode: VolumeMode::FixedFullScale,
+            ..AudioConfig::default()
+        };
+        assert!(
+            !SignalPath::build_with_memory(
+                &pcm_src,
+                &fixed_cfg,
+                44_100,
+                wire_pcm,
+                "DAC",
+                OutputMode::WasapiExclusive,
+                true,
+                None,
+            )
+            .volume_controllable
+        );
     }
 }

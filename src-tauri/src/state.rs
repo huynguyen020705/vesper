@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
@@ -470,6 +471,101 @@ impl<T> VersionedSlot<T> {
 /// FFT IPC channel slot guarded by a monotonic generation counter.
 pub type FftChannelSlot = VersionedSlot<Channel<Vec<u8>>>;
 
+const MAX_BOOKLET_CACHE_DIRS: usize = 8;
+
+/// Small LRU cache storing natural-sorted booklet image paths keyed by `(canonical_dir, mtime_secs)`.
+#[derive(Default)]
+pub struct BookletDirCache {
+    entries: VecDeque<(PathBuf, i64, Arc<Vec<PathBuf>>)>,
+}
+
+impl BookletDirCache {
+    pub fn get(&mut self, dir: &PathBuf, mtime_secs: i64) -> Option<Arc<Vec<PathBuf>>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(p, m, _)| p == dir && *m == mtime_secs)?;
+        let item = self.entries.remove(pos)?;
+        let list = Arc::clone(&item.2);
+        self.entries.push_back(item);
+        Some(list)
+    }
+
+    pub fn insert(&mut self, dir: PathBuf, mtime_secs: i64, list: Arc<Vec<PathBuf>>) {
+        self.entries.retain(|(p, _, _)| p != &dir);
+        if self.entries.len() >= MAX_BOOKLET_CACHE_DIRS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((dir, mtime_secs, list));
+    }
+}
+
+/// Tracks real listened time for the active track so seeking to the end never inflates play history.
+#[derive(Debug, Default)]
+pub struct PlaySessionTracker {
+    track_id: i64,
+    track_duration_ms: u64,
+    accumulated_ms: u64,
+    playing_since: Option<Instant>,
+    recorded: bool,
+}
+
+impl PlaySessionTracker {
+    /// Starts tracking a newly loaded track.
+    pub fn begin(
+        &mut self,
+        track_id: i64,
+        track_duration_ms: u64,
+        is_playing: bool,
+        now: Instant,
+    ) {
+        self.track_id = track_id;
+        self.track_duration_ms = track_duration_ms;
+        self.accumulated_ms = 0;
+        self.playing_since = is_playing.then_some(now);
+        self.recorded = false;
+    }
+
+    /// Updates the playing timer without flushing or discarding accumulated listen time.
+    pub fn set_playing(&mut self, is_playing: bool, now: Instant) {
+        if is_playing {
+            if self.playing_since.is_none() && self.track_id > 0 {
+                self.playing_since = Some(now);
+            }
+        } else if let Some(since) = self.playing_since.take() {
+            self.accumulated_ms = self
+                .accumulated_ms
+                .saturating_add(now.saturating_duration_since(since).as_millis() as u64);
+        }
+    }
+
+    /// Returns `(track_id, recorded_duration_ms)` once when listened time reaches
+    /// `>= 30 s` or `>= 50%` of the track's total duration.
+    pub fn take_recordable(&mut self, now: Instant) -> Option<(i64, u64)> {
+        if let Some(since) = self.playing_since.take() {
+            self.accumulated_ms = self
+                .accumulated_ms
+                .saturating_add(now.saturating_duration_since(since).as_millis() as u64);
+        }
+        if self.recorded || self.track_id <= 0 || self.accumulated_ms == 0 {
+            return None;
+        }
+        let qualifies = self.accumulated_ms >= 30_000
+            || (self.track_duration_ms > 0
+                && self.accumulated_ms.saturating_mul(2) >= self.track_duration_ms);
+        if !qualifies {
+            return None;
+        }
+        self.recorded = true;
+        let recorded_ms = if self.track_duration_ms > 0 {
+            self.accumulated_ms.min(self.track_duration_ms)
+        } else {
+            self.accumulated_ms
+        };
+        Some((self.track_id, recorded_ms))
+    }
+}
+
 /// Central Tauri managed state shared across commands and background bridges.
 pub struct AppState {
     pub engine: Arc<AudioEngine>,
@@ -491,6 +587,8 @@ pub struct AppState {
     pub rescan_force_pending: Arc<AtomicBool>,
     pub is_analyzing: Arc<AtomicBool>,
     pub cancel_analysis: Arc<AtomicBool>,
+    pub play_session: Mutex<PlaySessionTracker>,
+    pub booklet_cache: Arc<Mutex<BookletDirCache>>,
     pub config_path: PathBuf,
     pub covers_dir: PathBuf,
     pub smtc: SmtcController,
@@ -649,6 +747,32 @@ impl AppState {
         Err("track not found".to_owned())
     }
 
+    /// Flushes any qualifying listened duration for the active track into SQLite play history.
+    pub fn flush_play_history(&self) {
+        let entry = self.play_session.lock().take_recordable(Instant::now());
+        if let Some((track_id, listened_ms)) = entry {
+            let _ = self.db.record_play_history(track_id, listened_ms);
+        }
+    }
+
+    /// Flushes the previous track's session (if qualified) and begins tracking `track`.
+    pub fn begin_play_session(&self, track: &TrackRecord, is_playing: bool) {
+        self.flush_play_history();
+        self.play_session
+            .lock()
+            .begin(track.id, track.duration_ms, is_playing, Instant::now());
+    }
+
+    /// Updates play-session timer when the audio engine changes playback state.
+    pub fn on_playback_state_changed(&self, state: PlaybackState) {
+        let now = Instant::now();
+        match state {
+            PlaybackState::Playing => self.play_session.lock().set_playing(true, now),
+            PlaybackState::Paused => self.play_session.lock().set_playing(false, now),
+            PlaybackState::Stopped => self.flush_play_history(),
+        }
+    }
+
     /// Resumes playback, or starts a lazily restored paused session from its saved timestamp.
     pub fn toggle_play_or_restore(&self) {
         match self.engine.state() {
@@ -658,6 +782,7 @@ impl AppState {
                 let start_ms = self.take_restored_position_ms();
                 let maybe = self.queue.lock().current().cloned();
                 if let Some(track) = maybe {
+                    self.begin_play_session(&track, true);
                     let _ = self.engine.play_track_at(track_to_request(&track), start_ms);
                     self.sync_gapless_preload();
                 }
@@ -781,10 +906,7 @@ impl AppState {
     /// Records play history first, advances `current_index`, maintains Auto-DJ,
     /// refreshes gapless preload, updates SMTC, and emits frontend events.
     pub fn advance_on_track_finished(&self, app: &AppHandle) {
-        let finished_track = self.queue.lock().current().cloned();
-        if let Some(ft) = finished_track {
-            let _ = self.db.record_play_history(ft.id, ft.duration_ms);
-        }
+        self.flush_play_history();
 
         let next_track = {
             let mut q = self.queue.lock();
@@ -810,6 +932,7 @@ impl AppState {
         self.clear_restored_session();
 
         if let Some(track) = next_track {
+            self.begin_play_session(&track, true);
             self.smtc.set_track(&track);
             let _ = app.emit("player://progress", 0_u64);
             let _ = app.emit("player://track-changed", &track);
@@ -850,6 +973,7 @@ impl AppState {
         };
 
         self.clear_restored_session();
+        self.begin_play_session(&track, true);
         self.engine
             .play_track(track_to_request(&track))
             .map_err(|e| e.to_string())?;
@@ -883,6 +1007,7 @@ impl AppState {
         };
         if let Some(track) = prev_track {
             self.clear_restored_session();
+            self.begin_play_session(&track, true);
             self.engine
                 .play_track(track_to_request(&track))
                 .map_err(|e| e.to_string())?;
@@ -1135,5 +1260,50 @@ mod tests {
         q.current_index = Some(idx_c);
         assert_eq!(q.current().map(|t| t.id), Some(3));
         assert_eq!(q.peek_next_index(), Some(3)); // PlayNext (id 99) plays right after C!
+    }
+
+    #[test]
+    fn play_session_tracker_enforces_real_listen_threshold_and_single_record() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut tracker = PlaySessionTracker::default();
+
+        // Seeking to last 2s of a 240s track and finishing must NOT count.
+        tracker.begin(1, 240_000, true, t0);
+        assert_eq!(tracker.take_recordable(t0 + Duration::from_secs(2)), None);
+
+        // Listening 35s of a 240s track counts with actual 35_000 ms (and never double-counts).
+        tracker.begin(1, 240_000, true, t0);
+        let rec = tracker
+            .take_recordable(t0 + Duration::from_secs(35))
+            .expect("35s qualifies");
+        assert_eq!(rec, (1, 35_000));
+        assert_eq!(tracker.take_recordable(t0 + Duration::from_secs(60)), None);
+
+        // Listening 12s of a 20s track (>= 50%) counts.
+        tracker.begin(2, 20_000, true, t0);
+        assert_eq!(
+            tracker.take_recordable(t0 + Duration::from_secs(12)),
+            Some((2, 12_000))
+        );
+
+        // Pause excludes paused interval from listened time.
+        tracker.begin(3, 200_000, true, t0);
+        tracker.set_playing(false, t0 + Duration::from_secs(10));
+        tracker.set_playing(true, t0 + Duration::from_secs(100));
+        assert_eq!(tracker.take_recordable(t0 + Duration::from_secs(110)), None); // only 20s listened
+    }
+
+    #[test]
+    fn booklet_dir_cache_evicts_lru_and_invalidates_on_mtime() {
+        let mut cache = BookletDirCache::default();
+        for i in 0..10 {
+            cache.insert(PathBuf::from(format!("dir_{i}")), 100, Arc::new(vec![]));
+        }
+        assert!(cache.get(&PathBuf::from("dir_0"), 100).is_none());
+        assert!(cache.get(&PathBuf::from("dir_1"), 100).is_none());
+        assert!(cache.get(&PathBuf::from("dir_2"), 100).is_some());
+        assert!(cache.get(&PathBuf::from("dir_2"), 101).is_none()); // mtime mismatch
     }
 }

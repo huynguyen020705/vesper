@@ -15,10 +15,7 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "window-state:default",
-    "global-shortcut:allow-register",
-    "global-shortcut:allow-unregister",
     "opener:allow-reveal-item-in-dir",
-    "opener:allow-open-path",
     "opener:allow-open-url"
   ]
 }

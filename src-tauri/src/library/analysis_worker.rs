@@ -135,6 +135,18 @@ fn compute_tt_dr_score(sample_rate: usize, channels: usize, samples: &[f64]) -> 
 
 /// Decodes an audio track (using multi-stage PCM decimation for DSD) and computes R128 + DR metrics.
 pub fn analyze_track_loudness_and_dr(req: &TrackRequest) -> Result<TrackAnalysis, LibraryError> {
+    analyze_track_loudness_and_dr_with_cancel(req, None)
+}
+
+/// Cancellable variant of [`analyze_track_loudness_and_dr`] that checks `cancel` inside the
+/// decode loop so cancelling mid-track aborts promptly on long Hi-Res files.
+pub fn analyze_track_loudness_and_dr_with_cancel(
+    req: &TrackRequest,
+    cancel: Option<&AtomicBool>,
+) -> Result<TrackAnalysis, LibraryError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(LibraryError::AnalysisCancelled);
+    }
     let mut dec = open_decoder(req, DsdMode::Pcm)
         .map_err(|e| LibraryError::Metadata(format!("decoder open failed: {e}")))?;
     let fmt = dec.format().clone();
@@ -155,6 +167,9 @@ pub fn analyze_track_loudness_and_dr(req: &TrackRequest) -> Result<TrackAnalysis
     let mut blk_count = 0usize;
 
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(LibraryError::AnalysisCancelled);
+        }
         let frames = dec
             .decode_next(&mut f64_buf, &mut i32_buf)
             .map_err(|e| LibraryError::Metadata(format!("decode failed: {e}")))?;
@@ -316,16 +331,23 @@ pub fn spawn_analysis_worker(
                                     iso_start_lsn: t.iso_start_lsn,
                                     iso_end_lsn: t.iso_end_lsn,
                                 };
-                                if let Ok(res) = analyze_track_loudness_and_dr(&req) {
-                                    let _ = db.update_track_analysis(
-                                        t.id,
-                                        res.replay_gain_track_db,
-                                        res.true_peak_dbtp,
-                                        res.dr_score,
-                                    );
-                                    touched
-                                        .lock()
-                                        .insert((t.album.clone(), t.album_artist.clone()));
+                                match analyze_track_loudness_and_dr_with_cancel(
+                                    &req,
+                                    Some(&cancel_flag),
+                                ) {
+                                    Ok(res) => {
+                                        let _ = db.update_track_analysis(
+                                            t.id,
+                                            res.replay_gain_track_db,
+                                            res.true_peak_dbtp,
+                                            res.dr_score,
+                                        );
+                                        touched
+                                            .lock()
+                                            .insert((t.album.clone(), t.album_artist.clone()));
+                                    }
+                                    Err(LibraryError::AnalysisCancelled) => break,
+                                    Err(_) => {}
                                 }
                                 let analyzed = done.fetch_add(1, Ordering::Relaxed) + 1;
                                 (cb.lock())(AnalysisProgress {
@@ -363,4 +385,17 @@ pub fn spawn_analysis_worker(
                 running: false,
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analyze_track_aborts_immediately_when_cancelled() {
+        let cancel = AtomicBool::new(true);
+        let req = TrackRequest::from_path(std::path::Path::new("nonexistent.flac"));
+        let res = analyze_track_loudness_and_dr_with_cancel(&req, Some(&cancel));
+        assert!(matches!(res, Err(LibraryError::AnalysisCancelled)));
+    }
 }

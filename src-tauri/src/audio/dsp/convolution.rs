@@ -128,6 +128,7 @@ impl PartitionedConvolver {
 
         // Auto-resample IR if sample rates differ.
         if info.sample_rate != target_rate && info.sample_rate > 0 && target_rate > 0 {
+            let rate_scale = info.sample_rate as f64 / target_rate as f64;
             let mut resampled_planar = Vec::with_capacity(planar.len());
             for ch_vec in &planar {
                 let mut r = VesperResampler::new(
@@ -140,6 +141,10 @@ impl PartitionedConvolver {
                 let mut out = Vec::new();
                 r.process_interleaved(ch_vec, &mut out)?;
                 r.flush(&mut out)?;
+                // Preserve discrete impulse sum (unity DC gain) after sample-rate conversion.
+                for s in &mut out {
+                    *s *= rate_scale;
+                }
                 resampled_planar.push(out);
             }
             planar = resampled_planar;
@@ -516,5 +521,59 @@ mod tests {
             max_err = max_err.max(el).max(er);
         }
         assert!(max_err < 1e-12, "convolver flush tail max_err={max_err:e}");
+    }
+
+    #[test]
+    fn convolution_ir_resample_preserves_unity_dc_gain() {
+        use hound::{SampleFormat as Hsf, WavSpec, WavWriter};
+
+        let cases = [(44_100u32, 88_200u32), (44_100, 176_400), (96_000, 44_100)];
+        for (ir_rate, target_rate) in cases {
+            let ir_path = std::env::temp_dir().join(format!(
+                "vesper_conv_dc_{ir_rate}_to_{target_rate}_{}.wav",
+                std::process::id()
+            ));
+            let spec = WavSpec {
+                channels: 1,
+                sample_rate: ir_rate,
+                bits_per_sample: 32,
+                sample_format: Hsf::Float,
+            };
+            let mut writer = WavWriter::create(&ir_path, spec).expect("create temp ir wav");
+            // Unity-gain 5-tap moving-average low-pass IR (sum == 1.0) centered so
+            // linear-phase resampling keeps both symmetric wings without boundary truncation.
+            for i in 0..256 {
+                let v = if (125..130).contains(&i) { 0.2_f32 } else { 0.0_f32 };
+                writer.write_sample(v).expect("write ir sample");
+            }
+            writer.finalize().expect("finalize ir wav");
+
+            let cfg = ConvolutionConfig {
+                enabled: true,
+                ir_path: Some(ir_path.to_string_lossy().into_owned()),
+                gain_db: 0.0,
+                ir_channels: 1,
+                ir_sample_rate: ir_rate,
+                ir_frames: 256,
+            };
+            let mut conv = PartitionedConvolver::from_config(&cfg, target_rate)
+                .expect("build convolver")
+                .expect("convolver enabled");
+
+            let total_frames = PARTITION_SIZE * 6;
+            let dc_in = vec![0.5_f64; total_frames * 2];
+            let mut out = Vec::new();
+            conv.process_interleaved(&dc_in, &mut out, 2);
+            let _ = std::fs::remove_file(&ir_path);
+
+            let mid_start = (out.len() / 2) & !1;
+            let avg_out = out[mid_start..].iter().step_by(2).copied().sum::<f64>()
+                / ((out.len() - mid_start) / 2) as f64;
+            let gain_db = 20.0 * (avg_out / 0.5).abs().log10();
+            assert!(
+                gain_db.abs() <= 0.05,
+                "IR resample {ir_rate}->{target_rate} DC gain drift: {gain_db:.4} dB"
+            );
+        }
     }
 }

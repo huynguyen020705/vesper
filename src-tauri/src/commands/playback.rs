@@ -93,6 +93,7 @@ pub fn play_queue(
     };
 
     state.clear_restored_session();
+    state.begin_play_session(&active, true);
     state
         .engine
         .play_track(track_to_request(&active))
@@ -303,6 +304,7 @@ pub fn toggle_auto_dj(
             };
             if let Some(track) = first {
                 state.clear_restored_session();
+                state.begin_play_session(&track, true);
                 state
                     .engine
                     .play_track(track_to_request(&track))
@@ -366,6 +368,7 @@ pub fn seed_auto_dj_from_track(
     state.clear_restored_session();
     state.save_config();
 
+    state.begin_play_session(&track, true);
     state
         .engine
         .play_track(track_to_request(&track))

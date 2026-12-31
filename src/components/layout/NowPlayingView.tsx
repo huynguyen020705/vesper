@@ -365,12 +365,10 @@ export function NowPlayingView() {
   const isPlaying = state === "Playing";
   const isExclusive =
     config?.output_mode === "WasapiExclusive" || config?.output_mode === "Asio";
-  const isDsd =
-    currentTrack?.codec === "DSF" || currentTrack?.codec === "DFF";
   const volumeLocked =
-    isExclusive &&
-    (config?.volume_mode === "FixedFullScale" ||
-      (config?.volume_mode === "Software64BitDithered" && isDsd));
+    signalPath?.volumeControllable !== undefined
+      ? !signalPath.volumeControllable
+      : isExclusive && config?.volume_mode === "FixedFullScale";
   const volume = isExclusive
     ? (config?.exclusive_volume_linear ?? 1)
     : (config?.shared_volume_linear ?? 1);
@@ -1015,7 +1013,9 @@ export function NowPlayingView() {
             </TooltipTrigger>
             <TooltipContent>
               {volumeLocked
-                ? "Fixed 0 dB Bit-Perfect output — control volume on your DAC/amp"
+                ? config?.volume_mode === "Software64BitDithered"
+                  ? "DSD DoP / Native stream locked — software volume disabled to preserve 1-bit stream"
+                  : "Fixed 0 dB Bit-Perfect output — control volume on your DAC/amp"
                 : isExclusive && config?.volume_mode === "HardwareEndpoint"
                   ? `DAC Hardware Volume (bit-exactness depends on DAC circuit): ${Math.round(volume * 100)}%`
                   : isExclusive && config?.volume_mode === "Software64BitDithered"

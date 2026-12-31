@@ -126,6 +126,7 @@ export interface SignalPath {
   classification: SignalQuality;
   classificationDetail?: string | null;
   ramCached?: boolean;
+  volumeControllable?: boolean;
   outputMode: OutputMode;
   deviceName: string;
   nodes: SignalNode[];

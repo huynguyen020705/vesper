@@ -27,16 +27,27 @@ const PCM_CHUNK_FRAMES: usize = 1024;
 const DSD_DOP_CHUNK_FRAMES: usize = 512;
 const DSD_PCM_CHUNK_FRAMES: usize = 256;
 
+enum CompactWvPcm {
+    Int {
+        samples: Vec<i32>,
+        inv_scale: f64,
+    },
+    Float {
+        samples: Vec<f32>,
+    },
+}
+
 enum WavPackInner {
     Pcm {
-        samples_i32: Vec<i32>,
-        samples_f64: Vec<f64>,
+        pcm: CompactWvPcm,
         cursor_frame: usize,
         total_frames: usize,
     },
     Dsd {
         /// Chronological MSB-first DSD bytes per channel (`dsd_planar[ch][byte]`).
         dsd_planar: Vec<Vec<u8>>,
+        start_byte: usize,
+        end_byte: usize,
         pos_byte: usize,
         mode: DsdMode,
         dop_phase: bool,
@@ -66,42 +77,44 @@ impl WavPackDecoder {
         }
         let flags = u32::from_le_bytes(bytes[24..28].try_into().unwrap_or([0; 4]));
         if (flags & WV_FLAG_DSD) != 0 {
-            Self::open_dsd(&bytes, &req.path, dsd_mode, dsd_pcm)
+            Self::open_dsd(&bytes, req, dsd_mode, dsd_pcm)
         } else {
-            Self::open_pcm(&bytes, &req.path)
+            Self::open_pcm(&bytes, req)
         }
     }
 
-    fn open_pcm(bytes: &[u8], path: &Path) -> Result<Self, AudioError> {
+    fn open_pcm(bytes: &[u8], req: &TrackRequest) -> Result<Self, AudioError> {
+        let path: &Path = &req.path;
         let decoded = wavicle::decode_stream(bytes).map_err(|e| {
             AudioError::Decode(format!("WavPack PCM decode failed for '{}': {e:?}", path.display()))
         })?;
         let ch = decoded.channels.max(1) as usize;
-        let bit_depth = decoded.bits_per_sample as u16;
-        let total_frames = decoded.samples.len() / ch;
+        let bit_depth = decoded.bits_per_sample.max(8) as u16;
+        let raw_total_frames = decoded.samples.len() / ch;
 
-        let mut samples_f64 = Vec::with_capacity(decoded.samples.len());
-        let mut samples_i32 = Vec::with_capacity(decoded.samples.len());
+        // Apply optional `.cue` frame boundaries.
+        let start_frame = req.start_frame.unwrap_or(0).min(raw_total_frames as u64) as usize;
+        let end_frame = req
+            .end_frame
+            .map(|e| e.min(raw_total_frames as u64) as usize)
+            .unwrap_or(raw_total_frames)
+            .max(start_frame);
+        let total_frames = end_frame - start_frame;
+        let slice = &decoded.samples[start_frame * ch..end_frame * ch];
 
-        if decoded.is_float {
-            for &raw in &decoded.samples {
-                let f = f32::from_bits(raw as u32) as f64;
-                samples_f64.push(f);
-                let i = (f * 8_388_607.0)
-                    .round()
-                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                samples_i32.push(i);
-            }
+        let pcm = if decoded.is_float {
+            let samples: Vec<f32> = slice.iter().map(|&raw| f32::from_bits(raw as u32)).collect();
+            CompactWvPcm::Float { samples }
         } else {
-            let max_mag = (1u64 << bit_depth.saturating_sub(1).max(1)) as f64;
-            for &s in &decoded.samples {
-                samples_i32.push(s);
-                samples_f64.push((s as f64) / max_mag);
+            let inv_scale = 1.0 / (1_i64 << (bit_depth.clamp(8, 32) - 1)) as f64;
+            CompactWvPcm::Int {
+                samples: slice.to_vec(),
+                inv_scale,
             }
-        }
+        };
 
-        let bitrate_kbps = if total_frames > 0 && decoded.sample_rate > 0 {
-            let secs = total_frames as f64 / decoded.sample_rate as f64;
+        let bitrate_kbps = if raw_total_frames > 0 && decoded.sample_rate > 0 {
+            let secs = raw_total_frames as f64 / decoded.sample_rate as f64;
             Some(((bytes.len() as f64 * 8.0) / secs / 1000.0).round() as u32)
         } else {
             None
@@ -122,8 +135,7 @@ impl WavPackDecoder {
         Ok(Self {
             format,
             inner: WavPackInner::Pcm {
-                samples_i32,
-                samples_f64,
+                pcm,
                 cursor_frame: 0,
                 total_frames,
             },
@@ -132,14 +144,16 @@ impl WavPackDecoder {
 
     fn open_dsd(
         bytes: &[u8],
-        path: &Path,
+        req: &TrackRequest,
         dsd_mode: DsdMode,
         dsd_pcm: DsdPcmConfig,
     ) -> Result<Self, AudioError> {
+        let path: &Path = &req.path;
         let mut pos = 0usize;
-        let mut channels = 0usize;
         let mut byte_rate = 0u32;
+        let mut rate_shift: u8 = 0;
         let mut dsd_planar: Vec<Vec<u8>> = Vec::new();
+        let mut ch_offset = 0usize;
 
         while pos + 32 <= bytes.len() {
             if &bytes[pos..pos + 4] != WVPK_MAGIC {
@@ -156,9 +170,8 @@ impl WavPackDecoder {
             let block_ch = if is_mono { 1 } else { 2 };
             let is_final = (flags & WV_FLAG_FINAL_BLOCK) != 0;
 
-            if channels == 0 {
-                channels = block_ch;
-                dsd_planar = vec![Vec::new(); channels];
+            if ch_offset + block_ch > dsd_planar.len() {
+                dsd_planar.resize_with(ch_offset + block_ch, Vec::new);
             }
 
             let sr_idx = ((flags >> 23) & 0x0F) as usize;
@@ -203,25 +216,25 @@ impl WavPackDecoder {
                         byte_rate = sr;
                     }
                 } else if id == WV_META_ID_DSD_BLOCK && !payload.is_empty() && block_samples > 0 {
-                    let rate_shift = payload[0];
+                    rate_shift = payload[0].min(8);
                     let body = &payload[1..];
                     let dsd_data = decode_wavpack_dsd_block(body, block_samples, block_ch)?;
-                    let _ = rate_shift;
-                    for (c, plane) in dsd_planar.iter_mut().enumerate().take(block_ch) {
-                        if c < dsd_data.len() {
-                            plane.extend_from_slice(&dsd_data[c]);
-                        }
+                    for (c, plane_data) in dsd_data.into_iter().enumerate().take(block_ch) {
+                        dsd_planar[ch_offset + c].extend_from_slice(&plane_data);
                     }
                 }
                 sub_pos = data_start + total_bytes;
             }
 
-            if !is_final {
-                // Multi-channel non-final blocks handled gracefully by advancing to next block.
+            if is_final {
+                ch_offset = 0;
+            } else {
+                ch_offset += block_ch;
             }
             pos = block_end;
         }
 
+        let channels = dsd_planar.len();
         if channels == 0 || byte_rate == 0 || dsd_planar.iter().all(Vec::is_empty) {
             return Err(AudioError::Dsd(format!(
                 "unsupported or empty WavPack DSD stream in '{}'",
@@ -229,25 +242,39 @@ impl WavPackDecoder {
             )));
         }
 
-        // WavPack stores DSD sample rate in *bytes/sec*; actual 1-bit DSD rate is ×8.
-        let dsd_rate = if byte_rate < 1_000_000 {
-            byte_rate * 8
-        } else {
-            byte_rate
-        };
+        // WavPack stores DSD sample rate in bytes/sec scaled down by `rate_shift`;
+        // shift left to restore true byte rate, then ×8 for the 1-bit DSD rate.
+        let actual_byte_rate = byte_rate.saturating_mul(1u32 << rate_shift);
+        let dsd_rate = actual_byte_rate.saturating_mul(8);
         let bytes_per_ch = dsd_planar.iter().map(Vec::len).min().unwrap_or(0);
         let decimator = MultiStageDsdDecimator::new(dsd_rate, channels, dsd_pcm);
-        let bppf = decimator.bytes_per_pcm_frame().max(1) as u64;
+        let bppf = match dsd_mode {
+            DsdMode::DoP => 2usize,
+            DsdMode::NativeDsd => 1usize,
+            DsdMode::Pcm => decimator.bytes_per_pcm_frame().max(1),
+        };
+
+        let start_byte = req
+            .start_frame
+            .unwrap_or(0)
+            .saturating_mul(bppf as u64)
+            .min(bytes_per_ch as u64) as usize;
+        let end_byte = req
+            .end_frame
+            .map(|e| e.saturating_mul(bppf as u64).min(bytes_per_ch as u64) as usize)
+            .unwrap_or(bytes_per_ch)
+            .max(start_byte);
+        let window_bytes = (end_byte - start_byte) as u64;
 
         let (out_rate, bit_depth, is_dop, is_native_dsd, total_frames) = match dsd_mode {
-            DsdMode::DoP => (dsd_rate / 16, 24, true, false, Some((bytes_per_ch / 2) as u64)),
-            DsdMode::NativeDsd => (dsd_rate / 8, 8, false, true, Some(bytes_per_ch as u64)),
+            DsdMode::DoP => (dsd_rate / 16, 24, true, false, Some(window_bytes / 2)),
+            DsdMode::NativeDsd => (dsd_rate / 8, 8, false, true, Some(window_bytes)),
             DsdMode::Pcm => (
                 decimator.output_sample_rate(),
                 24,
                 false,
                 false,
-                Some(bytes_per_ch as u64 / bppf),
+                Some(window_bytes / bppf as u64),
             ),
         };
 
@@ -257,7 +284,7 @@ impl WavPackDecoder {
             channels: channels as u16,
             bit_depth,
             total_frames,
-            bitrate_kbps: Some((dsd_rate * channels as u32) / 1000),
+            bitrate_kbps: Some((dsd_rate.saturating_mul(channels as u32)) / 1000),
             is_dop,
             is_native_dsd,
             dsd_rate: Some(dsd_rate),
@@ -267,7 +294,9 @@ impl WavPackDecoder {
             format,
             inner: WavPackInner::Dsd {
                 dsd_planar,
-                pos_byte: 0,
+                start_byte,
+                end_byte,
+                pos_byte: start_byte,
                 mode: dsd_mode,
                 dop_phase: false,
                 decimator,
@@ -321,8 +350,7 @@ impl AudioSourceDecoder for WavPackDecoder {
 
         match &mut self.inner {
             WavPackInner::Pcm {
-                samples_i32,
-                samples_f64,
+                pcm,
                 cursor_frame,
                 total_frames,
             } => {
@@ -332,23 +360,41 @@ impl AudioSourceDecoder for WavPackDecoder {
                 let take = (*total_frames - *cursor_frame).min(PCM_CHUNK_FRAMES);
                 let start = *cursor_frame * ch;
                 let end = (*cursor_frame + take) * ch;
-                out_f64.extend_from_slice(&samples_f64[start..end]);
-                out_i32.extend_from_slice(&samples_i32[start..end]);
+                match pcm {
+                    CompactWvPcm::Int { samples, inv_scale } => {
+                        out_i32.extend_from_slice(&samples[start..end]);
+                        out_f64.reserve(end - start);
+                        let inv = *inv_scale;
+                        for &s in &samples[start..end] {
+                            out_f64.push(s as f64 * inv);
+                        }
+                    }
+                    CompactWvPcm::Float { samples } => {
+                        out_f64.reserve(end - start);
+                        out_i32.reserve(end - start);
+                        for &s in &samples[start..end] {
+                            let f = s as f64;
+                            out_f64.push(f);
+                            let i = (f * 2_147_483_648.0)
+                                .round()
+                                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                            out_i32.push(i);
+                        }
+                    }
+                }
                 *cursor_frame += take;
                 Ok(take)
             }
             WavPackInner::Dsd {
                 dsd_planar,
+                end_byte,
                 pos_byte,
                 mode,
                 dop_phase,
                 decimator,
+                ..
             } => {
-                let avail_bytes = dsd_planar
-                    .iter()
-                    .map(|p| p.len().saturating_sub(*pos_byte))
-                    .min()
-                    .unwrap_or(0);
+                let avail_bytes = (*end_byte).saturating_sub(*pos_byte);
                 match *mode {
                     DsdMode::NativeDsd => {
                         let take = avail_bytes.min(1024);
@@ -427,23 +473,25 @@ impl AudioSourceDecoder for WavPackDecoder {
                 Ok(target as u64)
             }
             WavPackInner::Dsd {
-                dsd_planar,
+                start_byte,
+                end_byte,
                 pos_byte,
                 mode,
                 dop_phase,
                 decimator,
+                ..
             } => {
-                let max_bytes = dsd_planar.iter().map(Vec::len).min().unwrap_or(0) as u64;
+                let window_bytes = (*end_byte).saturating_sub(*start_byte) as u64;
                 let bppf = match *mode {
                     DsdMode::DoP => 2u64,
                     DsdMode::NativeDsd => 1u64,
                     DsdMode::Pcm => decimator.bytes_per_pcm_frame().max(1) as u64,
                 };
-                let target_bytes = (frame * bppf).min(max_bytes);
-                *pos_byte = target_bytes as usize;
+                let rel_bytes = (frame.saturating_mul(bppf)).min(window_bytes);
+                *pos_byte = *start_byte + rel_bytes as usize;
                 *dop_phase = !frame.is_multiple_of(2);
                 decimator.reset();
-                Ok(target_bytes / bppf)
+                Ok(rel_bytes / bppf)
             }
         }
     }
@@ -454,5 +502,164 @@ impl AudioSourceDecoder for WavPackDecoder {
 
     fn is_native_dsd(&self) -> bool {
         self.format.is_native_dsd
+    }
+
+    fn is_memory_cached(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_wv_dsd_block(
+        byte_rate: u32,
+        rate_shift: u8,
+        block_samples: u32,
+        is_mono: bool,
+        is_initial: bool,
+        is_final: bool,
+        fill_byte: u8,
+    ) -> Vec<u8> {
+        let ch = if is_mono { 1 } else { 2 };
+        let mut dsd_meta = vec![rate_shift, 0u8]; // rate_shift, mode 0 uncompressed
+        dsd_meta.resize(2 + block_samples as usize * ch, fill_byte);
+        let word_count = dsd_meta.len() / 2;
+        let mut sub = vec![
+            WV_META_ID_DSD_BLOCK | WV_META_FLAG_LARGE,
+            (word_count & 0xFF) as u8,
+            ((word_count >> 8) & 0xFF) as u8,
+            ((word_count >> 16) & 0xFF) as u8,
+        ];
+        sub.extend_from_slice(&dsd_meta);
+        if is_initial {
+            sub.push(WV_META_ID_SAMPLE_RATE | WV_META_FLAG_ODD_SIZE);
+            sub.push(2);
+            sub.push((byte_rate & 0xFF) as u8);
+            sub.push(((byte_rate >> 8) & 0xFF) as u8);
+            sub.push(((byte_rate >> 16) & 0xFF) as u8);
+            sub.push(0);
+        }
+
+        let ck_size = (24 + sub.len()) as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(WVPK_MAGIC);
+        out.extend_from_slice(&ck_size.to_le_bytes());
+        out.extend_from_slice(&0x0410u16.to_le_bytes());
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&block_samples.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&block_samples.to_le_bytes());
+        let mut flags = WV_FLAG_DSD;
+        if is_mono {
+            flags |= WV_FLAG_MONO;
+        }
+        if is_initial {
+            flags |= 0x0000_0800;
+        }
+        if is_final {
+            flags |= WV_FLAG_FINAL_BLOCK;
+        }
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&sub);
+        out
+    }
+
+    #[test]
+    fn wavpack_dsd_applies_rate_shift_and_multichannel_blocks() {
+        let path = std::env::temp_dir().join(format!("vesper_wv_dsd_shift_{}.wv", std::process::id()));
+        // 4ch DSD128 built from 2 stereo blocks (non-final + final) with rate_shift = 1.
+        let mut data = build_wv_dsd_block(352_800, 1, 64, false, true, false, 0x11);
+        data.extend_from_slice(&build_wv_dsd_block(352_800, 1, 64, false, false, true, 0x22));
+        fs::write(&path, data).unwrap();
+
+        let mut dec = WavPackDecoder::open_with_config(
+            &TrackRequest::from_path(&path),
+            DsdMode::NativeDsd,
+            DsdPcmConfig::default(),
+        )
+        .expect("open multi-ch DSD128");
+        assert_eq!(dec.format().channels, 4);
+        assert_eq!(dec.format().dsd_rate, Some(5_644_800));
+        assert!(dec.is_memory_cached());
+
+        let mut f64_buf = Vec::new();
+        let mut i32_buf = Vec::new();
+        assert_eq!(dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap(), 64);
+        assert_eq!(i32_buf[0], 0x11);
+        assert_eq!(i32_buf[1], 0x11);
+        assert_eq!(i32_buf[2], 0x22);
+        assert_eq!(i32_buf[3], 0x22);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wavpack_pcm_respects_cue_bounds_and_float_scale() {
+        let path = std::env::temp_dir().join(format!("vesper_wv_cue_{}.wv", std::process::id()));
+        let frames = 2048usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            samples.push(i as i32);
+            samples.push(-(i as i32));
+        }
+        let encoded = wavicle::encode_int(
+            wavicle::EncodeParams {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+            },
+            &samples,
+        )
+        .unwrap();
+        fs::write(&path, encoded).unwrap();
+
+        let mut req = TrackRequest::from_path(&path);
+        req.start_frame = Some(500);
+        req.end_frame = Some(900);
+        let mut dec = WavPackDecoder::open_with_config(&req, DsdMode::DoP, DsdPcmConfig::default())
+            .expect("open sliced wv");
+        assert_eq!(dec.format().total_frames, Some(400));
+        assert!(dec.is_memory_cached());
+
+        let mut f64_buf = Vec::new();
+        let mut i32_buf = Vec::new();
+        assert_eq!(dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap(), 400);
+        assert_eq!(i32_buf[0], 500);
+        assert_eq!(i32_buf[1], -500);
+        assert_eq!(dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap(), 0);
+        assert_eq!(dec.seek(100).unwrap(), 100);
+        assert_eq!(dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap(), 300);
+        assert_eq!(i32_buf[0], 600);
+        let _ = fs::remove_file(&path);
+
+        // Verify CompactWvPcm::Float matches full-scale 32-bit without -48 dB mismatch.
+        let mut float_dec = WavPackDecoder {
+            format: AudioFormat {
+                codec: CodecKind::WavPack,
+                sample_rate: 48_000,
+                channels: 2,
+                bit_depth: 32,
+                total_frames: Some(2),
+                bitrate_kbps: None,
+                is_dop: false,
+                is_native_dsd: false,
+                dsd_rate: None,
+            },
+            inner: WavPackInner::Pcm {
+                pcm: CompactWvPcm::Float {
+                    samples: vec![0.5, -0.5, 1.15, -1.15],
+                },
+                cursor_frame: 0,
+                total_frames: 2,
+            },
+        };
+        assert_eq!(float_dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap(), 2);
+        assert!((f64_buf[0] - 0.5).abs() < 1e-6);
+        assert!((f64_buf[2] - 1.15).abs() < 1e-6);
+        assert_eq!(i32_buf[0], 1_073_741_824);
+        assert_eq!(i32_buf[1], -1_073_741_824);
     }
 }

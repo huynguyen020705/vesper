@@ -31,6 +31,9 @@ pub enum LibraryError {
 
     #[error("network error: {0}")]
     Network(String),
+
+    #[error("analysis cancelled")]
+    AnalysisCancelled,
 }
 
 /// Complete track metadata record returned to the frontend.

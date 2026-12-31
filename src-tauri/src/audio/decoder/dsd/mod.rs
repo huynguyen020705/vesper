@@ -4,7 +4,7 @@
 pub mod decimator;
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use crate::audio::decoder::dsd::decimator::MultiStageDsdDecimator;
 use crate::audio::decoder::AudioSourceDecoder;
@@ -21,21 +21,26 @@ enum DsdContainer {
 
 /// Pure-Rust decoder for `.dsf` and `.dff` DSD64/128/256/512 streams.
 pub struct DsdDecoder {
-    file: File,
+    file: BufReader<File>,
     container: DsdContainer,
     data_offset: u64,
     data_len: u64,
     dsd_rate: u32,
     channels: u16,
-    sample_count_per_ch: u64,
     mode: DsdMode,
     audio_format: AudioFormat,
+    /// Virtual track start boundary (`.cue`) in DSD bytes per channel.
+    start_byte_per_ch: u64,
+    /// Virtual track end boundary (`.cue`) in DSD bytes per channel.
+    end_byte_per_ch: u64,
     /// Current byte offset consumed per channel (in DSD bytes).
     pos_byte_per_ch: u64,
     /// Alternating DoP v1.1 marker state (`false` -> `0x05`, `true` -> `0xFA`).
     dop_phase: bool,
     /// Raw block scratch buffer read from disk.
     raw_buf: Vec<u8>,
+    /// Reusable planar MSB-first scratch buffers (avoids per-chunk heap allocation).
+    planar_scratch: Vec<Vec<u8>>,
     /// Multi-stage polyphase / half-band DSD-to-PCM decimator.
     decimator: MultiStageDsdDecimator,
 }
@@ -94,29 +99,33 @@ impl DsdDecoder {
         }
 
         let decimator = MultiStageDsdDecimator::new(dsd_rate, channels as usize, dsd_pcm);
-        let bppf = decimator.bytes_per_pcm_frame().max(1) as u64;
+        let bppf = match mode {
+            DsdMode::DoP => 2u64,
+            DsdMode::NativeDsd => 1u64,
+            DsdMode::Pcm => decimator.bytes_per_pcm_frame().max(1) as u64,
+        };
+        let max_bytes_per_ch = sample_count_per_ch / 8;
+        let start_byte_per_ch = req
+            .start_frame
+            .unwrap_or(0)
+            .saturating_mul(bppf)
+            .min(max_bytes_per_ch);
+        let end_byte_per_ch = req
+            .end_frame
+            .map(|e| e.saturating_mul(bppf).min(max_bytes_per_ch))
+            .unwrap_or(max_bytes_per_ch)
+            .max(start_byte_per_ch);
+        let window_bytes = end_byte_per_ch - start_byte_per_ch;
 
         let (out_rate, bit_depth, is_dop, is_native_dsd, total_frames) = match mode {
-            DsdMode::DoP => (
-                dsd_rate / 16,
-                24,
-                true,
-                false,
-                Some(sample_count_per_ch / 16),
-            ),
-            DsdMode::NativeDsd => (
-                dsd_rate / 8,
-                8,
-                false,
-                true,
-                Some(sample_count_per_ch / 8),
-            ),
+            DsdMode::DoP => (dsd_rate / 16, 24, true, false, Some(window_bytes / 2)),
+            DsdMode::NativeDsd => (dsd_rate / 8, 8, false, true, Some(window_bytes)),
             DsdMode::Pcm => (
                 decimator.output_sample_rate(),
                 24,
                 false,
                 false,
-                Some((sample_count_per_ch / 8) / bppf),
+                Some(window_bytes / bppf),
             ),
         };
 
@@ -133,36 +142,38 @@ impl DsdDecoder {
         };
 
         Ok(Self {
-            file,
+            file: BufReader::with_capacity(64 * 1024, file),
             container,
             data_offset,
             data_len,
             dsd_rate,
             channels,
-            sample_count_per_ch,
             mode,
             audio_format,
-            pos_byte_per_ch: 0,
+            start_byte_per_ch,
+            end_byte_per_ch,
+            pos_byte_per_ch: start_byte_per_ch,
             dop_phase: false,
             raw_buf: Vec::new(),
+            planar_scratch: vec![Vec::new(); channels as usize],
             decimator,
         })
     }
 
-    /// Reads `bytes_per_ch` DSD bytes per channel in MSB-first chronological bit order.
-    fn read_msb_bytes_per_channel(
-        &mut self,
-        bytes_per_ch: usize,
-        out_planar: &mut [Vec<u8>],
-    ) -> Result<usize, AudioError> {
+    /// Reads `bytes_per_ch` DSD bytes per channel in MSB-first chronological bit order
+    /// into `self.planar_scratch`.
+    fn read_msb_bytes_per_channel(&mut self, bytes_per_ch: usize) -> Result<usize, AudioError> {
         let ch = self.channels as usize;
-        let max_bytes_per_ch = (self.sample_count_per_ch / 8).saturating_sub(self.pos_byte_per_ch);
+        let max_bytes_per_ch = self.end_byte_per_ch.saturating_sub(self.pos_byte_per_ch);
         let to_read = bytes_per_ch.min(max_bytes_per_ch as usize);
         if to_read == 0 {
             return Ok(0);
         }
 
-        for p in out_planar.iter_mut() {
+        if self.planar_scratch.len() != ch {
+            self.planar_scratch.resize_with(ch, Vec::new);
+        }
+        for p in &mut self.planar_scratch {
             p.clear();
             p.reserve(to_read);
         }
@@ -177,7 +188,7 @@ impl DsdDecoder {
                     let take = (block_size - offset_in_block).min(to_read - produced);
                     let stride = block_size * ch;
 
-                    for (c, plane) in out_planar.iter_mut().enumerate().take(ch) {
+                    for (c, plane) in self.planar_scratch.iter_mut().enumerate().take(ch) {
                         let file_pos = self.data_offset
                             + block_idx * stride as u64
                             + (c * block_size) as u64
@@ -216,7 +227,7 @@ impl DsdDecoder {
                 let frames = read_bytes / ch;
                 for frame in self.raw_buf.chunks_exact(ch) {
                     for (c, &b) in frame.iter().enumerate() {
-                        out_planar[c].push(b);
+                        self.planar_scratch[c].push(b);
                     }
                 }
                 self.pos_byte_per_ch += frames as u64;
@@ -231,9 +242,7 @@ impl DsdDecoder {
         out_i32: &mut Vec<i32>,
     ) -> Result<usize, AudioError> {
         let ch = self.channels as usize;
-        let bytes_needed = 1024;
-        let mut planar = vec![Vec::with_capacity(bytes_needed); ch];
-        let frames = self.read_msb_bytes_per_channel(bytes_needed, &mut planar)?;
+        let frames = self.read_msb_bytes_per_channel(1024)?;
         if frames == 0 {
             return Ok(0);
         }
@@ -242,7 +251,7 @@ impl DsdDecoder {
         out_f64.reserve(frames * ch);
 
         for f in 0..frames {
-            for plane in planar.iter().take(ch) {
+            for plane in self.planar_scratch.iter().take(ch) {
                 let b = plane[f];
                 out_i32.push(b as i32);
                 let ones = b.count_ones() as f64;
@@ -258,9 +267,7 @@ impl DsdDecoder {
         out_i32: &mut Vec<i32>,
     ) -> Result<usize, AudioError> {
         let ch = self.channels as usize;
-        let bytes_needed = DOP_FRAMES_PER_CHUNK * 2;
-        let mut planar = vec![Vec::with_capacity(bytes_needed); ch];
-        let got_bytes = self.read_msb_bytes_per_channel(bytes_needed, &mut planar)?;
+        let got_bytes = self.read_msb_bytes_per_channel(DOP_FRAMES_PER_CHUNK * 2)?;
         let frames = got_bytes / 2;
         if frames == 0 {
             return Ok(0);
@@ -273,7 +280,7 @@ impl DsdDecoder {
             let marker: u32 = if self.dop_phase { 0xFA } else { 0x05 };
             self.dop_phase = !self.dop_phase;
 
-            for plane in planar.iter().take(ch) {
+            for plane in self.planar_scratch.iter().take(ch) {
                 let hi = plane[f * 2] as u32;
                 let lo = plane[f * 2 + 1] as u32;
                 let word24 = (marker << 16) | (hi << 8) | lo;
@@ -297,9 +304,7 @@ impl DsdDecoder {
     ) -> Result<usize, AudioError> {
         let ch = self.channels as usize;
         let bytes_per_frame = self.decimator.bytes_per_pcm_frame().max(1);
-        let bytes_needed = PCM_FRAMES_PER_CHUNK * bytes_per_frame;
-        let mut planar = vec![Vec::with_capacity(bytes_needed); ch];
-        let got_bytes = self.read_msb_bytes_per_channel(bytes_needed, &mut planar)?;
+        let got_bytes = self.read_msb_bytes_per_channel(PCM_FRAMES_PER_CHUNK * bytes_per_frame)?;
         let frames = got_bytes / bytes_per_frame;
         if frames == 0 {
             return Ok(0);
@@ -311,7 +316,7 @@ impl DsdDecoder {
         for f in 0..frames {
             let start = f * bytes_per_frame;
             let end = start + bytes_per_frame;
-            for (c, plane) in planar.iter().enumerate().take(ch) {
+            for (c, plane) in self.planar_scratch.iter().enumerate().take(ch) {
                 let clamped = self.decimator.process_frame_channel(c, &plane[start..end]);
                 out_f64.push(clamped);
                 let s24 = (clamped * 8_388_607.0)
@@ -355,12 +360,12 @@ impl AudioSourceDecoder for DsdDecoder {
             DsdMode::NativeDsd => 1u64,
             DsdMode::Pcm => self.decimator.bytes_per_pcm_frame().max(1) as u64,
         };
-        let max_bytes = self.sample_count_per_ch / 8;
-        let target_bytes = (frame * bytes_per_frame).min(max_bytes);
-        self.pos_byte_per_ch = target_bytes;
+        let window_bytes = self.end_byte_per_ch.saturating_sub(self.start_byte_per_ch);
+        let rel_bytes = (frame.saturating_mul(bytes_per_frame)).min(window_bytes);
+        self.pos_byte_per_ch = self.start_byte_per_ch + rel_bytes;
         self.dop_phase = !frame.is_multiple_of(2);
         self.decimator.reset();
-        Ok(target_bytes / bytes_per_frame)
+        Ok(rel_bytes / bytes_per_frame)
     }
 
     fn is_dop(&self) -> bool {
@@ -498,4 +503,75 @@ fn parse_dff(file: &mut File) -> Result<DsdHeader, AudioError> {
         sample_count_per_ch,
         codec: CodecKind::Dff,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_dsf(path: &std::path::Path, bytes_per_ch: usize) {
+        let block_size = 64usize;
+        let ch = 2usize;
+        let total_data = bytes_per_ch * ch;
+        let file_size = 28 + 52 + 12 + total_data;
+
+        let mut buf = Vec::with_capacity(file_size);
+        // DSD chunk
+        buf.extend_from_slice(b"DSD ");
+        buf.extend_from_slice(&28u64.to_le_bytes());
+        buf.extend_from_slice(&(file_size as u64).to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // metadata pointer
+        // fmt chunk (52 bytes)
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&52u64.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // format version
+        buf.extend_from_slice(&0u32.to_le_bytes()); // format id (DSD raw)
+        buf.extend_from_slice(&2u32.to_le_bytes()); // channel type (stereo)
+        buf.extend_from_slice(&(ch as u32).to_le_bytes());
+        buf.extend_from_slice(&2_822_400u32.to_le_bytes()); // DSD64
+        buf.extend_from_slice(&1u32.to_le_bytes()); // bits per sample
+        buf.extend_from_slice(&((bytes_per_ch * 8) as u64).to_le_bytes()); // sample count
+        buf.extend_from_slice(&(block_size as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        // data chunk
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&((12 + total_data) as u64).to_le_bytes());
+        let blocks = bytes_per_ch / block_size;
+        for b in 0..blocks {
+            for c in 0..ch {
+                for i in 0..block_size {
+                    let val = ((b * block_size + i) as u8).wrapping_add((c as u8) * 100);
+                    // DSF stores LSB-first, decoder reverses bits.
+                    buf.push(val.reverse_bits());
+                }
+            }
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn dsf_decoder_respects_cue_bounds_and_relative_seek() {
+        let path = std::env::temp_dir().join(format!("vesper_dsf_cue_{}.dsf", std::process::id()));
+        write_test_dsf(&path, 256);
+
+        let mut req = TrackRequest::from_path(&path);
+        req.start_frame = Some(32);
+        req.end_frame = Some(96);
+        let mut dec = DsdDecoder::open(&req, DsdMode::NativeDsd).expect("open sliced dsf");
+        assert_eq!(dec.format().total_frames, Some(64));
+
+        let mut f64_buf = Vec::new();
+        let mut i32_buf = Vec::new();
+        assert_eq!(dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap(), 64);
+        assert_eq!(i32_buf[0], 32);
+        assert_eq!(i32_buf[1], 132);
+        assert_eq!(dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap(), 0);
+
+        assert_eq!(dec.seek(16).unwrap(), 16);
+        assert_eq!(dec.decode_next(&mut f64_buf, &mut i32_buf).unwrap(), 48);
+        assert_eq!(i32_buf[0], 48);
+        assert_eq!(i32_buf[1], 148);
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
