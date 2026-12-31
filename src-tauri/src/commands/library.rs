@@ -725,3 +725,253 @@ pub fn stage_cover_preview(
     crate::library::scanner::cache_cover_file(Path::new(&source_path), &state.covers_dir)
         .ok_or_else(|| "Selected file is not a supported cover image (PNG, JPEG, or WebP)".to_owned())
 }
+
+const MAX_BOOKLET_PAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn is_booklet_image_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("jpg")
+                    || ext.eq_ignore_ascii_case("jpeg")
+                    || ext.eq_ignore_ascii_case("png")
+                    || ext.eq_ignore_ascii_case("webp")
+            })
+}
+
+fn path_is_within_dir(child: &Path, parent: &Path) -> bool {
+    let child_parts: Vec<String> = child
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let parent_parts: Vec<String> = parent
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    child_parts.len() >= parent_parts.len() && child_parts[..parent_parts.len()] == parent_parts[..]
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn validate_booklet_path(
+    db: &crate::library::db::LibraryDb,
+    raw: &str,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Booklet path is empty".to_owned());
+    }
+    let candidate = Path::new(trimmed);
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Invalid booklet path (parent traversal rejected)".to_owned());
+    }
+    let canon = std::fs::canonicalize(candidate)
+        .map_err(|e| format!("Booklet path unavailable: {e}"))?;
+
+    // Allow exact match against indexed SQLite `tracks.booklet_path`.
+    let canon_key = canon.to_string_lossy().to_lowercase();
+    if let Ok(booklets) = db.get_distinct_booklet_paths()
+        && booklets.iter().any(|b| {
+            std::fs::canonicalize(Path::new(b))
+                .ok()
+                .is_some_and(|bc| bc.to_string_lossy().to_lowercase() == canon_key)
+        })
+    {
+        return Ok(canon);
+    }
+
+    // Or allow paths contained within a registered watched folder.
+    if let Ok(folders) = db.get_watched_folders()
+        && folders.iter().any(|f| {
+            std::fs::canonicalize(Path::new(f))
+                .ok()
+                .is_some_and(|fc| path_is_within_dir(&canon, &fc))
+        })
+    {
+        return Ok(canon);
+    }
+
+    Err("Access denied: booklet path is outside the Vesper library".to_owned())
+}
+
+fn list_booklet_images(dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read booklet directory: {e}"))?;
+    let mut files: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| is_booklet_image_file(p))
+        .collect();
+    files.sort_by(|a, b| {
+        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        crate::library::scanner::natural_cmp(an, bn)
+    });
+    Ok(files)
+}
+
+#[tauri::command]
+pub fn get_booklet_info(
+    state: State<'_, AppState>,
+    booklet_path: String,
+) -> Result<crate::library::BookletInfo, String> {
+    let canon = validate_booklet_path(&state.db, &booklet_path)?;
+    if canon.is_file() {
+        let is_pdf = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !is_pdf {
+            return Err("Unsupported booklet file format (expected PDF or image folder)".to_owned());
+        }
+        return Ok(crate::library::BookletInfo {
+            kind: "pdf".to_owned(),
+            path: booklet_path,
+            page_count: 0,
+            page_names: Vec::new(),
+        });
+    }
+    if canon.is_dir() {
+        let images = list_booklet_images(&canon)?;
+        if images.is_empty() {
+            return Err("Booklet folder contains no supported images (JPG/PNG/WebP)".to_owned());
+        }
+        let page_names = images
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>();
+        return Ok(crate::library::BookletInfo {
+            kind: "images".to_owned(),
+            path: booklet_path,
+            page_count: page_names.len(),
+            page_names,
+        });
+    }
+    Err("Booklet path is neither a file nor a directory".to_owned())
+}
+
+#[tauri::command]
+pub async fn read_booklet_page(
+    state: State<'_, AppState>,
+    booklet_path: String,
+    page_index: usize,
+) -> Result<tauri::ipc::Response, String> {
+    let db = Arc::clone(&state.db);
+    let bytes = tokio::task::spawn_blocking(move || {
+        let canon = validate_booklet_path(&db, &booklet_path)?;
+        if !canon.is_dir() {
+            return Err("Booklet path is not an image folder".to_owned());
+        }
+        let images = list_booklet_images(&canon)?;
+        let target = images
+            .get(page_index)
+            .ok_or_else(|| format!("Booklet page index {page_index} out of range"))?;
+        let meta = std::fs::metadata(target)
+            .map_err(|e| format!("Failed to stat booklet page: {e}"))?;
+        if meta.len() > MAX_BOOKLET_PAGE_BYTES {
+            return Err("Booklet page exceeds 64 MB safety limit".to_owned());
+        }
+        std::fs::read(target).map_err(|e| format!("Failed to read booklet page: {e}"))
+    })
+    .await
+    .map_err(|e| format!("booklet read task failed: {e}"))??;
+
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn open_booklet_external(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    booklet_path: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let canon = validate_booklet_path(&state.db, &booklet_path)?;
+    let clean = strip_verbatim_prefix(&canon);
+    app.opener()
+        .open_path(clean, None::<&str>)
+        .map_err(|e| format!("Failed to open booklet externally: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn booklet_natural_sort_orders_numeric_filenames() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_booklet_sort_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for name in ["10.jpg", "2.jpg", "1.jpg", "147.jpg", "001.jpg", "note.txt"] {
+            std::fs::write(dir.join(name), b"x").expect("write");
+        }
+        let sorted: Vec<String> = list_booklet_images(&dir)
+            .expect("list")
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(sorted, vec!["1.jpg", "001.jpg", "2.jpg", "10.jpg", "147.jpg"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_booklet_path_rejects_outside_library_and_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_booklet_sec_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lib_dir = dir.join("library");
+        let booklet_dir = lib_dir.join("Album").join("Booklet");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&booklet_dir).expect("mkdir booklet");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        std::fs::write(booklet_dir.join("001.jpg"), b"ok").expect("write ok");
+        std::fs::write(outside_dir.join("secret.jpg"), b"no").expect("write secret");
+
+        let db = crate::library::db::LibraryDb::open(Path::new(":memory:")).expect("open db");
+        db.add_watched_folder(&lib_dir.to_string_lossy())
+            .expect("add folder");
+
+        // Valid path inside watched folder succeeds.
+        assert!(validate_booklet_path(&db, &booklet_dir.to_string_lossy()).is_ok());
+
+        // Path traversal is rejected.
+        let traversal = format!(
+            "{}\\..\\..\\outside\\secret.jpg",
+            booklet_dir.to_string_lossy()
+        );
+        assert!(validate_booklet_path(&db, &traversal).is_err());
+
+        // Outside path is rejected.
+        assert!(
+            validate_booklet_path(&db, &outside_dir.join("secret.jpg").to_string_lossy()).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

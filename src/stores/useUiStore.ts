@@ -84,6 +84,7 @@ interface UiState {
   tagEditorTrack: TrackRecord | null;
   albumTagEditor: AlbumTagEditorTarget | null;
   nowPlayingOpen: boolean;
+  bookletModalOpen: boolean;
   mainVisible: boolean;
   cmdkOpen: boolean;
   aboutOpen: boolean;
@@ -107,6 +108,7 @@ interface UiState {
   setSignalTab: (tab: "path" | "spectrogram") => void;
   setNowPlayingOpen: (open: boolean) => void;
   toggleNowPlaying: () => void;
+  setBookletModalOpen: (open: boolean) => void;
   setMainVisible: (visible: boolean) => void;
   setCmdkOpen: (open: boolean) => void;
   toggleCmdk: () => void;
@@ -130,6 +132,7 @@ export const useUiStore = create<UiState>((set) => ({
   tagEditorTrack: null,
   albumTagEditor: null,
   nowPlayingOpen: false,
+  bookletModalOpen: false,
   mainVisible: true,
   cmdkOpen: false,
   aboutOpen: false,
@@ -179,6 +182,7 @@ export const useUiStore = create<UiState>((set) => ({
   setSignalTab: (signalTab) => set({ signalTab }),
   setNowPlayingOpen: (nowPlayingOpen) => set({ nowPlayingOpen }),
   toggleNowPlaying: () => set((s) => ({ nowPlayingOpen: !s.nowPlayingOpen })),
+  setBookletModalOpen: (bookletModalOpen) => set({ bookletModalOpen }),
   setMainVisible: (mainVisible) => set({ mainVisible }),
   setCmdkOpen: (cmdkOpen) => set({ cmdkOpen }),
   toggleCmdk: () => set((s) => ({ cmdkOpen: !s.cmdkOpen })),

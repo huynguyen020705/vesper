@@ -389,6 +389,15 @@ export interface M3uImportResult {
   missing: number;
 }
 
+export type BookletKind = "pdf" | "images";
+
+export interface BookletInfo {
+  kind: BookletKind;
+  path: string;
+  pageCount: number;
+  pageNames: string[];
+}
+
 export interface FetchedLyricsResult {
   synced: boolean;
   lrcContent: string;

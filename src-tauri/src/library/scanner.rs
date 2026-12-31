@@ -77,6 +77,17 @@ pub fn scan_folders_with_options(
         cover_cache.insert(dir.to_path_buf(), found.clone());
         found
     };
+    let mut booklet_cache = HashMap::<PathBuf, Option<String>>::new();
+    let mut get_album_booklet = |dir: &Path| -> Option<String> {
+        if let Some(cached) = booklet_cache.get(dir) {
+            return cached.clone();
+        }
+        let found = find_album_booklet(dir);
+        booklet_cache.insert(dir.to_path_buf(), found.clone());
+        found
+    };
+    let existing_booklets = db.get_booklet_map().unwrap_or_default();
+    let mut booklet_updates = Vec::<(String, Option<String>)>::new();
 
     let mut cue_files = Vec::<PathBuf>::new();
     let mut iso_files = Vec::<PathBuf>::new();
@@ -161,6 +172,10 @@ pub fn scan_folders_with_options(
                 && effective_mtime > 0
                 && existing_cue_mtime.get(&audio_key) == Some(&effective_mtime)
             {
+                let detected = audio_file.parent().and_then(&mut get_album_booklet);
+                if existing_booklets.get(&audio_key).cloned().flatten() != detected {
+                    booklet_updates.push((audio_key, detected));
+                }
                 continue;
             }
 
@@ -169,12 +184,19 @@ pub fn scan_folders_with_options(
             let folder_cover = folder_cover_opt
                 .get_or_insert_with(|| cue_path.parent().and_then(&mut get_folder_cover))
                 .clone();
+            let detected_booklet = audio_file.parent().and_then(&mut get_album_booklet);
 
             let base = if let Some(cached) = cue_base_cache.get(&audio_file) {
-                cached.clone()
+                let mut cloned = cached.clone();
+                cloned.booklet_path = detected_booklet;
+                cloned
             } else {
-                let inspected =
-                    inspect_audio_file(&audio_file, covers_dir, folder_cover.as_deref());
+                let inspected = inspect_audio_file_with_booklet(
+                    &audio_file,
+                    covers_dir,
+                    folder_cover.as_deref(),
+                    detected_booklet,
+                );
                 cue_base_cache.insert(audio_file.clone(), inspected.clone());
                 inspected
             };
@@ -230,9 +252,12 @@ pub fn scan_folders_with_options(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         if !force_rescan {
-            let iso_key = iso_path.to_string_lossy();
-            if modified_secs > 0 && existing_iso_mtime.get(iso_key.as_ref()) == Some(&modified_secs)
-            {
+            let iso_key = iso_path.to_string_lossy().into_owned();
+            if modified_secs > 0 && existing_iso_mtime.get(&iso_key) == Some(&modified_secs) {
+                let detected = iso_path.parent().and_then(&mut get_album_booklet);
+                if existing_booklets.get(&iso_key).cloned().flatten() != detected {
+                    booklet_updates.push((iso_key, detected));
+                }
                 continue;
             }
         }
@@ -240,6 +265,7 @@ pub fn scan_folders_with_options(
             continue;
         };
         let folder_cover = iso_path.parent().and_then(&mut get_folder_cover);
+        let iso_booklet = iso_path.parent().and_then(&mut get_album_booklet);
         for st in iso_tracks {
             batch.push(NewTrack {
                 path: iso_path.to_string_lossy().into_owned(),
@@ -270,7 +296,7 @@ pub fn scan_folders_with_options(
                 replay_gain_peak: None,
                 canonical_album_key: Some(canonical_album_key(&st.album_artist, &st.album)),
                 edition_label: Some(compute_edition_label("SACD", 1, st.dsd_rate, &st.album)),
-                booklet_path: iso_path.parent().and_then(find_album_booklet),
+                booklet_path: iso_booklet.clone(),
                 modified_secs,
             });
         }
@@ -288,9 +314,10 @@ pub fn scan_folders_with_options(
         if cue_referenced.contains(path) {
             continue;
         }
-        // Incremental scan: skip standalone files whose on-disk mtime matches SQLite.
+        // Incremental scan: skip standalone files whose on-disk mtime matches SQLite,
+        // while still syncing newly added or removed album booklets via the directory cache.
         if !force_rescan {
-            let path_key = path.to_string_lossy();
+            let path_key = path.to_string_lossy().into_owned();
             let modified_secs = fs::metadata(path)
                 .and_then(|m| m.modified())
                 .ok()
@@ -298,8 +325,12 @@ pub fn scan_folders_with_options(
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             if modified_secs > 0
-                && existing_mtime.get(path_key.as_ref()) == Some(&modified_secs)
+                && existing_mtime.get(&path_key) == Some(&modified_secs)
             {
+                let detected = path.parent().and_then(&mut get_album_booklet);
+                if existing_booklets.get(&path_key).cloned().flatten() != detected {
+                    booklet_updates.push((path_key, detected));
+                }
                 continue;
             }
         }
@@ -313,7 +344,9 @@ pub fn scan_folders_with_options(
             continue;
         }
         let folder_cover = path.parent().and_then(&mut get_folder_cover);
-        let track = inspect_audio_file(path, covers_dir, folder_cover.as_deref());
+        let booklet = path.parent().and_then(&mut get_album_booklet);
+        let track =
+            inspect_audio_file_with_booklet(path, covers_dir, folder_cover.as_deref(), booklet);
         batch.push(track);
 
         if batch.len() >= 250 {
@@ -326,6 +359,10 @@ pub fn scan_folders_with_options(
         db.upsert_tracks(&batch)?;
     }
 
+    if !booklet_updates.is_empty() {
+        let _ = db.batch_update_booklet_paths(&booklet_updates);
+    }
+
     let _ = db.prune_missing_files();
     let _ = db.prune_orphan_covers(covers_dir);
     Ok(db.track_count()? as usize)
@@ -335,6 +372,16 @@ pub fn inspect_audio_file(
     path: &Path,
     covers_dir: &Path,
     folder_cover: Option<&str>,
+) -> NewTrack {
+    let booklet = path.parent().and_then(find_album_booklet);
+    inspect_audio_file_with_booklet(path, covers_dir, folder_cover, booklet)
+}
+
+fn inspect_audio_file_with_booklet(
+    path: &Path,
+    covers_dir: &Path,
+    folder_cover: Option<&str>,
+    booklet_path: Option<String>,
 ) -> NewTrack {
     let ext = path
         .extension()
@@ -389,7 +436,7 @@ pub fn inspect_audio_file(
         replay_gain_peak: None,
         canonical_album_key: None,
         edition_label: None,
-        booklet_path: path.parent().and_then(find_album_booklet),
+        booklet_path,
         modified_secs,
     };
 
@@ -683,14 +730,115 @@ pub fn compute_edition_label(codec: &str, bit_depth: u16, sample_rate: u32, albu
     }
 }
 
-/// Locates a PDF digital booklet inside an album folder (or `Booklet/` / `Scans/` subfolders).
-pub(crate) fn find_album_booklet(dir: &Path) -> Option<String> {
-    let dirs_to_check = [dir.to_path_buf(), dir.join("Booklet"), dir.join("Scans")];
-    for d in dirs_to_check {
-        let Ok(entries) = fs::read_dir(&d) else {
+/// Case-insensitive natural string comparison so numbered pages sort as `1, 2, 10` instead of `1, 10, 2`.
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    while ia < ab.len() && ib < bb.len() {
+        if ab[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
+            let sa = ia;
+            while ia < ab.len() && ab[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let sb = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let da = &ab[sa..ia];
+            let db = &bb[sb..ib];
+            let ta = {
+                let mut k = 0;
+                while k < da.len() && da[k] == b'0' {
+                    k += 1;
+                }
+                &da[k..]
+            };
+            let tb = {
+                let mut k = 0;
+                while k < db.len() && db[k] == b'0' {
+                    k += 1;
+                }
+                &db[k..]
+            };
+            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            // Tie-break identical numeric values by zero-padding length (e.g. `1` vs `01`).
+            let len_ord = da.len().cmp(&db.len());
+            if len_ord != std::cmp::Ordering::Equal {
+                return len_ord;
+            }
+        } else {
+            let ca = ab[ia].to_ascii_lowercase();
+            let cb = bb[ib].to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            ia += 1;
+            ib += 1;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
+fn is_booklet_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("webp")
+        })
+}
+
+fn find_booklet_in_single_dir(dir: &Path) -> Option<String> {
+    const SUBDIR_PRIORITY: &[&str] = &["booklet", "digital booklet", "scans", "artwork"];
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut direct_pdfs = Vec::<PathBuf>::new();
+    let mut candidate_subdirs = Vec::<(usize, PathBuf)>::new();
+
+    for entry in entries.filter_map(Result::ok) {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            direct_pdfs.push(p);
+        } else if p.is_dir()
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            let lower = name.trim().to_ascii_lowercase();
+            if let Some(prio) = SUBDIR_PRIORITY.iter().position(|&k| k == lower) {
+                candidate_subdirs.push((prio, p));
+            }
+        }
+    }
+
+    if !direct_pdfs.is_empty() {
+        direct_pdfs.sort_by(|a, b| {
+            let an = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            natural_cmp(an, bn)
+        });
+        return Some(direct_pdfs[0].to_string_lossy().into_owned());
+    }
+
+    candidate_subdirs.sort_by_key(|(prio, _)| *prio);
+
+    // Pass 1: prefer a PDF inside booklet/scans/artwork/digital booklet subfolders.
+    for (_, sub) in &candidate_subdirs {
+        let Ok(sub_entries) = fs::read_dir(sub) else {
             continue;
         };
-        let mut pdfs: Vec<PathBuf> = entries
+        let mut pdfs: Vec<PathBuf> = sub_entries
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| {
@@ -700,10 +848,48 @@ pub(crate) fn find_album_booklet(dir: &Path) -> Option<String> {
                         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
             })
             .collect();
-        pdfs.sort();
-        if let Some(first) = pdfs.first() {
-            return Some(first.to_string_lossy().into_owned());
+        if !pdfs.is_empty() {
+            pdfs.sort_by(|a, b| {
+                let an = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                natural_cmp(an, bn)
+            });
+            return Some(pdfs[0].to_string_lossy().into_owned());
         }
+    }
+
+    // Pass 2: accept an image-scan folder containing at least one jpg/jpeg/png/webp file.
+    for (_, sub) in &candidate_subdirs {
+        let Ok(sub_entries) = fs::read_dir(sub) else {
+            continue;
+        };
+        if sub_entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .any(|p| p.is_file() && is_booklet_image_ext(&p))
+        {
+            return Some(sub.to_string_lossy().into_owned());
+        }
+    }
+
+    None
+}
+
+/// Locates a digital booklet (`.pdf` file or `Booklet/` / `Digital Booklet/` / `Scans/` /
+/// `Artwork/` image-scan folder) inside an album directory, falling back to the parent folder
+/// when `dir` is a multi-disc subfolder (`CD 1/`, `Disc 02/`, `Disk 1/`).
+pub(crate) fn find_album_booklet(dir: &Path) -> Option<String> {
+    if let Some(found) = find_booklet_in_single_dir(dir) {
+        return Some(found);
+    }
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_disc_folder_name)
+        .is_some()
+        && let Some(parent) = dir.parent()
+    {
+        return find_booklet_in_single_dir(parent);
     }
     None
 }
@@ -1018,6 +1204,117 @@ FILE "disc.wav" WAVE
             "modified CUE sheet must be re-indexed, got: {:?}",
             after_edit.iter().map(|t| &t.title).collect::<Vec<_>>()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_album_booklet_detects_pdf_image_folder_and_multidisc_parent() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_booklet_detect_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let alb_img = dir.join("AlbumImg");
+        let scans = alb_img.join("Booklet");
+        fs::create_dir_all(&scans).expect("mkdir scans");
+        fs::write(scans.join("001.jpg"), b"img").expect("write jpg");
+        assert_eq!(
+            find_album_booklet(&alb_img),
+            Some(scans.to_string_lossy().into_owned())
+        );
+
+        // Multi-disc subfolder inherits parent booklet folder.
+        let cd1 = alb_img.join("CD 1");
+        fs::create_dir_all(&cd1).expect("mkdir cd1");
+        assert_eq!(
+            find_album_booklet(&cd1),
+            Some(scans.to_string_lossy().into_owned())
+        );
+
+        // PDF takes priority over image-scan folders.
+        let alb_pdf = dir.join("AlbumPdf");
+        let art = alb_pdf.join("artwork");
+        fs::create_dir_all(&art).expect("mkdir art");
+        fs::write(art.join("page1.png"), b"png").expect("write png");
+        assert_eq!(
+            find_album_booklet(&alb_pdf),
+            Some(art.to_string_lossy().into_owned())
+        );
+        let pdf_path = alb_pdf.join("Digital Booklet.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4").expect("write pdf");
+        assert_eq!(
+            find_album_booklet(&alb_pdf),
+            Some(pdf_path.to_string_lossy().into_owned())
+        );
+
+        // Case-insensitive "Digital Booklet" folder with images.
+        let alb_db = dir.join("AlbumDigitalBooklet");
+        let db_dir = alb_db.join("digital booklet");
+        fs::create_dir_all(&db_dir).expect("mkdir db");
+        fs::write(db_dir.join("01.webp"), b"webp").expect("write webp");
+        assert_eq!(
+            find_album_booklet(&alb_db),
+            Some(db_dir.to_string_lossy().into_owned())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_scan_syncs_added_and_removed_booklet_without_mtime_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper_booklet_inc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let music = dir.join("Album");
+        let covers = dir.join("covers");
+        fs::create_dir_all(&music).expect("mkdir");
+        let wav = music.join("track.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(&wav, spec).expect("create wav");
+            for i in 0..4410 {
+                w.write_sample(((i as f32 * 0.05).sin() * 10_000.0) as i16)
+                    .expect("sample");
+            }
+            w.finalize().expect("finalize");
+        }
+
+        let db = LibraryDb::open(Path::new(":memory:")).expect("open db");
+        let folder = dir.to_string_lossy().into_owned();
+        db.add_watched_folder(&folder).expect("add");
+
+        scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {}).expect("scan 1");
+        assert_eq!(db.get_all_tracks().unwrap()[0].booklet_path, None);
+
+        // Add Booklet/001.jpg without touching `track.wav` mtime.
+        let booklet_dir = music.join("Booklet");
+        fs::create_dir_all(&booklet_dir).expect("mkdir booklet");
+        fs::write(booklet_dir.join("001.jpg"), b"scan").expect("write scan");
+
+        scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {}).expect("scan 2");
+        assert_eq!(
+            db.get_all_tracks().unwrap()[0].booklet_path,
+            Some(booklet_dir.to_string_lossy().into_owned())
+        );
+
+        // Remove Booklet/ and verify incremental scan clears `booklet_path` back to None.
+        fs::remove_dir_all(&booklet_dir).expect("rm booklet");
+        scan_folders(std::slice::from_ref(&folder), &db, &covers, |_| {}).expect("scan 3");
+        assert_eq!(db.get_all_tracks().unwrap()[0].booklet_path, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -271,6 +271,17 @@ pub struct M3uImportResult {
     pub missing: usize,
 }
 
+/// Metadata returned for an album digital booklet (`.pdf` file or folder of scanned images).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookletInfo {
+    /// `"pdf"` or `"images"`.
+    pub kind: String,
+    pub path: String,
+    pub page_count: usize,
+    pub page_names: Vec<String>,
+}
+
 /// Result of a manual on-demand lyrics fetch from LRCLIB.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

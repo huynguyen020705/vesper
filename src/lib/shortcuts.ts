@@ -26,7 +26,7 @@ export function registerVesperShortcuts(): () => void {
       return;
     }
 
-    if (isInput) return;
+    if (isInput || useUiStore.getState().bookletModalOpen) return;
 
     const player = usePlayerStore.getState();
     const progress = useProgressStore.getState();
@@ -124,7 +124,13 @@ export function registerVesperShortcuts(): () => void {
   const onMouseUp = (e: MouseEvent) => {
     if (e.button !== 3) return;
     const ui = useUiStore.getState();
-    if (ui.cmdkOpen || ui.activeDrawer !== null || ui.nowPlayingOpen) return;
+    if (
+      ui.cmdkOpen ||
+      ui.activeDrawer !== null ||
+      ui.nowPlayingOpen ||
+      ui.bookletModalOpen
+    )
+      return;
     if (
       ui.selectedAlbum !== null ||
       ui.selectedArtist !== null ||

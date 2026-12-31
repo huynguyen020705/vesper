@@ -229,9 +229,9 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 
 | File | Type | Notes |
 | --- | --- | --- |
-| `Vesper_0.4.19_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
-| `Vesper_0.4.19_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
-| `Vesper_0.4.19_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
+| `Vesper_0.4.20_x64-setup.exe` | **NSIS Installer** | Recommended for most users |
+| `Vesper_0.4.20_x64_en-US.msi` | **MSI Installer** | Standard Windows Installer package |
+| `Vesper_0.4.20_x64_portable.zip` | **Portable Archive** | Unzip and run `vesper.exe` without installing |
 | `SHA256SUMS.txt` | **Checksums** | SHA-256 verification hashes for all release binaries |
 
 > **System Requirements:** Windows 10/11 (64-bit) with WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10). An external USB DAC / ASIO driver is optional for high-rate PCM (up to 768 kHz) or Native DSD64–DSD512 playback. Existing SQLite libraries migrate automatically to v4 with a `.bak-v<N>` backup saved alongside the database.
@@ -261,6 +261,11 @@ Download the latest Windows x64 release from [**GitHub Releases**](https://githu
 ---
 
 ## Release Highlights
+
+### v0.4.20 — Album Digital Booklet Viewer (PDF & Image Scans)
+- **Smart Detection & Incremental Sync:** Extended `find_album_booklet()` to detect both `.pdf` booklets (prioritized) and image-scan folders (`Booklet/`, `Digital Booklet/`, `Scans/`, `Artwork/`, case-insensitive) containing `.jpg`/`.jpeg`/`.png`/`.webp` scans, inheriting parent album booklets for multi-disc subfolders (`CD 1/`, `Disc 02/`). Added per-directory caching and lightweight incremental SQLite syncing (`get_booklet_map`, `batch_update_booklet_paths`) so adding or removing booklets updates immediately without Force Rescan.
+- **Secure Binary IPC (Least-Privilege):** Added `get_booklet_info`, `read_booklet_page` (async binary `tauri::ipc::Response`, `64 MB`/page guard), and `open_booklet_external` (Rust-side `OpenerExt::open_path` with `\\?\` stripping) strictly validated against indexed SQLite `booklet_path` entries and `watched_folders` — zero changes to `assetProtocol.scope` and zero `$APPCACHE` image copying.
+- **In-App `BookletViewerModal`:** Linear-dark full-screen viewer for multi-page album scans featuring natural page sorting (`1.jpg, 2.jpg, 10.jpg`), **Single / Spread** modes (page 1 solo cover), **LTR / RTL** reading order (Japanese book style), **Zoom** (`Fit` / `50%–300%`), bottom scrubber `Slider`, isolated keyboard shortcuts (`←`/`→`, `Space`, `Home`/`End`, `+`/`-`/`0`, `Esc`), and a strict **10-page LRU Blob URL cache** with automatic `URL.revokeObjectURL()` cleanup and background prefetching.
 
 ### v0.4.19 — CRFF Sigma-Delta, Bypass & Memory Play Hardening, Async Preload & Sync Fixes
 - **Audio & DSP Accuracy (P0):** Guarded `should_bypass_dsp()` to route floating-point wires and bit-depth truncations (e.g. 24→16, 32→24) through `TpdfDither` while keeping user effects disabled under `hard_bypass`, and added defensive right-shifts in `pack_bit_exact()`; replaced the PCM→DSD modulator loop with a true **Silva-Steensgaard unity-STF CRFF** (Order 5/7, Legendre in-band zeros + Butterworth OBG bisection) achieving **114.7–132.5 dB** (DSD64) and **148.1–167.5 dB** (DSD128) in-band SNR at `-6 dBFS`; fixed Memory Play scaling for sub-16-bit PCM (8-bit WAV) and added `CompactSamples::PcmF32` (with automatic promotion for float WAVs) to preserve inter-sample peaks above `0 dBFS`.

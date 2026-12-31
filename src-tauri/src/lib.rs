@@ -331,6 +331,9 @@ pub fn run() {
             commands::library::check_for_updates,
             commands::library::install_update,
             commands::library::stage_cover_preview,
+            commands::library::get_booklet_info,
+            commands::library::read_booklet_page,
+            commands::library::open_booklet_external,
             // Analysis
             commands::analysis::subscribe_fft,
             commands::analysis::unsubscribe_fft,

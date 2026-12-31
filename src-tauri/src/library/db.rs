@@ -189,7 +189,7 @@ impl LibraryDb {
                     replay_gain_peak = COALESCE(excluded.replay_gain_peak, tracks.replay_gain_peak),
                     canonical_album_key = COALESCE(excluded.canonical_album_key, tracks.canonical_album_key),
                     edition_label = COALESCE(excluded.edition_label, tracks.edition_label),
-                    booklet_path = COALESCE(excluded.booklet_path, tracks.booklet_path),
+                    booklet_path = excluded.booklet_path,
                     modified_secs = excluded.modified_secs",
             )?;
 
@@ -282,6 +282,54 @@ impl LibraryDb {
             map.insert(p, m);
         }
         Ok(map)
+    }
+
+    /// Returns a `path -> booklet_path` map for all indexed tracks so incremental scans can
+    /// detect newly added or removed album booklets without reopening audio files.
+    pub fn get_booklet_map(&self) -> Result<HashMap<String, Option<String>>, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT DISTINCT path, booklet_path FROM tracks")?;
+        let rows =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (p, b) = r?;
+            map.insert(p, b);
+        }
+        Ok(map)
+    }
+
+    /// Updates `booklet_path` for a batch of file paths in a single SQLite transaction.
+    pub fn batch_update_booklet_paths(
+        &self,
+        updates: &[(String, Option<String>)],
+    ) -> Result<usize, LibraryError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE tracks SET booklet_path = ?2 WHERE path = ?1")?;
+            for (path, booklet) in updates {
+                changed += stmt.execute(params![path, booklet])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Returns all distinct non-empty `booklet_path` values referenced by the library.
+    pub fn get_distinct_booklet_paths(&self) -> Result<Vec<String>, LibraryError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT booklet_path FROM tracks
+             WHERE booklet_path IS NOT NULL AND booklet_path != ''",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        collect_rows(rows)
     }
 
     /// Deletes stale CUE virtual tracks for `path` before re-inserting an updated `.cue` sheet.

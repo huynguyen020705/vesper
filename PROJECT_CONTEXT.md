@@ -1,6 +1,6 @@
 # Vesper — Project Context
 
-> AI-optimized architectural reference for **Vesper `v0.4.19`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
+> AI-optimized architectural reference for **Vesper `v0.4.20`** (`com.vesper.audio`), generated strictly from source code on branch `main`. All paths and symbols refer to the live repository layout at `d:\Vesper`.
 
 ---
 
@@ -45,7 +45,7 @@ d:\Vesper\
 ├── .github/workflows/ci.yml              # Windows CI: npm build, clippy, cargo test, release ignored resampler suite
 ├── components.json                       # shadcn/ui (new-york, zinc base, CSS vars, @/ aliases)
 ├── index.html                            # SPA HTML shell mounting #root
-├── package.json                          # Frontend deps & scripts (v0.4.19)
+├── package.json                          # Frontend deps & scripts (v0.4.20)
 ├── tsconfig.json                         # TS strict config (noUnusedLocals, noUnusedParameters, @/* -> ./src/*)
 ├── vite.config.ts                        # Vite 7 + React + Tailwind v4, port 1420, optional TAURI_DEV_HOST
 ├── docs/
@@ -98,7 +98,8 @@ d:\Vesper\
 │       │   ├── PlayerBar.tsx             # Floating bottom bar: track info, badge, seekbar, transport, volume, mini FFT
 │       │   └── Sidebar.tsx               # Navigation rail, branding mark, watched folders, scan/DR indicators
 │       ├── library/
-│       │   ├── AlbumDetailView.tsx       # Album hero header, multi-disc pills, editions, Edit Album Tags, TrackList
+│       │   ├── AlbumDetailView.tsx       # Album hero header, multi-disc pills, editions, Booklet, Edit Album Tags, TrackList
+│       │   ├── BookletViewerModal.tsx    # Digital image-scan booklet viewer (Single/Spread, LTR/RTL, zoom, LRU Blob cache)
 │       │   ├── AlbumGrid.tsx             # Virtualized album grid w/ AlphabetRail & scroll memory
 │       │   ├── AlphabetRail.tsx          # Vietnamese-diacritic-aware `#/A–Z` scrub rail & floating HUD
 │       │   ├── FocusFilterBar.tsx        # Collapsible Hi-Res/DSD/DR/codec Focus filter bar & Smart Playlist save
@@ -111,7 +112,7 @@ d:\Vesper\
 │       └── ui/                           # 10 shadcn/ui primitives (badge, button, context-menu, scroll-area, select, separator, slider, switch, tabs, tooltip)
 └── src-tauri/
     ├── build.rs                          # `tauri_build::build()`
-    ├── Cargo.toml                        # Rust manifest (v0.4.19, edition 2024, MSRV 1.89)
+    ├── Cargo.toml                        # Rust manifest (v0.4.20, edition 2024, MSRV 1.89)
     ├── tauri.conf.json                   # Window config, CSP, assetProtocol scope, 15 file associations, icons
     ├── capabilities/
     │   ├── default.json                  # Tauri v2 ACL capabilities (`main`)
@@ -119,7 +120,7 @@ d:\Vesper\
     ├── icons/                            # Generated icons + `tray-mono.png`
     ├── src/
     │   ├── main.rs                       # Windows GUI entry (`vesper_lib::run()`)
-    │   ├── lib.rs                        # App setup, 95 IPC registrations, session restore, close-to-tray, tray, idle-sleeping bridges
+    │   ├── lib.rs                        # App setup, 98 IPC registrations, session restore, close-to-tray, tray, idle-sleeping bridges
     │   ├── config.rs                     # `PersistedConfig` atomic JSON load/save (audio, watchedFolders, autoDj, taskbarIsland, lastSession)
     │   ├── state.rs                      # `AppState`, `PlayQueue`/`QueueEntry`, Auto-DJ, per-window `fft_channels`, Island state
     │   ├── audio/
@@ -162,12 +163,12 @@ d:\Vesper\
     │   │   └── analysis/
     │   │       ├── mod.rs                # Public analysis exports
     │   │       └── fft.rs                # `RealtimeFftAnalyzer` (64-band log FFT) & `compute_offline_spectrogram`
-    │   ├── commands/                     # Thin Tauri IPC handlers (5 files, 95 commands total)
+    │   ├── commands/                     # Thin Tauri IPC handlers (5 files, 98 commands total)
     │   │   ├── mod.rs
     │   │   ├── playback.rs               # 17 playback, queue & local Auto-DJ commands
     │   │   ├── audio_settings.rs         # 22 device/mode/volume/memory/clip/external/island commands
     │   │   ├── dsp.rs                    # 12 bypass/EQ/headroom/RG/DSD/conv/crossfeed commands
-    │   │   ├── library.rs                # 41 library/playlist/lyrics/DR/tags/album-tags/smart/m3u/stats/update commands
+    │   │   ├── library.rs                # 44 library/playlist/lyrics/DR/tags/album-tags/smart/m3u/stats/booklet/update commands
     │   │   └── analysis.rs               # 3 FFT Channel & spectrogram commands
     │   ├── library/
     │   │   ├── mod.rs                    # Library DTOs (`TrackRecord`, `AlbumSummary`, `FocusFilter`, etc.)
@@ -314,8 +315,8 @@ Tauri Commands (src-tauri/src/commands/*)
   - `get_albums()` uses an internal `DisjointSet` (Union-Find) consolidating multi-artist albums (e.g., `Wren Evans` + `Wren Evans; itsnk` on album `NỔ`); `non_root_parent_dir()` steps above `CD 1`/`Disc 02` subfolders so multi-disc folders share one album key.
   - `get_album_tracks()` queries the indexed Unicode `album_norm` column (`WHERE album_norm = ?1`, `O(log N)`) and sorts by `(disc_number>0 else 1, track_number else u32::MAX, title)`.
   - `get_artists()` consolidates featured artists by primary `extract_artist_tokens` key and counts distinct `album_norm` & tracks; frontend `matchesArtistName()` mirrors the same delimiters when opening an artist.
-  - Supports Focus Filters (`query_tracks_focus`), Smart Playlists (JSON rules), Play History (`record_play_history`, `get_listening_stats`), Multi-version Editions (`get_album_editions`), `get_tracks_by_ids()` (500-ID chunked batch fetch preserving order & duplicates), `get_tracks_by_path()`, separator-bounded & wildcard-escaped `get_tracks_in_folder()` & `remove_watched_folder()`, single-column `get_folder_tree()`, unified `album_norm`/Union-Find `update_album_analysis()`, `prune_orphan_covers()` (60s age guard protecting previews), `get_standalone_modified_map()` / `get_cue_modified_map()` / `get_iso_modified_map()` / `delete_cue_tracks_for_path()`, and batch `update_track_album_fields()` (recording updated `modified_secs` to prevent `LibraryWatcher` rescan loops).
-- `library/scanner.rs`: `scan_folders()`, `scan_folders_with_options()`, `inspect_audio_file()`, `is_indexable_audio_path()`, `parse_disc_folder_name()`, `infer_disc_number_from_path()`, `canonical_album_key()`, `compute_edition_label()`, `find_folder_cover()`, `cache_cover_file()`. Skips unchanged standalone files, `.cue` sheets (keyed by `max(cue_mtime, audio_mtime)`), and SACD `.iso` images whose `modified_secs` matches SQLite (unless `force_rescan`), caches folder cover lookups per directory and `inspect_audio_file` per `.cue` audio file via `HashMap`, prunes orphan covers after scanning, normalizes `disc_number == 0` to `None`, and infers missing disc numbers from `CD`/`Disc`/`Disk` parent folders.
+  - Supports Focus Filters (`query_tracks_focus`), Smart Playlists (JSON rules), Play History (`record_play_history`, `get_listening_stats`), Multi-version Editions (`get_album_editions`), `get_tracks_by_ids()` (500-ID chunked batch fetch preserving order & duplicates), `get_tracks_by_path()`, separator-bounded & wildcard-escaped `get_tracks_in_folder()` & `remove_watched_folder()`, single-column `get_folder_tree()`, unified `album_norm`/Union-Find `update_album_analysis()`, `prune_orphan_covers()` (60s age guard protecting previews), `get_standalone_modified_map()` / `get_cue_modified_map()` / `get_iso_modified_map()` / `delete_cue_tracks_for_path()`, `get_booklet_map()` / `batch_update_booklet_paths()` / `get_distinct_booklet_paths()`, and batch `update_track_album_fields()` (recording updated `modified_secs` to prevent `LibraryWatcher` rescan loops).
+- `library/scanner.rs`: `scan_folders()`, `scan_folders_with_options()`, `inspect_audio_file()`, `is_indexable_audio_path()`, `parse_disc_folder_name()`, `infer_disc_number_from_path()`, `canonical_album_key()`, `compute_edition_label()`, `find_folder_cover()`, `find_album_booklet()`, `natural_cmp()`, `cache_cover_file()`. Skips unchanged standalone files, `.cue` sheets (keyed by `max(cue_mtime, audio_mtime)`), and SACD `.iso` images whose `modified_secs` matches SQLite (unless `force_rescan`), while still syncing newly added or removed album booklets (`.pdf` or `Booklet/` / `Digital Booklet/` / `Scans/` / `Artwork/` image folders, inheriting parent folder for multi-disc `CD 1/` subfolders) via a per-directory cache without reopening audio files. Caches folder cover lookups per directory and `inspect_audio_file` per `.cue` audio file via `HashMap`, prunes orphan covers after scanning, normalizes `disc_number == 0` to `None`, and infers missing disc numbers from `CD`/`Disc`/`Disk` parent folders.
 - `library/analysis_worker.rs`: `compute_loudness_and_dr_pcm()`, `analyze_track_loudness_and_dr()` (EBU R128 integrated LUFS, `-18 - LUFS` ReplayGain 2.0, precision True Peak dBTP, TT DR 3-second top-20% RMS vs 2nd-highest peak), `spawn_analysis_worker()`.
 - `library/lyrics.rs`: `load_lyrics_for_track()` (checks sibling `<stem>.lrc`, falls back to embedded `ItemKey::Lyrics`), `parse_lrc()` / `parse_lrc_with_offset()` (supports `[offset:+/-ms]`, multi-timestamps, Enhanced LRC `<mm:ss.xx>word`), and atomic `save_lrc_offset()`.
 - `library/tag_editor.rs`: `read_embedded_lyrics()`, `prepare_cover_asset()`, `write_track_tags()`, and `write_album_track_tags()` write metadata + front cover via content-sniffed `lofty 0.26` and cache covers in `covers_dir`. Refuses virtual `.cue` / `.iso` tracks.
@@ -359,10 +360,10 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | Naming Convention | Structs (`src-tauri/src/` ↔ `src/lib/types.ts`) |
 | :--- | :--- |
 | **`snake_case`** (no `rename_all`) | `AudioConfig`, `DspConfig`, `EqConfig`, `EqBand`, `MemoryPlayConfig`, `DsdPcmConfig`, `PcmToDsdConfig`, `ConvolutionConfig`, `CrossfeedConfig` |
-| **`camelCase`** (`#[serde(rename_all = "camelCase")]`) | `TrackRecord`, `AlbumSummary`, `ArtistSummary`, `PlaylistSummary`, `FolderNode`, `LyricsPayload`, `SmartPlaylist`, `FocusFilter`, `PlayHistoryEntry`, `ListeningStats`, `TagEditPayload`, `AlbumTagEditPayload`, `BatchTagEditResult`, `M3uImportResult`, `FetchedLyricsResult`, `UpdateCheckResult`, `AnalysisProgress`, `AudioDeviceInfo`, `SignalPath`, `SignalNode`, `ClipTelemetry`, `PlayerSnapshot`, `QueueEntry`, `QueueOrigin`, `QueueSnapshot`, `AutoDjConfig`, `AutoDjSource`, `AutoDjSelectionMode`, `AutoDjUnit`, `TaskbarIslandConfig`, `CloseBehavior`, `IslandVisibilityMode`, `IslandDisplayMode`, `LastSessionState`, `SpectrogramData`, `PersistedConfig` |
+| **`camelCase`** (`#[serde(rename_all = "camelCase")]`) | `TrackRecord`, `AlbumSummary`, `ArtistSummary`, `PlaylistSummary`, `FolderNode`, `LyricsPayload`, `SmartPlaylist`, `FocusFilter`, `PlayHistoryEntry`, `ListeningStats`, `TagEditPayload`, `AlbumTagEditPayload`, `BatchTagEditResult`, `M3uImportResult`, `FetchedLyricsResult`, `BookletInfo`, `UpdateCheckResult`, `AnalysisProgress`, `AudioDeviceInfo`, `SignalPath`, `SignalNode`, `ClipTelemetry`, `PlayerSnapshot`, `QueueEntry`, `QueueOrigin`, `QueueSnapshot`, `AutoDjConfig`, `AutoDjSource`, `AutoDjSelectionMode`, `AutoDjUnit`, `TaskbarIslandConfig`, `CloseBehavior`, `IslandVisibilityMode`, `IslandDisplayMode`, `LastSessionState`, `SpectrogramData`, `PersistedConfig` |
 | **Lowercase strings / Tagged enums** | `RepeatMode` (`"off"\|"all"\|"one"`), `NodeStatus` (`"bitperfect"\|"enhanced"\|"shared"\|"bypassed"`), `AudioEngineEvent` (`tag = "type"`), `UpsamplingMode` (`"Off" \| "Integer2x" \| "Integer4x" \| { FixedRate: number }`) |
 
-### 5.3 Tauri IPC Command Contract (95 Commands in `src-tauri/src/lib.rs`)
+### 5.3 Tauri IPC Command Contract (98 Commands in `src-tauri/src/lib.rs`)
 
 *(All commands are local-only; no authentication tokens. Errors return `Result<T, String>` via `.map_err(|e| e.to_string())`.)*
 
@@ -429,7 +430,7 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | `clear_convolution_ir` | — | `AudioConfig` | Disable & clear loaded IR |
 | `set_crossfeed_config` | `crossfeed: CrossfeedConfig`, `persist?: boolean` | `AudioConfig` | Configure BS2B preset or custom `fcut_hz`/`feed_db` live (`persist ?? true`) |
 
-#### Library (`commands/library.rs` — 41)
+#### Library (`commands/library.rs` — 44)
 | Group | Commands |
 | :--- | :--- |
 | **Folders & Scan** | `get_watched_folders()`, `add_music_folder(path)`, `remove_music_folder(path)`, `rescan_library(force?)` |
@@ -439,6 +440,7 @@ Database file: `<app_config_dir>/library.sqlite`. Migrations run automatically o
 | **Lyrics** | `get_lyrics(trackId, path?)`, `set_lyrics_offset(trackId, path?, offsetMs)`, `get_embedded_lyrics(trackId)`, `fetch_and_save_lyrics(trackId, saveLocal)` *(async opt-in LRCLIB)* |
 | **Loudness & DR** | `start_loudness_scan(force)`, `cancel_loudness_scan()`, `analyze_single_track(trackId)` |
 | **Tags & Cover** | `edit_track_tags(trackId, payload)`, `edit_album_tags(trackIds, payload)` *(async batch)*, `stage_cover_preview(sourcePath)` |
+| **Digital Booklet** | `get_booklet_info(bookletPath)` → `BookletInfo`, `read_booklet_page(bookletPath, pageIndex)` *(async binary `Response`)*, `open_booklet_external(bookletPath)` *(library-validated `OpenerExt::open_path`)* |
 | **History & Stats** | `get_play_history(limit)`, `get_listening_stats()` |
 | **Updater** | `check_for_updates()`, `install_update(installerUrl, installerName, checksumsUrl)` *(async opt-in GitHub)* |
 

@@ -226,6 +226,12 @@ export const api = {
     invoke<void>("install_update", { installerUrl, installerName, checksumsUrl }),
   stageCoverPreview: (sourcePath: string) =>
     invoke<string>("stage_cover_preview", { sourcePath }),
+  getBookletInfo: (bookletPath: string) =>
+    invoke<import("./types").BookletInfo>("get_booklet_info", { bookletPath }),
+  readBookletPage: (bookletPath: string, pageIndex: number) =>
+    invoke<ArrayBuffer>("read_booklet_page", { bookletPath, pageIndex }),
+  openBookletExternal: (bookletPath: string) =>
+    invoke<void>("open_booklet_external", { bookletPath }),
 
   // Analysis
   subscribeFft: (generation: number, onFrame: (bins: Uint8Array) => void) => {

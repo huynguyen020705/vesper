@@ -1,4 +1,4 @@
-import { openPath } from "@tauri-apps/plugin-opener";
+import { useEffect, useState } from "react";
 import { BarChart3, BookOpen, Disc3, Pencil, Play } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -8,7 +8,8 @@ import {
   pluralize,
 } from "@/lib/format";
 import { api, coverUrl } from "@/lib/tauri";
-import type { AlbumSummary, TrackRecord } from "@/lib/types";
+import type { AlbumSummary, BookletInfo, TrackRecord } from "@/lib/types";
+import { BookletViewerModal } from "@/components/library/BookletViewerModal";
 import { TrackListVirtual } from "@/components/library/TrackListVirtual";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -48,6 +49,34 @@ export function AlbumDetailView({
   onEditAlbumTags,
 }: AlbumDetailViewProps) {
   const coverSrc = coverUrl(albumMeta?.coverPath ?? null);
+  const bookletPath =
+    albumMeta?.bookletPath ??
+    detailTracks.find((t) => t.bookletPath)?.bookletPath ??
+    null;
+  const [activeBooklet, setActiveBooklet] = useState<BookletInfo | null>(null);
+  const [openingBooklet, setOpeningBooklet] = useState(false);
+
+  useEffect(() => {
+    setActiveBooklet(null);
+  }, [selectedAlbum.album, selectedAlbum.albumArtist]);
+
+  const handleOpenBooklet = () => {
+    if (!bookletPath || openingBooklet) return;
+    setOpeningBooklet(true);
+    void api
+      .getBookletInfo(bookletPath)
+      .then((info) => {
+        if (info.kind === "pdf") {
+          void api
+            .openBookletExternal(info.path)
+            .catch((e) => toast.error(String(e)));
+        } else {
+          setActiveBooklet(info);
+        }
+      })
+      .catch((e) => toast.error(String(e)))
+      .finally(() => setOpeningBooklet(false));
+  };
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
@@ -174,17 +203,12 @@ export function AlbumDetailView({
                 {selectedDisc !== null ? `Play CD ${selectedDisc}` : "Play Album"}
               </span>
             </Button>
-            {albumMeta?.bookletPath && (
+            {bookletPath && (
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => {
-                  if (albumMeta.bookletPath) {
-                    void openPath(albumMeta.bookletPath).catch((e) =>
-                      toast.error(String(e)),
-                    );
-                  }
-                }}
+                disabled={openingBooklet}
+                onClick={handleOpenBooklet}
               >
                 <BookOpen className="h-3.5 w-3.5 text-[#818CF8]" strokeWidth={1.5} />
                 <span>Booklet</span>
@@ -221,6 +245,14 @@ export function AlbumDetailView({
           groupByDisc={selectedDisc === null}
         />
       </div>
+
+      {activeBooklet && (
+        <BookletViewerModal
+          info={activeBooklet}
+          albumTitle={selectedAlbum.album}
+          onClose={() => setActiveBooklet(null)}
+        />
+      )}
     </div>
   );
 }
